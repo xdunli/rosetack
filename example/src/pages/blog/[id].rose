@@ -1,0 +1,25 @@
+<script>
+  export const params = { id: ['1', '2'] };
+
+  let id = $state('1');
+  let posts = $state({
+    '1': { title: 'Hello RoseTack', body: 'This is the first post on our revolutionary framework.' },
+    '2': { title: 'Zero-hydration magic', body: 'RoseTack resumes state without replaying events or re-rendering the DOM.' }
+  });
+  let post = $data(async () => posts()[id()] || { title: 'Not found', body: 'This post does not exist.' });
+</script>
+
+<head>
+  <title>{post().title} - RoseTack blog</title>
+  <meta name="description" content={post().body}>
+</head>
+
+<style>
+  :global(.rlogo) { height: 1em; width: 1em; vertical-align: -0.08em; margin-right: 0.2em; }
+</style>
+
+<div>
+  <h1>Blog Post #{id()}</h1>
+  <h2>{post().title}</h2>
+  <p>{post().body}</p>
+</div>

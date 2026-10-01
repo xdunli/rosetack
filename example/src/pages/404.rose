@@ -1,0 +1,15 @@
+<head>
+  <title>404 - RoseTack</title>
+  <meta name="description" content="This route does not exist.">
+  <meta name="robots" content="noindex">
+</head>
+
+<style>
+  :global(.rlogo) { height: 1em; width: 1em; vertical-align: -0.08em; margin-right: 0.2em; }
+</style>
+
+<div>
+  <h1><img class="rlogo" src="/rose-mark-black.png" alt="" width="64" height="64"> 404</h1>
+  <p>This rose has no petals here - the route does not exist.</p>
+  <p><a href="/">Back to the garden</a></p>
+</div>
