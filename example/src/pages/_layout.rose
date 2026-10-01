@@ -1,0 +1,33 @@
+<script>
+  let links = $state([
+    { href: '/', label: 'Home' },
+    { href: '/about', label: 'About' },
+    { href: '/en/about', label: 'About (i18n)' },
+    { href: '/blog/1', label: 'Blog 1' },
+    { href: '/blog/2', label: 'Blog 2' },
+    { href: '/thorn', label: 'Thorn' },
+    { href: '/sign', label: 'Sign' }
+  ]);
+</script>
+
+<head>
+  <title>RoseTack</title>
+  <meta name="generator" content="rosetack">
+</head>
+
+<div>
+  <header class="rh">
+    <span class="rbrand"><img class="rmark" src="/rose-mark.png" alt="" width="48" height="48"><strong class="rb">RoseTack</strong></span>
+    <nav class="rn">
+      {#each links() as link}
+        <a href={link.href}>{link.label}</a>
+      {/each}
+    </nav>
+  </header>
+  <main>
+    <slot />
+  </main>
+  <footer class="rf">
+    RoseTack — Modular extensible full-stack framework for web and embedded applications, crafted with extreme romance and polished developer experience.
+  </footer>
+</div>

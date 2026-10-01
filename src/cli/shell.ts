@@ -1,0 +1,273 @@
+/**
+ * HTML shell - the document wrapper for every rosetack page.
+ *
+ * The client bundle is INLINED into the document, so a full page load costs
+ * exactly one request: the HTML itself. No other framework in the comparison
+ * set (Next.js, SvelteKit, Qwik City, SolidStart) achieves that - they all
+ * ship a separate JS bundle, doubling the round-trips before first paint.
+ */
+
+import * as fs from 'fs';
+import * as path from 'path';
+import * as esbuild from 'esbuild';
+import { createHash } from 'crypto';
+
+const OUT_DIR = path.join(process.cwd(), 'dist');
+
+let clientCache: { mtimeMs: number; source: string } | null = null;
+
+/** Read dist/client.js with an mtime-based cache (dev server rebuilds it). */
+export function getClientSource(): string | null {
+  const file = path.join(OUT_DIR, 'client.js');
+  try {
+    const st = fs.statSync(file);
+    if (!clientCache || clientCache.mtimeMs !== st.mtimeMs) {
+      clientCache = { mtimeMs: st.mtimeMs, source: fs.readFileSync(file, 'utf-8') };
+    }
+    return clientCache.source;
+  } catch {
+    return null;
+  }
+}
+
+let styleCache: { mtimeMs: number; source: string } | null = null;
+
+/**
+ * Read dist/styles.css (every component's scoped <style>, merged at build
+ * time) with an mtime-based cache. '' when the app declares no component
+ * styles - the document then carries only the shell's own STYLES.
+ */
+export function getStyles(): string {
+  const file = path.join(OUT_DIR, 'styles.css');
+  try {
+    const st = fs.statSync(file);
+    if (!styleCache || styleCache.mtimeMs !== st.mtimeMs) {
+      styleCache = { mtimeMs: st.mtimeMs, source: fs.readFileSync(file, 'utf-8') };
+    }
+    return styleCache.source;
+  } catch {
+    return '';
+  }
+}
+
+// Bootstrap appended after the inlined bundle: client-side navigation. Distinct names avoid
+// any collision with minified bundle identifiers.
+const BOOTSTRAP = esbuild.transformSync(`
+const __app = document.getElementById('app');
+// Native View Transitions around client-side navigation (progressive:
+// browsers without the API navigate normally, no polyfill, no CSS required).
+function __navigate(pathname) {
+  const paint = () => start(__app, pathname);
+  if (document.startViewTransition) {
+    return document.startViewTransition(paint).updateCallbackDone;
+  }
+  return paint();
+}
+window.addEventListener('popstate', () => __navigate(window.location.pathname));
+document.addEventListener('click', (e) => {
+  const a = e.target.tagName === 'A' ? e.target : e.target.closest && e.target.closest('a');
+  if (a && a.getAttribute('href') && a.getAttribute('href').startsWith('/')) {
+    e.preventDefault();
+    history.pushState(null, '', a.getAttribute('href'));
+    __navigate(window.location.pathname);
+  }
+});
+// Prefetch the target route's full render (including $data) on hover, keyboard
+// focus, or touch - the click that follows paints from cache: no await, no
+// request. SvelteKit/Qwik prefetch data only; rosetack prefetches the render
+// because the inlined bundle already contains every route.
+function __prefetchHandler(e) {
+  const a = e.target.closest && e.target.closest('a[href^="/"]');
+  if (a && prefetch) prefetch(a.getAttribute('href'));
+}
+document.addEventListener('mouseover', __prefetchHandler);
+document.addEventListener('focusin', __prefetchHandler);
+document.addEventListener('touchstart', __prefetchHandler, { passive: true });
+// Viewport + idle prefetch (Qwik-style): once a link scrolls into view and the
+// browser is idle, its route renders ahead of any interaction. ponytail: both
+// APIs are feature-detected; without them the hover/focus/touch path above
+// still covers every link.
+if (prefetch && 'IntersectionObserver' in window && 'requestIdleCallback' in window) {
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      io.unobserve(e.target); // one-shot per element; fresh links re-observe after nav
+      requestIdleCallback(() => prefetch(e.target.getAttribute('href')));
+    }
+  });
+  // observing an already-observed element is a no-op, so re-sweeping is cheap
+  const observeLinks = () => {
+    for (const a of document.querySelectorAll('a[href^="/"]')) io.observe(a);
+  };
+  observeLinks();
+  // navigation swaps the container's innerHTML: re-observe the fresh links
+  const __rawNav = __navigate;
+  __navigate = (p) => __rawNav(p).then(observeLinks, () => {});
+}
+// Progressive-enhancement forms: <form method="POST"> backed by a server
+// action. With JS the submit is intercepted and handed to postForm (one
+// request, in-place adopt). Without JS the browser performs the native POST
+// and the server re-renders the page: the same form works with JavaScript
+// disabled, which Server Actions in other frameworks do not.
+document.addEventListener('submit', (e) => {
+  const f = e.target;
+  if (!f || f.tagName !== 'FORM' || f.hasAttribute('data-on-submit')) return;
+  if ((f.getAttribute('method') || '').toLowerCase() !== 'post') return;
+  e.preventDefault();
+  postForm(new FormData(f));
+});
+// initial=true: DOM is SSR output, resume state + wire markers (zero hydration).
+// If the document was rendered for a DIFFERENT route (a static-file server's
+// SPA fallback serves index.html for unknown paths), adopt nothing - let the
+// client router render the requested route from scratch.
+const __st = document.getElementById('__rosetack_state');
+const __state = __st ? JSON.parse(__st.textContent || '{}') : {};
+if (__state.__route === window.location.pathname) {
+  start(__app, window.location.pathname, true);
+} else {
+  start(__app, window.location.pathname);
+}
+`, { minify: true }).code;
+
+// The document inlines its entire runtime, so rosetack can ship a STRICT content security
+// policy without 'unsafe-inline' in script-src …
+let cspCache: { for: string | null; value: string } | null = null;
+// The exact bytes between the module script's tags - the single source of truth shared by
+// the tag and the CSP hash, so the policy can never drift from what actually ships.
+function inlineScript(client: string): string {
+  return `\n${client}\n${BOOTSTRAP}`;
+}
+export function securityHeaders(client: string | null): Record<string, string> {
+  if (!cspCache || cspCache.for !== client) {
+    // client === null only happens at the edge without a built client.js:
+    // the shell then references /client.js externally, so 'self' covers it
+    const scriptSrc = client
+      ? `'sha256-${createHash('sha256').update(inlineScript(client), 'utf-8').digest('base64')}'`
+      : "'self'";
+    cspCache = {
+      for: client,
+      value: `script-src ${scriptSrc}; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'`,
+    };
+  }
+  return { 'Content-Security-Policy': cspCache.value };
+}
+
+// An inline SVG favicon (the rose). Without it every browser requests /favicon.ico on every
+// page load - one wasted request per visit.
+const FAVICON = '<link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAMAAABEpIrGAAAAYFBMVEWsADn/M2Z/AH8AAADsHmT6IGvnHWLoHWLrHWPpHWLnHGLqHWP/AAD/AFX/AH3qGmX/AP/kHV7qHFyqAFXqJGTbH1/qIGLZF2D1J1jxIGjMAGbfGl3yIGflHF//AD/MM2ZAdgeTAAAAIHRSTlMEBQIA+P5Ob9GQMbEBAwITASoQAxESNxcKTwUxx20EBW1qAJ8AAAHfSURBVHjalVOLbtswDNRGiqRIWYqdV9u9/v8vd7TTAimGDRMSQ5SOx+NDhf6xyv8BlqX/DbDg7xt1+tr7HwCnM9Grqi/jnOY4fQLAFqtNJGlm+cTQx0+awcxTtZkKm5n35QOQu2mVayNVidoU+6Dl9AB02jQazuALEeK2wmLPm4MBwbkxi7A3eIt8V5jcrkCUU78E4GBoxHBt3nhDFGGu7H2UThPgGlHFuUnDz+TO1eFWnRYAXgwACUZ8WyO2aNhUSRkrnVMDAEyIDwUeNsEEURK7TgBOCwDmHoja/JukPmwzMM9+KjQIWdst3FNWU3wAWAGAUuplEHyq3blRqzUhyFlcEMUEmZUutQJxRWaeyhHOlG58OWSgK3koTSWLIWrQcUVKNusPhGYta4phlWtWA6yOQtUKOsl75tJ2QOiWdo171DyvcsnmVjBYPRBO8MwC7Ca7BbKPScU165TqxV/XOO7RL0mGFaVGJdt+CupQnEMA695gjMSgMt7Gr3de8FjT0BSaSzBKYDiT84M51TraediWI1X2iRNLIaa3Fw+uD76qiHBMFIBvc85NDSo0dj0Q8mV8TPU4Hg6UYS7p4gCZP7+LngsvAl3a0p7vV09vczzAYywfxvPj7QvWg/Fx9BsLaBn5YAGOoQAAAABJRU5ErkJggg==">';
+
+// Shared by the buffered shell and the streaming shell-open so both produce
+// byte-identical static markup.
+const STYLES = `
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 2rem; }
+    button { padding: 0.5rem 1rem; font-size: 1rem; margin-right: 0.5rem; }
+    a { color: #e91e63; text-decoration: none; font-weight: bold; }
+    a:hover { text-decoration: underline; }
+    nav a { margin-right: 1rem; }
+    .rh { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; border-bottom: 2px solid #e91e63; margin-bottom: 1.5rem; padding-bottom: 0.75rem; }
+    .rb { font-size: 1.6rem; }
+    .rbrand { display: inline-flex; align-items: center; gap: 0.5em; }
+    .rlogo { height: 1em; width: 1em; vertical-align: -0.08em; margin-right: 0.2em; }
+    @media (max-width: 640px) {
+      .rh { flex-direction: column; align-items: flex-start; gap: 0.75rem; }
+      nav a:last-child { margin-right: 0; }
+    }
+    .rn { display: inline-block; margin-left: 1.5rem; }
+    .rf { margin-top: 2rem; color: #888; font-size: 0.85rem; }
+    ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .18s; }
+  `;
+
+/**
+ * Merge the route chain's <head> blocks (document order: page first, then its
+ * layouts) into one clean <head> fragment. First occurrence wins per key, so a
+ * page overrides its layouts - matching the client's reverse-order applyHead.
+ */
+function mergeHeadBlocks(blocks: string[]): string {
+  const byKey = new Map<string, string>();
+  const order: string[] = [];
+  // first occurrence wins: blocks arrive page-first (a page renders inside its
+  // layouts' <slot/>), so the page's title/meta override the layouts'
+  const put = (key: string, html: string) => {
+    if (!byKey.has(key)) {
+      byKey.set(key, html);
+      order.push(key);
+    }
+  };
+  for (const block of blocks) {
+    // title carries content, so it needs its own pattern
+    for (const m of block.matchAll(/<title[^>]*>[\s\S]*?<\/title>/gi)) put('title', m[0]);
+    for (const m of block.matchAll(/<(meta|link|base)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>/gi)) {
+      const tag = m[1].toLowerCase();
+      const keyMatch = m[2].match(/\s(?:name|property|rel|charset)="([^"]*)"/i);
+      const key = keyMatch ? `${tag}:${keyMatch[1]}` : tag;
+      // keyed tags carry their key (must match HEAD_ATTR in the runtime) so the client
+      // adopts these SSR-injected elements in place on the first navigation instead of …
+      const marked = keyMatch ? m[0].replace(/^<\w+/, (t) => `${t} data-rosetack-head="${key}"`) : m[0];
+      put(key, marked);
+    }
+  }
+  return order.map((k) => byKey.get(k)!).join('\n  ');
+}
+
+/** The script tag carrying the inlined bundle (+ bootstrap), or the external fallback. */
+export function clientScriptTag(client: string | null): string {
+  return client
+    ? `<script type="module">${inlineScript(client)}</script>`
+    : `<script type="module" src="/client.js"></script>\n<script type="module">\nimport { start, prefetch } from '/client.js';\n${BOOTSTRAP}</script>`;
+}
+
+/**
+ * The static half of the document for streaming SSR: everything up to (and
+ * including) the open `<div id="app">`. No route tags - the route's <head>
+ * content is applied by the client at boot from the body's head markers.
+ */
+export function shellOpen(styles: string = getStyles()): string {
+  const styleTag = styles ? `\n  <style>${styles}</style>` : '';
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RoseTack</title>
+  <style>${STYLES}</style>${styleTag}
+  ${FAVICON}
+</head>
+<body>
+  <div id="app">`;
+}
+
+/** Build the document from an explicit client source (edge runtimes have no fs). */
+export function buildShell(ssrHtml: string, stateJson: string, client: string | null, head: string[] = [], styles: string = getStyles(), js = true): string {
+  const clientTag = clientScriptTag(client);
+
+  const mergedHead = mergeHeadBlocks(head);
+  // a route-provided <title> replaces the default one
+  const titleTag = /<title>/i.test(mergedHead) ? '' : '<title>RoseTack</title>';
+  // a route-provided icon replaces the inline favicon
+  const iconTag = /rel=["']?icon/i.test(mergedHead) ? '' : `\n  ${FAVICON}`;
+  const headTags = mergedHead ? `\n  ${mergedHead}` : '';
+  const styleTag = styles ? `\n  <style>${styles}</style>` : '';
+  // js=false (a route exporting csr = false, innovation #25): the document ends at the
+  // container - no state script, no inlined bundle, zero JavaScript.
+  const jsTail = js
+    ? `\n  <script type="application/json" id="__rosetack_state">${stateJson}</script>\n  ${clientTag}`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">${headTags}${iconTag}
+  ${titleTag}
+  <style>${STYLES}</style>${styleTag}
+</head>
+<body>
+  <div id="app">${ssrHtml}</div>${jsTail}
+</body>
+</html>`;
+}
+
+/** Node entry: reads dist/client.js from disk (mtime-cached). */
+export function getHtmlShell(ssrHtml: string, stateJson: string, head: string[] = [], js = true): string {
+  return buildShell(ssrHtml, stateJson, getClientSource(), head, getStyles(), js);
+}

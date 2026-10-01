@@ -1,0 +1,39 @@
+{
+  "name": "rosetack",
+  "version": "0.1.0",
+  "description": "Zero-hydration full-stack web framework with compile-time reactivity and zero-JS content routes.",
+  "type": "module",
+  "scripts": {
+    "release:notes": "node tools/release-notes.mjs",
+    "dev": "tsx src/cli/index.ts dev",
+    "build": "tsx src/cli/index.ts build",
+    "preview": "tsx src/cli/index.ts preview",
+    "benchmark": "tsx benchmark.ts",
+    "test": "tsx src/cli/index.ts build && tsx test-client.ts",
+    "test:e2e": "tsx test-e2e.ts",
+    "test:edge": "tsx test-edge.ts",
+    "test:go": "tsx src/cli/index.ts build && node test-go.mjs",
+    "build:go": "go build -o rosetack-server ."
+  },
+  "dependencies": {
+    "esbuild": "^0.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "jsdom": "^29.1.1",
+    "tsx": "^4.7.0",
+    "typescript": "^5.6.0"
+  },
+  "author": {
+    "name": "xdunli",
+    "url": "https://github.com/xdunli"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xdunli/rosetack.git"
+  },
+  "homepage": "https://github.com/xdunli/rosetack#readme",
+  "bugs": {
+    "url": "https://github.com/xdunli/rosetack/issues"
+  }
+}
