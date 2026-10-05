@@ -8,3 +8,7 @@ export default [
     },
   },
 ];
+
+// i18n (+ ): which dictionaries bake into the CLIENT bundle. The default is "all of them";
+// this demo leaves ar out on purpose.
+export const i18n = { preload: ['en', 'zh'] };
