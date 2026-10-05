@@ -3,3 +3,4 @@ rosetack-server
 rosetack-server-go
 rosetack-server-go.exe
 node_modules/
+blog.db
