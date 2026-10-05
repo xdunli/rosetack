@@ -4,10 +4,11 @@
   "description": "Zero-hydration full-stack web framework with compile-time reactivity and zero-JS content routes.",
   "type": "module",
   "scripts": {
-    "release:notes": "node tools/release-notes.mjs",
     "dev": "tsx src/cli/index.ts dev example",
     "build": "tsx src/cli/index.ts build example",
     "preview": "tsx src/cli/index.ts preview example",
+    "serve": "tsx src/cli/index.ts serve example",
+    "release:notes": "node tools/release-notes.mjs",
     "benchmark": "tsx benchmark.ts",
     "test": "tsx src/cli/index.ts build example && tsx test-client.ts",
     "test:cli": "node test-cli.mjs",
