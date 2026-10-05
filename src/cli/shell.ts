@@ -3,7 +3,7 @@
  *
  * The client bundle is INLINED into the document, so a full page load costs
  * exactly one request: the HTML itself. No other framework in the comparison
- * set (Next.js, SvelteKit, Qwik City, SolidStart) achieves that - they all
+ * set achieves that - they all
  * ship a separate JS bundle, doubling the round-trips before first paint.
  */
 
@@ -16,7 +16,7 @@ const OUT_DIR = path.join(process.cwd(), 'dist');
 
 let clientCache: { mtimeMs: number; source: string } | null = null;
 
-// P0 §1: the bundle mode the last build decided ('inline' | 'split'). In split mode
+// The bundle mode the last build decided ('inline' | 'split'). In split mode
 // getClientSource() answers null - "nothing to inline" - so every shell caller …
 let splitMode = false;
 export function setBundleMode(mode: string): void {
@@ -82,7 +82,7 @@ document.addEventListener('click', (e) => {
 });
 // Prefetch the target route's full render (including $data) on hover, keyboard
 // focus, or touch - the click that follows paints from cache: no await, no
-// request. SvelteKit/Qwik prefetch data only; rosetack prefetches the render
+// request. Other frameworks prefetch data only; rosetack prefetches the render
 // because the inlined bundle already contains every route.
 function __prefetchHandler(e) {
   const a = e.target.closest && e.target.closest('a[href^="/"]');
@@ -91,8 +91,8 @@ function __prefetchHandler(e) {
 document.addEventListener('mouseover', __prefetchHandler);
 document.addEventListener('focusin', __prefetchHandler);
 document.addEventListener('touchstart', __prefetchHandler, { passive: true });
-// Viewport + idle prefetch (Qwik-style): once a link scrolls into view and the
-// browser is idle, its route renders ahead of any interaction. ponytail: both
+// Viewport + idle prefetch (viewport-triggered): once a link scrolls into view and the
+// browser is idle, its route renders ahead of any interaction. trade-off: both
 // APIs are feature-detected; without them the hover/focus/touch path above
 // still covers every link.
 if (prefetch && 'IntersectionObserver' in window && 'requestIdleCallback' in window) {
@@ -258,8 +258,8 @@ export function buildShell(ssrHtml: string, stateJson: string, client: string | 
   const iconTag = /rel=["']?icon/i.test(mergedHead) ? '' : `\n  ${FAVICON}`;
   const headTags = mergedHead ? `\n  ${mergedHead}` : '';
   const styleTag = styles ? `\n  <style>${styles}</style>` : '';
-  // js=false (a route exporting csr = false, innovation #25): the document ends at the
-  // container - no state script, no inlined bundle, zero JavaScript.
+ // js=false (a route exporting csr = false): the document ends at the container - no state
+ // script, no inlined bundle, zero JavaScript.
   const jsTail = js
     ? `\n  <script type="application/json" id="__rosetack_state">${stateJson}</script>\n  ${clientTag}`
     : '';

@@ -11,7 +11,7 @@ type SignalEntry = { value: unknown; subs: Set<Subscriber> };
 
 let currentEffect: (() => void) | null = null;
 
-// ponytail: global signal map, shared across all inlined modules
+// Trade-off: global signal map, shared across all inlined modules
 let signalMap: Map<string, SignalEntry> =
   (globalThis as any).__rosetack_signalMap ?? new Map();
 (globalThis as any).__rosetack_signalMap = signalMap;
@@ -328,7 +328,7 @@ export function resetEffects(): void {
 
 // === Server Data Fetching ($data) ===
 
-// ponytail: cache keyed by function source, cleared per request/navigation.
+// Trade-off: cache keyed by function source, cleared per request/navigation.
 // Upgrade path: explicit keys if two $data calls share identical source.
 let dataCache = new Map<string, Promise<unknown>>();
 
@@ -376,7 +376,7 @@ export function resetRequestContext(): void {
  * the captured disposers so the NEXT resetEffects() disposes them (a prefetch
  * render's cleanups firing early would dispose a route that was never
  * painted, and dropping them would leak the painted route's timers).
- * Concurrent prefetches are queued by the caller (ponytail: hover prefetches
+ * Concurrent prefetches are queued by the caller (trade-off: hover prefetches
  * are rare and cheap).
  */
 export async function isolateStateAsync<T>(
@@ -478,8 +478,8 @@ export function adoptCleanups(fns: Iterable<Cleanup>): void {
   for (const fn of fns) cleanups.add(fn);
 }
 
-// === i18n: localized routes (innovation #27) === Every JSON file in src/locales/ is a
-// language: { "key": "string" }.
+// === i18n: localized routes === Every JSON file in src/locales/ is a language: { "key":
+// "string" }.
 let LOCALES: Record<string, Record<string, string>> = {};
 let DEFAULT_LOCALE = 'en';
 
@@ -527,8 +527,9 @@ export function $t(key: string, vars?: Record<string, string>): string {
   return s;
 }
 
-// --- Phase 2: the shared server store ---------------------------------------- Module
-// scope (`export const store = {...}`) is per-PROCESS: under the cluster every worker holds …
+// --- the shared server store ---------------------------------------- Module scope
+// (`export const store = {...}`) is per-PROCESS: under the cluster every worker holds its
+// own …
 
 const STORES = new Map<string, { value: unknown }>();
 let storeTransport: ((name: string, value: unknown) => void) | null = null;
@@ -579,8 +580,8 @@ export function $store<T>(name: string, initial: T): { get(): T; set(v: T): void
   };
 }
 
-// --- Phase 1: cookie helpers ------------------------------------------------- Sessions
-// are the first thing every real app needs and the easiest thing to get subtly wrong …
+// --- cookie helpers ------------------------------------------------- Sessions are the
+// first thing every real app needs and the easiest thing to get subtly wrong …
 
 /**
  * Parse the cookies of a request (server) or of this document (client, where

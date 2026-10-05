@@ -1,5 +1,5 @@
-// rosetack plugins (innovation #30): the default export is an array of { name, transform },
-// and every transform sees a component's RAW source …
+// rosetack plugins: the default export is an array of { name, transform }, and every
+// transform sees a component's RAW source …
 export default [
   {
     name: 'thorn',

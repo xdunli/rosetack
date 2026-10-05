@@ -119,4 +119,4 @@ jobs:
             gh release edit "$tag" --title "rosetack $tag" --notes-file release-notes.md
             exit 0
           fi
-          gh release create "$tag" --title "rosetack $tag" --notes-file release-notes.md --prerelease
+          gh release create "$tag" --title "rosetack $tag" --notes-file release-notes.md

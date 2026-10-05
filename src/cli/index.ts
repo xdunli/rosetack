@@ -15,7 +15,7 @@ type Encoding = 'br' | 'gzip' | 'deflate';
 
 function pickEncoding(req: any): Encoding | null {
   const ae: string = req.headers['accept-encoding'] || '';
-  // ponytail: substring match, no q-value parsing - every browser that sends
+  // Trade-off: substring match, no q-value parsing - every browser that sends
   // br also accepts gzip, and br > gzip > deflate is the quality order.
   if (ae.includes('br')) return 'br';
   if (ae.includes('gzip')) return 'gzip';
@@ -23,14 +23,18 @@ function pickEncoding(req: any): Encoding | null {
   return null;
 }
 
+// Brotli's default quality (11) spends ~108 ms of CPU on a 32 KB document; quality 5 does
+// the same document in ~2.4 ms for 9% more bytes (measured, Node 22).
+const brotliFast = { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 };
+
 function compress(enc: Encoding, data: string | Buffer): Buffer {
-  if (enc === 'br') return zlib.brotliCompressSync(data);
+  if (enc === 'br') return zlib.brotliCompressSync(data, { params: brotliFast });
   if (enc === 'gzip') return zlib.gzipSync(data);
   return zlib.deflateSync(data);
 }
 
 function createCompressor(enc: Encoding): zlib.Gzip | zlib.Deflate | zlib.BrotliCompress {
-  if (enc === 'br') return zlib.createBrotliCompress();
+  if (enc === 'br') return zlib.createBrotliCompress({ params: brotliFast });
   if (enc === 'gzip') return zlib.createGzip();
   return zlib.createDeflate();
 }
@@ -87,8 +91,8 @@ async function sendWebResponse(web: any, res: any): Promise<void> {
 // preview never does).
 const fileCache = new Map<string, { mtimeMs: number; raw: Buffer; br: Buffer; gzip: Buffer; etag: string }>();
 
-// Phase 0 (the "the framework is real" gate): the CLI builds ANY project, not just this
-// repo's demo.
+// (the "the framework is real" gate): the CLI builds ANY project, not just this repo's
+// demo.
 const SRC_DIR = process.argv[3] ? path.resolve(process.argv[3]) : process.cwd();
 const OUT_DIR = path.join(process.cwd(), 'dist');
 // PORT env override (default 3000): lets a preview server run beside a dev
@@ -120,7 +124,7 @@ async function loadServer(): Promise<any> {
 }
 
 async function build(): Promise<void> {
-  // P0 §1: the build reports the bundle mode ('inline' | 'split') so the
+ // The build reports the bundle mode ('inline' | 'split') so the
   // shell follows it for every document, header and streaming tag it emits
   const { routes, bundle } = await buildProject(SRC_DIR, OUT_DIR);
   // The previous build's prerendered output must not survive: a route that stopped being
@@ -133,20 +137,20 @@ async function build(): Promise<void> {
   // routes, so their real 500 status survives (a flushed response cannot change its
   // status).
   await fs.promises.writeFile(path.join(OUT_DIR, 'broken.json'), JSON.stringify(skipped));
-  // Per-route response headers (innovation #26) for the Go binary, which has no compiler:
-  // it reads this file and merges the entries over its own responses.
+ // Per-route response headers for the Go binary, which has no compiler: it reads this file
+ // and merges the entries over its own responses.
   const ssrModule = await loadServer();
   await fs.promises.writeFile(path.join(OUT_DIR, 'headers.json'), JSON.stringify({
     default: securityHeaders(getClientSource()),
     routes: ssrModule.routeHeaders ?? [],
   }));
-  // Innovation #28: precompressed brotli siblings (dist/<file>.br) for the Go single
-  // binary.
+ // Precompressed brotli siblings (dist/<file>.br) for the Go single binary. The binary
+ // embeds dist/ verbatim …
   await writeBrotli(OUT_DIR);
 }
 
 /**
- * Write dist/<file>.br next to every compressible text file. ponytail:
+ * Write dist/<file>.br next to every compressible text file. trade-off:
  * extension allowlist + zlib's default quality - a 30 KB document
  * compresses in ~10 ms at build time, once, forever.
  */
@@ -168,7 +172,7 @@ async function writeBrotli(dir: string): Promise<void> {
  * baked API bodies, with their brotli siblings. Everything else in dist/
  * (the bundles, styles) was just rewritten by buildProject.
  *
- * ponytail: Windows hands out transient EPERM/EBUSY when an antivirus or
+ * Trade-off: Windows hands out transient EPERM/EBUSY when an antivirus or
  * the search indexer holds a just-written file, so a couple of retries
  * per file - a build that fails because a scanner blinked is the worst
  * kind of flake.
@@ -200,7 +204,7 @@ async function clearPrerendered(dir: string): Promise<void> {
  * enumerated and prerendered per value; params without `params` keep
  * rendering on demand. A route exporting `revalidate = N` is baked like
  * any other and then kept fresh by the preview server's stale-while-
- * revalidate pass (ISR, innovation #24).
+ * revalidate pass (ISR).
  */
 async function prerender(routes: RouteInfo[]): Promise<string[]> {
   const ssrModule = await loadServer();
@@ -224,8 +228,8 @@ async function prerender(routes: RouteInfo[]): Promise<string[]> {
     }
     const routeDir = routePath === '/' ? OUT_DIR : path.join(OUT_DIR, routePath.slice(1));
     await fs.promises.mkdir(routeDir, { recursive: true });
-    // csr = false routes bake a JS-free document (innovation #25): the file on disk carries
-    // no bundle and no state script, so a visitor who lands on it runs zero JavaScript.
+ // csr = false routes bake a JS-free document: the file on disk carries no bundle and no
+ // state script, so a visitor who lands on it runs zero JavaScript.
     await fs.promises.writeFile(path.join(routeDir, 'index.html'), getHtmlShell(page.html, page.state, page.head, page.csr !== false));
     console.log(`prerendered ${routePath} -> ${path.relative(process.cwd(), path.join(routeDir, 'index.html'))}`);
   };
@@ -306,7 +310,8 @@ function enumerateParams(pattern: string, names: string[], raw: Record<string, u
 // path even when a middleware exists (a middleware guards pages, not files).
 const ASSET_EXT = new Set(['.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.woff', '.woff2', '.txt', '.xml']);
 
-// Response headers for a page document (innovation #26): the strict CSP …
+// Response headers for a page document: the strict CSP (hashed over the exact inlined
+// bundle + bootstrap bytes …
 function pageHeaders(ssrModule: any, pathname: string): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(securityHeaders(getClientSource()))) headers[k.toLowerCase()] = v;
@@ -315,8 +320,8 @@ function pageHeaders(ssrModule: any, pathname: string): Record<string, string> {
   return headers;
 }
 
-// ISR background pass (innovation #24): re-render a stale baked route and swap its file,
-// while the triggering request was already answered from disk (stale-while-revalidate).
+// ISR background pass: re-render a stale baked route and swap its file, while the
+// triggering request was already answered from disk (stale-while-revalidate).
 const isrBusy = new Set<string>();
 function revalidateInBackground(routePath: string, filePath: string): void {
   if (isrBusy.has(filePath)) return;
@@ -326,8 +331,8 @@ function revalidateInBackground(routePath: string, filePath: string): void {
       const ssrModule = await loadServer();
       const page = await ssrModule.renderPage(routePath);
       if (page.status === 200) {
-        // the swap must honor the route's csr decision (innovation #29): a zero-JS route
-        // revalidated here stays zero-JS …
+ // the swap must honor the route's csr decision: a zero-JS route revalidated here stays
+ // zero-JS, or the first stale window would silently inline the bundle into its baked file
         await fs.promises.writeFile(filePath, getHtmlShell(page.html, page.state, page.head, page.csr !== false));
         fileCache.delete(filePath);
         console.log(`rosetack: revalidated ${routePath} in the background`);
@@ -340,8 +345,8 @@ function revalidateInBackground(routePath: string, filePath: string): void {
   })();
 }
 
-// --- Phase 1: production server posture -------------------------------------- "Can run a
-// real app" is a threshold …
+// --- production server posture -------------------------------------- "Can run a real app"
+// is a threshold …
 
 /** A request body is bounded. 1 MB holds any form and any JSON API call a
  * site this size makes; a deployment that needs more sets it explicitly. */
@@ -519,8 +524,8 @@ function serveStatic(dir: string, isr = false): (req: any, res: any) => void {
         filePath = path.join(filePath, 'index.html');
       }
 
-      // Build-time precompression siblings (innovation #28: dist/<file>.br, read by the Go
-      // binary) are internal artifacts.
+ // Build-time precompression siblings (dist/<file>.br, read by the Go binary) are internal
+ // artifacts.
       if (/\.(?:br|gz)$/i.test(safe)) {
         const base = filePath.replace(/\.(?:br|gz)$/i, '');
         if (fs.existsSync(base)) filePath = base;
@@ -532,8 +537,8 @@ function serveStatic(dir: string, isr = false): (req: any, res: any) => void {
       const isDynamic = !isAsset && (ssrModule.dynamicRoutes as string[] | undefined)?.includes(pathnameOf(req.url));
       if (!isDynamic && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
         const st = fs.statSync(filePath);
-        // ISR (innovation #24): a route exporting `revalidate = N` keeps its baked file for
-        // N seconds.
+ // ISR: a route exporting `revalidate = N` keeps its baked file for N seconds. Once stale,
+ // THIS request is still served from disk - stale-while-revalidate: instant TTFB …
         const rev = isAsset ? undefined : ((ssrModule.revalidate as { pattern: string; seconds: number }[]) || [])
           .find((r) => ssrModule.matchRoute(r.pattern, pathnameOf(req.url)));
         if (isr && rev && Date.now() - st.mtimeMs > rev.seconds * 1000) {
@@ -570,8 +575,8 @@ function serveStatic(dir: string, isr = false): (req: any, res: any) => void {
         res.setHeader('Cache-Control', rev ? `public, max-age=0, stale-while-revalidate=${rev.seconds}` : 'public, max-age=3600');
         res.setHeader('ETag', entry.etag);
         res.setHeader('Vary', 'Accept-Encoding');
-        // Per-route response headers (innovation #26): a prerendered document carries the
-        // same policy the live render would send …
+ // Per-route response headers: a prerendered document carries the same policy the live
+ // render would send - the strict CSP plus the route's own exported headers.
         if (ext === '.html') {
           for (const [k, v] of Object.entries(pageHeaders(ssrModule, pathnameOf(req.url)))) res.setHeader(k, v);
         }
@@ -610,7 +615,19 @@ function serveStatic(dir: string, isr = false): (req: any, res: any) => void {
           res.setHeader('Content-Encoding', enc);
           const compressor = createCompressor(enc);
           compressor.pipe(res);
-          write = (chunk) => compressor.write(chunk);
+          // The shell must reach the socket NOW. Without a flush zlib emits nothing until
+          // end() …
+          let flushed = false;
+          write = (chunk) => {
+            compressor.write(chunk);
+            if (!flushed) {
+              flushed = true;
+              compressor.flush(zlib.constants.Z_FULL_FLUSH);
+            }
+          };
+          // pipe() forwards data but not errors, and an unhandled 'error' event kills the
+          // worker.
+          compressor.on('error', () => res.destroy());
           done = () => compressor.end();
         } else {
           write = (chunk) => res.write(chunk);
@@ -689,7 +706,7 @@ async function preview(): Promise<void> {
   await build();
   const http = await import('http');
   // isr=true: routes exporting `revalidate = N` are served stale-then-swapped
-  // from disk (innovation #24). Dev passes nothing (it rebuilds on change).
+ // from disk . Dev passes nothing (it rebuilds on change).
   const server = http.createServer(serveStatic(OUT_DIR, true));
 
   server.listen(PORT, () => {
@@ -698,16 +715,16 @@ async function preview(): Promise<void> {
 }
 
 /**
- * Phase 1: `rosetack serve` runs what `build` produced - no rebuild, no
+ * `rosetack serve` runs what `build` produced - no rebuild, no
  * watcher, production semantics (a preview that re-rendered on the fly
  * could serve a half-written file). Multi-core through the stdlib cluster:
  * the primary supervises and serves no traffic, the workers serve; every
  * request is logged; SIGTERM drains in-flight work and exits.
  *
- * ponytail boundaries, stated plainly:
+ * Boundaries, stated plainly:
  *  - each worker is its own process with its own dist/server.js module.
  *    Module-scope state is therefore per-worker, which is what $store()
- *    (Phase 2) fixes: writes broadcast through the primary, reads stay
+ * fixes: writes broadcast through the primary, reads stay
  *    local-synchronous. ISR revalidation may run in more than one worker
  *    for one route: the guard is per-worker and the cost is one duplicate
  *    render.
@@ -732,7 +749,8 @@ async function serve(): Promise<void> {
   const PORT = Number(process.env.PORT) || 3000;
   if (cluster.isPrimary) {
     for (let i = 0; i < workers; i++) cluster.fork();
-    // Phase 2: the store relay. A worker broadcasts every $store write here …
+ // The store relay. A worker broadcasts every $store write here; the primary forwards each
+ // patch to every OTHER worker …
     cluster.on('message', (worker: any, msg: any) => {
       if (!msg || msg.type !== 'rosetack:store') return;
       for (const w of Object.values<any>(cluster.workers ?? {})) {

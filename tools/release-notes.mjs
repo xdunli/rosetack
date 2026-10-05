@@ -97,7 +97,7 @@ for (const record of raw.split('\x1e')) {
   }
 }
 
-const lines = [`# rosetack ${tag}`, ''];
+const lines = [];
 for (const [, title] of SECTIONS) {
   const items = buckets.get(title);
   if (!items || !items.length) continue;
