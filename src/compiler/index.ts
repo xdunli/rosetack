@@ -1039,7 +1039,10 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
 
   // Shared runtime module, bundled once into client and server output. The runtime ships
   // WITH THE COMPILER …
-  const runtimeEntry = fileURLToPath(new URL('../runtime/index.ts', import.meta.url));
+  const runtimeEntry = ['../runtime/index.ts', '../src/runtime/index.ts']
+    .map((rel) => fileURLToPath(new URL(rel, import.meta.url)))
+    .find((p) => fs.existsSync(p));
+  if (!runtimeEntry) throw new Error('rosetack: the runtime source (src/runtime/index.ts) was not found next to the compiler');
   await esbuild.build({
     entryPoints: [runtimeEntry],
     bundle: true,
