@@ -109,11 +109,14 @@ export function ifMark(
   scope?: unknown
 ): string {
   const i = closes.length;
-  // The content renders the FIRST time the block shows, never before, and is then memoized
-  // for this render: a block that never shows costs nothing and a block that shows renders …
+  // The content renders the FIRST time the block shows, never before: the eager version
+  // crashed `{#if user()}{user().name}{/if}` …
   let snap: { html: string; closes: Close[] } | null = null;
   closes.push(() => {
-    if (!cond()) return null;
+    if (!cond()) {
+      snap = null;
+      return null;
+    }
     if (!snap) {
       const c: Close[] = [];
       snap = { html: String(fn(scope, c)), closes: c };
@@ -240,16 +243,24 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
   // Comments that live INSIDE an {#if}/{#each}/slot block belong to that block's OWN wire
   // pass …
   const nested = new Set<Comment>();
+  const open: number[] = []; // positions of the open {#if}/{#each} starts
   for (let i = 0; i < comments.length; i++) {
     const m = (comments[i].nodeValue ?? '').match(MARK_RE);
-    if (!m || (m[1] !== 'i' && m[1] !== 'l')) continue;
-    for (let j = i + 1; j < comments.length; j++) {
-      const em = (comments[j].nodeValue ?? '').match(END_RE);
-      if (em && em[1] === m[1] && +em[2] === +m[2]) {
-        for (let k = i + 1; k < j; k++) nested.add(comments[k]);
-        break;
-      }
+    if (m && (m[1] === 'i' || m[1] === 'l')) {
+      open.push(i);
+      continue;
     }
+    const em = (comments[i].nodeValue ?? '').match(END_RE);
+    if (!em) continue;
+    const key = em[1] + em[2];
+    let at = -1;
+    for (let k = open.length - 1; k >= 0; k--) {
+      const om = (comments[open[k]].nodeValue ?? '').match(MARK_RE)!;
+      if (om[1] + om[2] === key) { at = k; break; }
+    }
+    if (at < 0) continue; // an end with no open block: nothing to pair with
+    for (let k = open[at] + 1; k < i; k++) nested.add(comments[k]);
+    open.length = at; // pop this block and any inner block left unclosed
   }
 
   const ends = new Map<number, Comment>();
@@ -319,7 +330,12 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
           st.__st = undefined;
         }
         const r = (closes[idx] as (s?: unknown) => unknown)(scope) as { html: string; closes: unknown[] } | null;
-        if (!r) return;
+        if (!r) {
+          // Hidden. The client has now evaluated this block once, so from here on whatever
+          // sits between the anchors is client-rendered: a block the server left hidden …
+          st.__ever = true;
+          return;
+        }
         // First run adopts the server-rendered content (move out, wire, move back -
         // identity preserved); later runs clone the block template.
         let frag: DocumentFragment;
