@@ -1,0 +1,107 @@
+# The hybrid deploy on Kubernetes (consultant P0 §3 方案B) - the same split
+# `docker-compose.yml` runs …
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rosetack-static
+  labels: { app: rosetack, tier: static }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: rosetack, tier: static }
+  template:
+    metadata:
+      labels: { app: rosetack, tier: static }
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "8080"
+    spec:
+      containers:
+        - name: static
+          image: rosetack-static:latest
+          env:
+            - name: PORT
+              value: "8080"
+            - name: UPSTREAM
+              value: http://rosetack-dynamic:3000
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /, port: http }
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 64Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rosetack-static
+spec:
+  selector: { app: rosetack, tier: static }
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rosetack-dynamic
+  labels: { app: rosetack, tier: dynamic }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: rosetack, tier: dynamic }
+  template:
+    metadata:
+      labels: { app: rosetack, tier: dynamic }
+    spec:
+      containers:
+        - name: dynamic
+          image: rosetack:latest
+          # `rosetack serve` is the production runner: the stdlib cluster (one
+          # worker per core), bounded bodies, timeouts, graceful drain.
+          command: ["rosetack", "serve"]
+          env:
+            - name: PORT
+              value: "3000"
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: { path: /, port: http }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rosetack-dynamic
+spec:
+  # ClusterIP on purpose: the dynamic half is reached through the static
+  # half's UPSTREAM proxy, never directly.
+  type: ClusterIP
+  selector: { app: rosetack, tier: dynamic }
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: rosetack
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: rosetack-static
+                port:
+                  number: 80
