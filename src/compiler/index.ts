@@ -965,34 +965,9 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   const setterNames = new Map<string, string>();
   stateDecls.forEach((s) => setterNames.set(s.name, `set${capitalize(s.name)}`));
 
-  // Remove declarations from script, rewrite $setState to setters
-  let cleanScript = removeRanges(script, decls.map((d) => [d.start, d.end] as [number, number]));
-  cleanScript = cleanScript.replace(SETSTATE_RE, (_, key, val) => {
-    const trimmedKey = key.trim().replace(/^['"`]|['"`]$/g, '');
-    const setter = setterNames.get(trimmedKey) || `set${capitalize(trimmedKey)}`;
-    return `${setter}(${val})`;
-  });
-
-  // Replace bare state reads with getter calls (after decl removal). A plain regex would
-  // also rewrite state names inside string literals …
-  cleanScript = callifyStateReads(cleanScript, stateDecls.map((s) => s.name));
-
-  // The template gets the same treatment: the script auto-calls a bare state read, so
-  // `{liked}` must not silently render the getter's source text.
-  const templateCalled = callifyTemplateExprs(template, stateDecls.map((s) => s.name));
-  // Extract event bindings from the CALLED template (the same string the markup rewrite
-  // below reads, so the two can never disagree).
-  const wired = wireEventBindings(templateCalled, actionNames);
-  const eventBindings = wired.bindings;
-
-  // on:event={fn} -> data-on-event="fn" (wireEventBindings: brace-aware, so an inline
-  // arrow's own braces are part of the expression) …
-  const ssrTemplate = wired.template
-    .replace(SLOT_NAMED_RE, (_w, attrs) => `{__slot(${encodeSlotCall(attrs)})}`)
-    .replace(SLOT_RE, '{__slot__}');
-
-  // The render body's emission order, and why it is what it is: props -> script -> $state
-  // -> $data -> deltas The script comes FIRST so a top-level `const corpus = [...]` exists …
+  // The render body's emission order, and why it is what it is: props -> script (every
+  // top-level declaration left where the developer wrote it) -> hoisted nested declarations
+  // -> …
   const declCode = (d: (typeof decls)[number]): string => {
  // A component's state keys are namespaced by its file, so two components that both declare
  // `let open = $state(false)` no longer share one signal …
@@ -1008,8 +983,52 @@ export async function compileComponent(filePath: string, publicDir: string, scop
 const [${d.name}, set${capitalize(d.name)}] = state(${JSON.stringify(key)}, null);
 if (!__had_${d.name}) set${capitalize(d.name)}(await $data(${fn}));`;
   };
-  const stateDeclsCode = decls.filter((d) => d.kind === 'state').map(declCode).join('\n');
-  const dataDeclsCode = decls.filter((d) => d.kind === 'data').map(declCode).join('\n');
+
+  // Splice every top-level declaration back where it was written. The placeholder is a
+  // string literal: both rewrites below (the $setState rewrite and the bare-read callify)
+  // copy …
+  const nestedDecls: (typeof decls)[number][] = [];
+  let spliced = '';
+  let pos = 0;
+  decls.forEach((d, i) => {
+    // A top-level declaration is replaced by its placeholder (its generated code comes back
+    // after the rewrites) …
+    const top = braceDepthAt(script, d.start) === 0;
+    if (!top) nestedDecls.push(d);
+    spliced += script.slice(pos, d.start) + (top ? `'__rvdecl${i}__';` : '');
+    pos = d.end;
+  });
+  spliced += script.slice(pos);
+
+  // Rewrite $setState to setters, then replace bare state reads with getter calls. A plain
+  // regex would also rewrite state names inside string literals …
+  let cleanScript = spliced.replace(SETSTATE_RE, (_, key, val) => {
+    const trimmedKey = key.trim().replace(/^['"`]|['"`]$/g, '');
+    const setter = setterNames.get(trimmedKey) || `set${capitalize(trimmedKey)}`;
+    return `${setter}(${val})`;
+  });
+  cleanScript = callifyStateReads(cleanScript, stateDecls.map((s) => s.name));
+  // ...and put each top-level declaration back, exactly where it was written.
+  cleanScript = cleanScript.replace(/'__rvdecl(\d+)__';/g, (_m, i) => declCode(decls[Number(i)]));
+
+  // Only the nested declarations still ride the hoisted block (after the
+  // script, before the deltas - the position they have always had).
+  const stateDeclsCode = nestedDecls.filter((d) => d.kind === 'state').map(declCode).join('\n');
+  const dataDeclsCode = nestedDecls.filter((d) => d.kind === 'data').map(declCode).join('\n');
+
+  // The template gets the same treatment: the script auto-calls a bare state read, so
+  // `{liked}` must not silently render the getter's source text.
+  const templateCalled = callifyTemplateExprs(template, stateDecls.map((s) => s.name));
+  // Extract event bindings from the CALLED template (the same string the markup rewrite
+  // below reads, so the two can never disagree).
+  const wired = wireEventBindings(templateCalled, actionNames);
+  const eventBindings = wired.bindings;
+
+  // on:event={fn} -> data-on-event="fn" (wireEventBindings: brace-aware, so an inline
+  // arrow's own braces are part of the expression) …
+  const ssrTemplate = wired.template
+    .replace(SLOT_NAMED_RE, (_w, attrs) => `{__slot(${encodeSlotCall(attrs)})}`)
+    .replace(SLOT_RE, '{__slot__}');
 
   const stateKeys = decls.map((d) => d.name);
 
@@ -1348,16 +1367,54 @@ function extractDecls(script: string): Decl[] {
   return decls;
 }
 
-function removeRanges(text: string, ranges: Array<[number, number]>): string {
-  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
-  let out = '';
-  let pos = 0;
-  for (const [start, end] of sorted) {
-    out += text.slice(pos, start);
-    pos = end;
+/**
+ * Brace depth at `index`, with strings, template literals and comments
+ * skipped so their braces never count. A declaration at depth 0 is a
+ * top-level statement of the script: it may be replaced where it stands
+ * (BUG.md 2026.9.22 - the TDZ fix). Anything deeper lives inside a function
+ * body (an onMount callback) and must keep its scope.
+ */
+function braceDepthAt(src: string, index: number): number {
+  let depth = 0;
+  let i = 0;
+  while (i < index) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const quote = ch;
+      i++;
+      while (i < index) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === quote) { i++; break; }
+        // a ${...} inside a template literal is code again
+        if (quote === '`' && src[i] === '$' && src[i + 1] === '{') {
+          let d = 1;
+          i += 2;
+          while (i < index && d > 0) {
+            if (src[i] === '{') d++;
+            else if (src[i] === '}') d--;
+            i++;
+          }
+          continue;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i);
+      i = nl === -1 ? src.length : nl;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const close = src.indexOf('*/', i + 2);
+      i = close === -1 ? src.length : close + 2;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}') depth--;
+    i++;
   }
-  out += text.slice(pos);
-  return out;
+  return depth;
 }
 
 /**
