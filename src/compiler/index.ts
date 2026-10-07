@@ -3559,12 +3559,9 @@ setRefreshHook(async () => {
 
   const publicDir = path.join(root, 'public');
   if (fs.existsSync(publicDir)) {
-    const outPublic = path.join(outDir, 'public');
-    await fs.promises.mkdir(outPublic, { recursive: true });
-    const assets = await fs.promises.readdir(publicDir);
-    await Promise.all(
-      assets.map((a) => fs.promises.copyFile(path.join(publicDir, a), path.join(outPublic, a)))
-    );
+    // P0 (BUG.md 2026.9.22): public/ is copied RECURSIVELY. The flat version - readdir
+    // once, copyFile per entry - failed on the first subdirectory it met …
+    await fs.promises.cp(publicDir, path.join(outDir, 'public'), { recursive: true });
   }
 
  // The build's zero-JS lint report - every route, its verdict, and the reason. Printed on
