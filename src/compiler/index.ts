@@ -9,22 +9,14 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { pathToFileURL, fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
-// The error contract every compiler failure speaks: a stable code, the file, the line when
-// known, and the fix …
 import { RoseError, lineOf, lineAt } from './errors.js';
 export { RoseError, lineOf, lineAt, errorInfo } from './errors.js';
 export type { RoseErrorInfo } from './errors.js';
 
 const COMPONENT_RE = /<script>([\s\S]*?)<\/script>/;
 const TEMPLATE_RE = /<template>([\s\S]*?)<\/template>/;
-// <head> block: per-route document metadata (title/meta/link), compiled
-// without markers so the SSR output stays clean for <head> injection.
 const HEAD_RE = /<head>([\s\S]*?)<\/head>/;
-// <style> block: component CSS, scoped by a build-time attribute on the component's
-// top-level elements and inlined into the document …
 const STYLE_RE = /<style>([\s\S]*?)<\/style>/;
-// A declaration's initializer may carry TypeScript: a type argument (`$state<Record<string,
-// Post>>(...)`) and/or a cast (`$state(0) as Counter`).
 const DECL_RE = /(?:let|const|var)\s+(\w+)[^=]*=\s*\$(state|data)\b/g;
 const DECL_CAST_RE = /^\s+as\s+[^;\n]+/;
 const SETSTATE_RE = /\$setState\(([^,]+),\s*([^)]+)\)/g;
@@ -47,13 +39,8 @@ function encodeSlotCall(attrs: string): string {
     .map((m) => `['${m[1]}', (${m[2].trim()})]`);
   return `${JSON.stringify(name)}, [${pairs.join(', ')}]`;
 }
-// {#boundary}...{/boundary}: an error boundary - its content renders into its own string; a
-// throw anywhere inside swaps in a fallback instead of failing the whole page.
 const BOUNDARY_FALLBACK = '<p>This section failed to render.</p>';
-// API route handlers are exported functions named by HTTP method (pages/api/*.rose).
 const HTTP_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']);
-// A .rose <script> block is TypeScript: interfaces, annotations, `as`, generics. The
-// compiler's intermediates therefore hold TypeScript, and esbuild must STRIP the types …
 const TS_LOADER = { loader: { '.js': 'ts' as const } };
 
 export interface CompileResult {
@@ -174,7 +161,6 @@ function callifyStateReads(script: string, names: string[]): string {
     let i = 0;
     while (i < src.length) {
       const ch = src[i];
-      // string literal: copy verbatim
       if (ch === "'" || ch === '"') {
         let j = i + 1;
         while (j < src.length && src[j] !== ch) {
@@ -185,7 +171,6 @@ function callifyStateReads(script: string, names: string[]): string {
         i = j + 1;
         continue;
       }
-      // template literal: copy text verbatim, scan ${...} as code
       if (ch === '`') {
         out += ch;
         i++;
@@ -215,7 +200,6 @@ function callifyStateReads(script: string, names: string[]): string {
         i++;
         continue;
       }
-      // comments: copy verbatim
       if (ch === '/' && src[i + 1] === '/') {
         const nl = src.indexOf('\n', i);
         const end = nl === -1 ? src.length : nl;
@@ -230,7 +214,6 @@ function callifyStateReads(script: string, names: string[]): string {
         i = end;
         continue;
       }
-      // identifier: rewrite bare state reads only
       if (/[A-Za-z_$]/.test(ch)) {
         let j = i;
         while (j < src.length && /[\w$]/.test(src[j])) j++;
@@ -293,8 +276,6 @@ export function templateExprSpans(src: string): Array<{ start: number; end: numb
   while (i < src.length) {
     if (src[i] === '{') {
       const end = scanExprEnd(src, i);
-      // An empty `{}` is prose, not an expression (the old regex's `+` said
-      // the same thing): skipping it leaves the braces for emitChunk.
       if (end > i + 1) {
         spans.push({ start: i, end, expr: src.slice(i + 1, end) });
         i = end + 1;
@@ -570,15 +551,11 @@ function resolveRoseImports(script: string, fromFile: string, registry: RoseRegi
     }
     return hit;
   };
-  // A default import becomes a named one: the compiled module exports
-  // `render`, and the parent's `<Card>` tag calls exactly that.
   let rewritten = script.replace(/import\s+(\w+)\s+from\s*(['"])([^'"]+\.rose)\2/g, (whole, name, q, spec, at: number) => {
     const hit = resolve(spec, at);
     imports.push({ name, specifier: spec, index: hit.index });
     return `import { render as ${name} } from ${q}__rose_${hit.index}__${q}`;
   });
-  // A named import (`import { render as Card }`) keeps its clause; only the
-  // specifier becomes the placeholder.
   rewritten = rewritten.replace(/import\s*(\{[^}]*\})\s+from\s*(['"])([^'"]+\.rose)\2/g, (whole, clause, q, spec, at: number) => {
     const hit = resolve(spec, at);
     const alias = /\bas\s+(\w+)/.exec(clause)?.[1] ?? 'render';
@@ -615,7 +592,7 @@ const NODE_ONLY_SPEC = /^(?:node:|(?:fs|path|os|crypto|http|https|net|tls|stream
 function nodeOnlyImports(importStmts: string): string[] {
   const out: string[] = [];
   for (const m of importStmts.matchAll(/import\s+(type\s+)?[\s\S]*?from\s*['"]([^'"]+)['"]/g)) {
-    if (m[1]) continue; // `import type` never ships, so it cannot break the client bundle
+    if (m[1]) continue;
     if (NODE_ONLY_SPEC.test(m[2])) out.push(m[2]);
   }
   return out;
@@ -702,8 +679,6 @@ function scanSlotDecls(filePath: string): Array<{ name: string; props: string[] 
   } catch {
     return [];
   }
-  // Same template extraction compileComponent does: a <template> block when
-  // the file has one, otherwise everything that is not script/style/head.
   const noBlocks = src.replace(STYLE_RE, '');
   const tpl = noBlocks.match(TEMPLATE_RE)?.[1] ?? noBlocks.replace(HEAD_RE, '').replace(COMPONENT_RE, '').trim();
   const out: Array<{ name: string; props: string[] }> = [];
@@ -757,16 +732,13 @@ function hoistImports(script: string): { imports: string; rest: string } {
     }
     rest.push(line);
   }
-  if (buf) imports.push(buf.join('\n')); // unterminated import: keep it whole
+  if (buf) imports.push(buf.join('\n'));
   return { imports: imports.join('\n'), rest: rest.join('\n') };
 }
 
 export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map()): Promise<CompileResult> {
   let source = await fs.promises.readFile(filePath, 'utf-8');
- // Plugins see the raw source first: whatever they return is what the compiler parses.
   for (const p of plugins) {
-    // a runtime-only plugin (onRequest/onServe, no transform) has nothing to
-    // rewrite - it must not break the build for lacking a build-time hook
     if (!p.transform) continue;
     try {
       source = await p.transform(source, filePath);
@@ -779,19 +751,21 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     }
   }
 
-  // API route (pages/api/*.rose): no template, no state, no markers - the script's exported
-  // functions ARE the handlers …
   if (isApi) {
     const scriptMatch = source.match(COMPONENT_RE);
     const rawScript = scriptMatch?.[1] ?? '';
     const apiMethods = [...rawScript.matchAll(/(?:^|\n)\s*export\s+(?:async\s+)?function\s+(\w+)\s*\(/g)]
       .map((m) => m[1])
       .filter((name) => HTTP_METHODS.has(name));
-    // a handler that reads the request context cannot be baked: the bag is
-    // per-request, a baked body would freeze one request's answer
     const usesContext = /getContext\s*\(/.test(rawScript);
     const hasPrerender = !usesContext && /(?:^|\n)\s*export\s+(?:const|let|var)\s+prerender\s*=\s*true\b/.test(rawScript);
     const hoisted = hoistImports(resolveRoseImports(rawScript, filePath, registry).script);
+    const ownRuntimeImports = new Set(
+      [...rawScript.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]\.\/runtime\.js['"]/g)]
+        .flatMap((m) => m[1].split(',').map((s) => s.trim().split(/\s+as\s+/)[0]).filter(Boolean))
+    );
+    const helpers = API_RUNTIME_HELPERS.filter((n) => !ownRuntimeImports.has(n));
+    const runtimeImport = helpers.length > 0 ? `import { ${helpers.join(', ')} } from './runtime.js';\n` : '';
     return {
       ssr: '',
       client: '',
@@ -800,31 +774,23 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       guardName: null,
       style: '',
       hasParams: false,
-      api: `import { getContext, $query } from './runtime.js';\n${rewriteRoseImports(`${hoisted.imports}\n${hoisted.rest}`, 'ssr').trim()}`,
+      api: `${runtimeImport}${rewriteRoseImports(`${hoisted.imports}\n${hoisted.rest}`, 'ssr').trim()}`,
       apiMethods,
       hasPrerender,
       usesContext,
     };
   }
 
-  // strip the <head> block first, THEN the <style> block: a <style> written INSIDE <head>
-  // is head content (a route-level stylesheet - bug report 2026.9.22 11:46) …
   const sourceNoHead = source.replace(HEAD_RE, '');
   const styleMatch = sourceNoHead.match(STYLE_RE);
   const scopedStyle = styleMatch?.[1] ? scopeCss(styleMatch[1], scopeKey) : '';
   const sourceNoBlocks = sourceNoHead.replace(STYLE_RE, '');
 
   const scriptMatch = sourceNoBlocks.match(COMPONENT_RE);
- // Resolve `import Card from '../components/Card.rose'` against the build registry before
- // anything else looks at the script: the rewritten specifier (a `__rose_N__` placeholder) …
   const roseResolved = resolveRoseImports(scriptMatch?.[1] ?? '', filePath, registry);
   const rawScript = roseResolved.script;
   const roseImports = roseResolved.imports;
- // The imports (a component import above all) belong at module scope,
-  // not inside render() - hoisted here, emitted by the generators.
   const { imports: importStmts, rest: scriptNoImports } = hoistImports(rawScript);
- // The npm interop boundary, enforced instead of documented and hoped for. A page's or a
- // component's script ships to the browser - the $data bodies included …
   if (path.basename(filePath) !== '_middleware.rose') {
     for (const spec of nodeOnlyImports(importStmts)) {
       const at = importStmts.indexOf(spec);
@@ -842,11 +808,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       );
     }
   }
-  // A component (src/components/*.rose) is not a route: the build marks it in the registry
-  // with a `components/...` scope key …
   const isComponent = registry.get(filePath)?.scopeKey.startsWith('components/') ?? false;
- // Boundary, stated loudly at build time: a component renders INSIDE its parent's template
- // phase, which is synchronous by design (that is what keeps wire …
   if (isComponent && /\$data\s*\(/.test(rawScript)) {
     throw new RoseError(
       'E-EXPORT',
@@ -855,17 +817,10 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       { file: filePath, hint: 'move the fetch to the page (or the middleware) and pass the value down as a prop' },
     );
   }
-  // getContext() in the script makes the route dynamic: the request bag is per-request, so
-  // the build must not bake it and the servers must not answer it from a prerendered file.
   const usesContext = /getContext\s*\(/.test(rawScript) || /\$store\s*\(/.test(rawScript) || /\$query\s*\(/.test(rawScript);
-  // an exported `params` marks a dynamic route for prerender enumeration
   const hasParams = /(?:^|\n)\s*export\s+(?:(?:const|let|var)\s+|(?:async\s+)?function\s+)params\b/.test(rawScript);
-  // an exported `revalidate = N` opts the route into stale-while-revalidate: the baked file
-  // is served for up to N seconds …
   const revalidateMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+revalidate\s*=\s*(\d+)\s*;?/);
   const revalidate = revalidateMatch ? Number(revalidateMatch[1]) : undefined;
-  // P1: an exported `prefetch = '...'` sets the app-global link-prefetch strategy - 'off',
-  // 'hover' …
   const prefetchMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+prefetch\s*=\s*['"`](\w+)['"`]\s*;?/);
   const prefetch = prefetchMatch ? prefetchMatch[1] : undefined;
   if (prefetch && !['off', 'hover', 'viewport', 'all'].includes(prefetch)) {
@@ -875,8 +830,6 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       { file: filePath, line: lineAt(rawScript, prefetchMatch), hint: "prefetch is the app-global link strategy, declared once in the root _layout.rose: 'off' | 'hover' (default) | 'viewport' | 'all'" },
     );
   }
- // `export const vitals = true` turns on the client-side web-vitals hook (runtime
- // reportVitals). App-global like prefetch, declared once (the root layout).
   const vitalsMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+vitals\s*=\s*([^;\n]+)\s*;?/);
   const vitals = vitalsMatch ? vitalsMatch[1].trim() === 'true' : undefined;
   if (vitalsMatch && !vitals) {
@@ -886,8 +839,6 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       { file: filePath, line: lineAt(rawScript, vitalsMatch), hint: 'omit the export entirely, or set it to exactly true - the web-vitals hook is opt-in per app' },
     );
   }
- // The bundle mode - the fix for the large-app architecture gap. 'inline' (the default) is
- // the single-document mode: the whole client bundle rides inside the HTML, one request …
   const bundleMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+bundle\s*=\s*['"`](\w+)['"`]\s*;?/);
   const bundle = bundleMatch ? bundleMatch[1] : undefined;
   if (bundle && !['inline', 'split'].includes(bundle)) {
@@ -897,12 +848,8 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       { file: filePath, line: lineAt(rawScript, bundleMatch), hint: "'inline' (default) is the single-document mode; 'split' is mode B for large apps - route-level chunks, loaded on demand" },
     );
   }
- // The compiler decides zero-JS, not the developer. This is the same "does anything here
- // need the client bundle" predicate that Used to REFUSE `csr = false`: event wiring in the …
   const csrMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+csr\s*=\s*(true|false)\s*;?/);
   const csr: boolean | undefined = csrMatch ? csrMatch[1] !== 'false' : undefined;
-  // P0-2 (bug report): `export const buffer = true` keeps this route off the streaming path
-  // - see the Compiled flag.
   const bufferMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+buffer\s*=\s*(true|false)\s*;?/);
   const buffer: boolean | undefined = bufferMatch ? bufferMatch[1] !== 'false' : undefined;
   if (csr === false) {
@@ -922,7 +869,6 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     }
   }
 
-  // An exported `headers = { ... }` sets this route's response headers
   let headers: Record<string, string> | undefined;
   const headersLiteral = extractObjectLiteral(rawScript, 'headers');
   if (headersLiteral) {
@@ -946,8 +892,6 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     headers = value as Record<string, string>;
   }
 
-  // An exported `csp = { nonce: true }` switches this route from the hashed policy to a
-  // per-request nonce . The hash is the stronger default
   let cspNonce: boolean | undefined;
   const cspLiteral = extractObjectLiteral(rawScript, 'csp');
   if (cspLiteral) {
@@ -972,40 +916,21 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     cspNonce = nonce === true;
   }
 
-  // Top-level `export` statements (e.g. `export const params = {...}` for dynamic-route
-  // prerendering) are hoisted to module scope: the script body itself is embedded inside …
   const { clean: scriptNoExports, exports: exportStmts, actions, props, guard } = extractExports(scriptNoImports);
   const script = scriptNoExports;
   const actionNames = new Set(actions.map((a) => a.name));
 
- // Does anything in this component need the client bundle?
   const clientReasons: string[] = [];
-  if (/\son:[a-z]+\s*=/.test(source)) clientReasons.push('event wiring (on:)');                       // event wiring in the template
-  // P1-3 (bug report): a bare <form method="POST"> is the progressive-
-  // enhancement path, not a reason to ship JavaScript. With the bundle the
-  // bootstrap intercepts the submit and adopts the response in place; without
-  // it the browser performs the native POST and the server re-renders the
-  // page - the action runs either way. Only a form WIRED to the client (an
-  // on: handler, a $action dispatch) needs the runtime, and that wiring is
-  // already a reason above, so a native form must not force the bundle onto
-  // its page. This is what lets a CMS ship a real search form at zero JS.
+  if (/\son:[a-z]+\s*=/.test(source)) clientReasons.push('event wiring (on:)');
   if (/<form[^>]*\son:[a-z]+\s*=/i.test(source) || /\$action:|data-on-/.test(source)) {
     clientReasons.push('a form bound to a client dispatch ($action)');
   }
   const lifecycle = rawScript.match(/\b(?:onMount|onCleanup|refresh|adopt|\$action|\$setState)\s*\(/);
-  if (lifecycle) clientReasons.push(`${lifecycle[0].replace(/\s*\($/, '')}()`);                        // lifecycle / client-only APIs
-  // A server action alone is NOT a reason either (P1-3): the native POST runs
-  // it on the server and re-renders, which is the whole progressive-
-  // enhancement story. The in-place adopt is the enhancement a page opts into
-  // with on: wiring, not a tax every action page pays.
+  if (lifecycle) clientReasons.push(`${lifecycle[0].replace(/\s*\($/, '')}()`);
   const needsClient = clientReasons.length > 0;
 
- // The predicate is SYNTACTIC, so a component that ships no runtime is scanned for the
- // shapes that would silently need one …
   const jsWarnings: string[] = [];
   if (!needsClient) {
-    // comments are prose, not code (see stripComments) - a sentence that happens to end in
-    // "document." must not warn, and a commented-out handler must not either.
     const codeOnly = stripComments(source);
     const scriptCodeOnly = stripComments(rawScript);
     if (/\son[a-z]+\s*=\s*["'][^"']*["']/i.test(codeOnly)) {
@@ -1017,44 +942,31 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     if (/\b(?:eval|new Function)\s*\(/.test(scriptCodeOnly)) {
       jsWarnings.push('eval()/new Function() - client code the predicate cannot see');
     }
-    // Browser-only globals. The script block is embedded inside render() on BOTH sides …
     if (/\b(?:document|window|localStorage|sessionStorage)\s*\.|\b(?:add|remove)EventListener\s*\(|\brequestAnimationFrame\s*\(|\bMutationObserver\b|\bnavigator\s*\.|\blocation\s*\.\s*(?:href|assign|replace|reload|pathname|search|hash|origin)\b|\b(?:setTimeout|setInterval)\s*\(/.test(scriptCodeOnly)) {
       jsWarnings.push('browser-only code (document./window./addEventListener/a timer/...) - a JS-free document never ships this script to the browser, so it throws on the server or runs there and never reaches the client; if the route needs the browser, set csr = true');
     }
   }
 
   const templateMatch = sourceNoBlocks.match(TEMPLATE_RE);
-  // the <head> block was already stripped above (before the scoped-style match) …
   const headContent = source.match(HEAD_RE)?.[1] ?? '';
   const rawTemplate = templateMatch
     ? templateMatch[1]
     : sourceNoBlocks.replace(COMPONENT_RE, '').trim();
-  // a component with styles carries its scope attribute on every top-level
-  // element, so its rules match only its own subtree
   const template = scopedStyle
     ? injectScopeAttr(inlineImages(rawTemplate, publicDir), scopeKey)
     : inlineImages(rawTemplate, publicDir);
 
-  // Extract state / data declarations with balanced-paren scanning
   const decls = extractDecls(script);
   const stateDecls = decls.filter((d) => d.kind === 'state');
 
-  // setter name per state: setCount
   const setterNames = new Map<string, string>();
   stateDecls.forEach((s) => setterNames.set(s.name, `set${capitalize(s.name)}`));
 
-  // The render body's emission order, and why it is what it is: props -> script (every
-  // top-level declaration left where the developer wrote it) -> hoisted nested declarations
-  // -> …
   const declCode = (d: (typeof decls)[number]): string => {
- // A component's state keys are namespaced by its file, so two components that both declare
- // `let open = $state(false)` no longer share one signal …
     const key = isComponent ? `${scopeKey}:${d.name}` : d.name;
     if (d.kind === 'state') {
       return `const [${d.name}, ${setterNames.get(d.name)!}] = state(${JSON.stringify(key)}, ${d.expr});`;
     }
-    // $data: fetch only when this key has no value yet (server: always after
-    // clearRequestState; client: only on first visit or client-side nav)
     const isFn = d.expr.includes('=>') || d.expr.startsWith('function');
     const fn = isFn ? d.expr : `() => (${d.expr})`;
     return `const __had_${d.name} = hasState(${JSON.stringify(key)});
@@ -1062,15 +974,10 @@ const [${d.name}, set${capitalize(d.name)}] = state(${JSON.stringify(key)}, null
 if (!__had_${d.name}) set${capitalize(d.name)}(await $data(${fn}));`;
   };
 
-  // Splice every top-level declaration back where it was written. The placeholder is a
-  // string literal: both rewrites below (the $setState rewrite and the bare-read callify)
-  // copy …
   const nestedDecls: (typeof decls)[number][] = [];
   let spliced = '';
   let pos = 0;
   decls.forEach((d, i) => {
-    // A top-level declaration is replaced by its placeholder (its generated code comes back
-    // after the rewrites) …
     const top = braceDepthAt(script, d.start) === 0;
     if (!top) nestedDecls.push(d);
     spliced += script.slice(pos, d.start) + (top ? `'__rvdecl${i}__';` : '');
@@ -1078,66 +985,44 @@ if (!__had_${d.name}) set${capitalize(d.name)}(await $data(${fn}));`;
   });
   spliced += script.slice(pos);
 
-  // Rewrite $setState to setters, then replace bare state reads with getter calls. A plain
-  // regex would also rewrite state names inside string literals …
   let cleanScript = spliced.replace(SETSTATE_RE, (_, key, val) => {
     const trimmedKey = key.trim().replace(/^['"`]|['"`]$/g, '');
     const setter = setterNames.get(trimmedKey) || `set${capitalize(trimmedKey)}`;
     return `${setter}(${val})`;
   });
   cleanScript = callifyStateReads(cleanScript, stateDecls.map((s) => s.name));
-  // ...and put each top-level declaration back, exactly where it was written.
   cleanScript = cleanScript.replace(/'__rvdecl(\d+)__';/g, (_m, i) => declCode(decls[Number(i)]));
 
-  // Only the nested declarations still ride the hoisted block (after the
-  // script, before the deltas - the position they have always had).
   const stateDeclsCode = nestedDecls.filter((d) => d.kind === 'state').map(declCode).join('\n');
   const dataDeclsCode = nestedDecls.filter((d) => d.kind === 'data').map(declCode).join('\n');
 
-  // The template gets the same treatment: the script auto-calls a bare state read, so
-  // `{liked}` must not silently render the getter's source text.
   const templateCalled = callifyTemplateExprs(template, stateDecls.map((s) => s.name));
-  // Extract event bindings from the CALLED template (the same string the markup rewrite
-  // below reads, so the two can never disagree).
   const wired = wireEventBindings(templateCalled, actionNames);
   const eventBindings = wired.bindings;
 
-  // on:event={fn} -> data-on-event="fn" (wireEventBindings: brace-aware, so an inline
-  // arrow's own braces are part of the expression) …
   const ssrTemplate = wired.template
     .replace(SLOT_NAMED_RE, (_w, attrs) => `{__slot(${encodeSlotCall(attrs)})}`)
     .replace(SLOT_RE, '{__slot__}');
 
   const stateKeys = decls.map((d) => d.name);
 
- // The local name -> module map for the components this file imports, handed to the
- // template compiler so `<Card title={x}>` becomes a call to the imported module's render() …
   const comps = new Map(roseImports.map((r) => {
     const abs = path.resolve(path.dirname(filePath), r.specifier);
     const hit = registry.get(abs)!;
     return [r.name, { index: hit.index, slots: hit.slots }] as const;
   }));
   const compiledTemplate = compileTemplate(ssrTemplate, 'h', '__c', null, 0, true, comps);
-  // head block: no markers (esc() inline) - the whole block re-renders per call, so one
-  // reactive closure drives document title/meta on navigation.
   const compiledHead = headContent.trim() ? compileHead(headContent) : '';
-  // A named slot in the template needs the __slot() helper in the module.
   const hasNamedSlots = /<slot\s+[^>]*\bname\s*=/.test(template);
 
-  // Actions ship in the SSR module only; the client bundle gets every other
-  // export (params, sync helpers) but never an action body.
   const ssrExports = actions.length > 0 ? `${exportStmts}\n${actions.map((a) => a.stmt).join('\n')}` : exportStmts;
- // The guard is emitted at the SSR module's scope, beside the actions it fronts …
   const ssrGuard = guard ? `\n${guard}` : '';
-  // pages/_middleware.rose is a hook module, not a route: no template, no state, no head.
   const isMiddleware = path.basename(filePath) === '_middleware.rose';
   const ssr = isMiddleware
     ? `${RUNTIME_IMPORTS}\n\n${importStmts}\n\n${ssrExports}\n${ssrGuard}\n\n${cleanScript}\n`
     : generateSSR(cleanScript, compiledTemplate, stateDeclsCode, ssrExports, compiledHead, props, hasNamedSlots, importStmts, isComponent, ssrGuard, actions.length > 0, dataDeclsCode);
   const client = generateClient(cleanScript, compiledTemplate, stateDeclsCode, eventBindings, exportStmts, compiledHead, props, hasNamedSlots, importStmts, isComponent, dataDeclsCode);
 
-  // One rewrite for both bundles and every branch above: the `__rose_N__` placeholder
-  // resolves to this bundle's own module path …
   return {
     ssr: rewriteRoseImports(ssr, 'ssr'),
     client: rewriteRoseImports(client, 'client'),
@@ -1205,8 +1090,6 @@ function scopeCss(css: string, key: string): string {
       const block = clean.slice(i + 1, j - 1);
       const sel = prelude.trim();
       if (sel.startsWith('@')) {
-        // at-rule: keep the prelude, scope the inner rules (keyframes pass
-        // through: their 0%/from/to "selectors" are not selectors)
         out += `${sel}{${/^@(?:-[\w]+-)?keyframes/.test(sel) ? minifyDecls(block) : scopeCss(block, key)}}`;
       } else if (sel) {
         const scoped = sel.split(',').map((s) => `${attr} ${s.trim()}`).join(',');
@@ -1240,7 +1123,6 @@ function injectScopeAttr(template: string, key: string): string {
       break;
     }
     out += template.slice(i, lt);
-    // scan one tag, respecting quoted attribute values
     let j = lt + 1;
     let quote = '';
     while (j < template.length) {
@@ -1251,12 +1133,11 @@ function injectScopeAttr(template: string, key: string): string {
       else if (c === '>') break;
       j++;
     }
-    const tagText = template.slice(lt, j + 1); // includes < and >
+    const tagText = template.slice(lt, j + 1);
     const closing = /^<\//.test(tagText);
     const nameMatch = tagText.match(/^<\/?([a-zA-Z][\w-]*)/);
     const selfClosing = /\/>$/.test(tagText) || (nameMatch && VOID_TAGS.has(nameMatch[1].toLowerCase()));
     if (nameMatch && !closing && depth === 0 && !selfClosing) {
-      // inject before the closing > (or before a trailing />)
       const injectAt = tagText.endsWith('/>') ? tagText.length - 2 : tagText.length - 1;
       out += tagText.slice(0, injectAt) + attr + tagText.slice(injectAt);
       depth++;
@@ -1271,7 +1152,6 @@ function injectScopeAttr(template: string, key: string): string {
 
 const VOID_TAGS = new Set(['img', 'br', 'hr', 'input', 'meta', 'link', 'source', 'wbr']);
 
-// Trade-off: tolerate leading indentation - .rose script blocks are indented
 const EXPORT_RE = /^[ \t]*export\s+(?:(const|let|var)|(?:async\s+)?function)\s+(\w+)/gm;
 
 /**
@@ -1312,28 +1192,20 @@ function extractObjectLiteral(script: string, name: string): string | null {
   return script.slice(start, i);
 }
 
-// Exported for `rosetack check`: it synthesizes a module declaration for every imported
-// .rose component from the SAME prop parse the compiler uses …
 export function extractExports(script: string): { clean: string; exports: string; actions: Array<{ name: string; stmt: string }>; props: Array<{ name: string; def: string | null }>; guard: string } {
   const stmts: string[] = [];
   const actions: Array<{ name: string; stmt: string }> = [];
- // `export let` is a PROP, not a module-scope value - it is read from the caller's props
- // object per invocation.
   const props: Array<{ name: string; def: string | null }> = [];
- // `export async function beforeAction(name, form)` is the page's action GUARD - it runs
- // before every action and vetoes with an ActionError.
   const guards: string[] = [];
   let out = '';
   let pos = 0;
   let m: RegExpExecArray | null;
   EXPORT_RE.lastIndex = 0;
   while ((m = EXPORT_RE.exec(script))) {
-    const kind = m[1]; // const/let/var, or undefined for function
-    const start = m.index + m[0].indexOf('export'); // skip leading indentation
+    const kind = m[1];
+    const start = m.index + m[0].indexOf('export');
     let i = start + m[0].length - m[0].indexOf('export');
     if (kind) {
-      // balanced scan: object/array literals, calls, arrows end at their
-      // matching close; primitive literals end at `;` or a plain newline.
       let depth = 0;
       while (i < script.length) {
         const ch = script[i];
@@ -1358,7 +1230,6 @@ export function extractExports(script: string): { clean: string; exports: string
       }
       if (script[i] === ';') i++;
     } else {
-      // function declaration: skip the parameter list, balance the body
       while (i < script.length && script[i] !== '{') i++;
       let depth = 0;
       while (i < script.length) {
@@ -1379,15 +1250,13 @@ export function extractExports(script: string): { clean: string; exports: string
     const asyncFn = stmt.match(/^export\s+async\s+function\s+(\w+)/);
     const anyFn = stmt.match(/^export\s+(?:async\s+)?function\s+(\w+)/);
     if (anyFn?.[1] === 'beforeAction') {
-      guards.push(stmt); // the guard: server-only, never an action target
+      guards.push(stmt);
     } else if (asyncFn) {
-      actions.push({ name: asyncFn[1], stmt }); // server-only: kept out of the client bundle
+      actions.push({ name: asyncFn[1], stmt });
     } else if (kind === 'let') {
- // A prop. The declaration never reaches module scope - the generated render reads it from
- // the props object (with this default) …
       const pm = stmt.match(/^export\s+let\s+(\w+)\s*(?:=\s*([\s\S]*?))?\s*;?$/);
       if (pm) props.push({ name: pm[1], def: pm[2]?.trim() ?? null });
-      else stmts.push(stmt); // a destructuring pattern: not a prop, keep it shared
+      else stmts.push(stmt);
     } else {
       stmts.push(stmt);
     }
@@ -1402,8 +1271,6 @@ function extractDecls(script: string): Decl[] {
   DECL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
   while ((m = DECL_RE.exec(script))) {
-    // The regex matched up to `$state`/`$data`; what follows is an optional type-argument
-    // list and then the call.
     let j = m.index + m[0].length;
     const skipSpace = () => { while (j < script.length && /\s/.test(script[j])) j++; };
     skipSpace();
@@ -1415,12 +1282,12 @@ function extractDecls(script: string): Decl[] {
         else if (ch === '>' && script[j - 1] !== '=') {
           depth--;
           if (depth === 0) { j++; break; }
-        } else if (ch === '=' && script[j + 1] === '>') j++; // `=>`: both chars are one token
+        } else if (ch === '=' && script[j + 1] === '>') j++;
         j++;
       }
       skipSpace();
     }
-    if (script[j] !== '(') continue; // `$state` used as a value, not a call
+    if (script[j] !== '(') continue;
     const open = j + 1;
     let depth = 1;
     let i = open;
@@ -1463,7 +1330,6 @@ function braceDepthAt(src: string, index: number): number {
       while (i < index) {
         if (src[i] === '\\') { i += 2; continue; }
         if (src[i] === quote) { i++; break; }
-        // a ${...} inside a template literal is code again
         if (quote === '`' && src[i] === '$' && src[i + 1] === '{') {
           let d = 1;
           i += 2;
@@ -1564,7 +1430,7 @@ function findBlock(src: string, kind: 'if' | 'each' | 'boundary'): RegExpExecArr
       closeRe.lastIndex = i;
       const nextOpen = head.exec(src);
       const nextClose = closeRe.exec(src);
-      if (!nextClose) break; // this open never closes: not a block, look past it
+      if (!nextClose) break;
       if (nextOpen && nextOpen.index < nextClose.index) {
         depth++;
         i = nextOpen.index + nextOpen[0].length;
@@ -1650,15 +1516,10 @@ function compileTemplate(
   const nextId = () => `${depth}_${blockId++}`;
 
   while (remaining.length > 0) {
-    // nesting-aware: an inner block's close tag must not end its parent
     const ifMatch = findBlock(remaining, 'if');
     const eachMatch = findBlock(remaining, 'each');
     const boundaryMatch = findBlock(remaining, 'boundary');
-    // The first top-level expression, found with the literal-aware scanner
-    // (templateExprSpans) rather than a flat `[^{}]+` regex …
     const firstExpr = templateExprSpans(remaining)[0];
-    // The same RegExpExecArray shape findBlock returns (an array plus `index`),
-    // so every call site below reads it exactly as it read the old regex match.
     const exprMatch = firstExpr
       ? Object.assign([remaining.slice(firstExpr.start, firstExpr.end + 1), firstExpr.expr], { index: firstExpr.start }) as unknown as RegExpExecArray
       : null;
@@ -1686,14 +1547,9 @@ function compileTemplate(
       const call = autoCall(cond);
       const id = nextId();
       const innerScope = scope ?? '__s';
-      // Inner markers live in the block's OWN closes array, so wiring an
-      // adopted/cloned block never re-touches the parent's markers.
       const inner = compileTemplate(content.trim(), 'h', '__c', innerScope, depth + 1, markers, comps);
       result += `const __b${id} = (__s, __c) => { let h = ''; ${inner} return h; };\n`;
       if (markers) {
-        // The content renders the FIRST time the block shows, never before - see the
-        // runtime's ifMark for why the eager version crashed `{#if
-        // user()}{user().name}{/if}`.
         result += `${acc} += ifMark(${closes}, () => (${call}), __b${id}${scope ? `, ${scope}` : ''});\n`;
       } else {
         result += `${acc} += (${call}) ? __b${id}(${scope ?? 'undefined'}, []) : '';\n`;
@@ -1705,7 +1561,6 @@ function compileTemplate(
       if (before) result += emitChunk(before, acc, closes, scope);
       const call = autoCall(items);
       const id = nextId();
-      // Rename the item variable to the block's scope parameter - INSIDE EXPRESSIONS ONLY.
       const itemRe = new RegExp(`\\b${item}\\b`, 'g');
       let scoped = '';
       let lastSpan = 0;
@@ -1727,8 +1582,6 @@ function compileTemplate(
       const before = remaining.substring(0, earliest.index);
       if (before) result += emitChunk(before, acc, closes, scope);
       const id = nextId();
-      // Error boundary: the content renders into its OWN string and is only appended on
-      // success - a throw anywhere inside swaps in the fallback …
       const catchesAction = /\$action:|<form[\s>]/.test(content);
       const inner = compileTemplate(content.trim(), 'h', closes, scope, depth + 1, markers, comps);
       result += `const __b${id} = (__c) => { let h = ''; ${inner} return h; };\n`;
@@ -1739,7 +1592,6 @@ function compileTemplate(
       result += `${acc} += __bd${id};\n`;
       remaining = remaining.substring(earliest.index + earliest.match[0].length);
     } else if (earliest.type === 'comp') {
- // <Card prop={x}>...</Card> -> Card(closes, children, props, slots).
       const tag = earliest.tag!;
       if (tag.start > 0) result += emitChunk(remaining.substring(0, tag.start), acc, closes, scope);
       const entry = comps.get(tag.name)!;
@@ -1755,14 +1607,10 @@ function compileTemplate(
         rest = remaining.substring(closeIdx + tag.name.length + 3);
       }
       const { def, named } = splitSlots(childrenSrc);
-      // Default children render at CALL time with the enclosing scope (inside an {#each}
-      // that scope is the item), exactly like a layout's children.
       const hasChildren = def.trim().length > 0;
       if (hasChildren) {
         result += `const __ch${id} = (__s, __c) => { let h = ''; ${compileTemplate(def, 'h', '__c', scope, depth + 1, markers, comps)} return h; };\n`;
       }
-      // Named slots are functions of the object the child passes in AND of a marker array
-      // of their own: their content is a block scoped to that object (see SLOT_HELPER) …
       const slotFns = named.map(([nm, src]) => {
         const decl = entry.slots.find((s) => s.name === nm);
         let content = src;
@@ -1781,15 +1629,11 @@ function compileTemplate(
       const propsObj = parseCompAttrs(tag.attrs)
         .filter((a) => a.name !== 'slot')
         .map((a) => {
-          // on:click={fn} is an event outward: the child receives it as the `onClick` prop
-          // and calls it - no extra machinery, a prop is a function like any other value.
           const key = a.name.startsWith('on:') ? `on${capitalize(a.name.slice(3))}` : a.name;
           const val = a.kind === 'expr' ? `(${a.value})` : a.kind === 'str' ? JSON.stringify(a.value) : 'true';
           return `${JSON.stringify(key)}: ${val}`;
         })
         .join(', ');
-      // The imported binding IS the child's render function (a default `import Card from
-      // '...rose'` compiles to `import { render as Card }`), so the call is direct …
       const childrenArg = hasChildren ? `__ch${id}(${scope ?? 'undefined'}, ${closes})` : `''`;
       result += `${acc} += ${tag.name}(${closes}, ${childrenArg}, { ${propsObj} }, { ${slotFns.join(', ')} });\n`;
       remaining = rest;
@@ -1803,25 +1647,18 @@ function compileTemplate(
         remaining = remaining.substring(earliest.index + earliest.match[0].length);
         continue;
       }
-      // <slot name="x" item={post}> -> the child's named slot, rendered from the parent's
-      // content with the object the child passes in.
       const slotCall = /^__slot\((['"])(\w+)\1, \[([\s\S]*)\]\)$/.exec(trimmed);
       if (slotCall) {
         if (before) result += emitChunk(before, acc, closes, scope);
-        // The slot renders markup, so it is concatenated raw - esc() would turn the
-        // parent's own elements into text.
         result += `${acc} += __slotBlock(${closes}, __sl, ${JSON.stringify(slotCall[2])}, [${slotCall[3]}]);\n`;
         remaining = remaining.substring(earliest.index + earliest.match[0].length);
         continue;
       }
-      // P1-2 (bug report): {@html expr} is the explicit reverse of esc() - trusted HTML,
-      // emitted verbatim.
       const rawMatch = /^@html\s+([\s\S]+)$/.exec(trimmed);
       if (rawMatch) {
         if (before) result += emitChunk(before, acc, closes, scope);
         const expr = rawMatch[1].trim();
         if (!markers) {
-          // head block: the value is markup, so it is concatenated raw
           result += `${acc} += String(${expr} ?? '');\n`;
         } else {
           const fn = scope ? `(${scope}) => (${expr})` : `() => (${expr})`;
@@ -1830,7 +1667,6 @@ function compileTemplate(
         remaining = remaining.substring(earliest.index + earliest.match[0].length);
         continue;
       }
-      // attr={expr} -> reactive attribute; otherwise a text marker
       const attrMatch = before.match(/([\w-]+)=\s*$/);
       if (attrMatch) {
         const lit = before.slice(0, before.length - attrMatch[0].length);
@@ -1838,8 +1674,6 @@ function compileTemplate(
         result += emitAttr(attrMatch[1], trimmed, acc, closes, scope, markers);
       } else {
         if (before) result += emitChunk(before, acc, closes, scope);
-        // A marker whose value is followed by LITERAL TEXT needs an end marker: the wire
-        // patches the text node after the start marker …
         const after = remaining.substring(earliest.index + earliest.match[0].length);
         const pair = after.length > 0 && !/^<[a-zA-Z/!]/.test(after) && !after.startsWith('{');
         result += emitText(trimmed, acc, closes, scope, markers, pair);
@@ -2049,8 +1883,6 @@ function splitSlots(src: string): { def: string; named: Array<[string, string]> 
         if (closeIdx < 0) throw new RoseError('E-TEMPLATE', `unclosed <${nm[2]}> inside slot="${slotName}"`, { hint: `add the matching </${nm[2]}> inside the slot content` });
         const tail = `</${nm[2]}>`;
         const inner = src.slice(end, closeIdx);
-        // The same rule one level down: a slot= INSIDE a named slot's
-        // content is nested too, and the child would silently never call it.
         rejectNestedSlot(inner, slotName);
         named.set(slotName, (named.get(slotName) ?? '') + stripped + inner + tail);
         elemDepth = Math.max(0, elemDepth - 1);
@@ -2072,9 +1904,6 @@ function emitChunk(text: string, acc: string, closes: string, scope: string | nu
   return `${acc} += ${JSON.stringify(text)};\n`;
 }
 
-// --- Build-time image inlining ------------------------------------------- One fewer
-// request per small local image: <img src="/logo.svg"> ships as a data URI inside the …
-
 const IMG_RE = /<img\b(?:[^<>]|\{[^{}]*\})*>/g;
 const IMG_MIME: Record<string, string> = {
   '.png': 'image/png',
@@ -2085,13 +1914,12 @@ const IMG_MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
 };
-// Trade-off: fixed 4 KB cap; make it configurable when a real app cares
 const INLINE_IMG_MAX = 4096;
 
 function inlineImages(template: string, publicDir: string): string {
   return template.replace(IMG_RE, (tag) => {
-    const src = tag.match(/\bsrc="(\/[^"{}]+)"/); // static, site-root-relative only
-    if (!src) return tag; // reactive/remote/missing src: leave it alone
+    const src = tag.match(/\bsrc="(\/[^"{}]+)"/);
+    if (!src) return tag;
     const ext = path.extname(src[1]).toLowerCase();
     const mime = IMG_MIME[ext];
     if (!mime) return tag;
@@ -2099,10 +1927,9 @@ function inlineImages(template: string, publicDir: string): string {
     try {
       file = fs.readFileSync(path.join(publicDir, src[1]));
     } catch {
-      return tag; // not in public/ at build time: keep the URL, server 404s honestly
+      return tag;
     }
     if (file.length > INLINE_IMG_MAX) return tag;
-    // SVG inlines as text (percent-encoded for #, ", %); binaries as base64
     const uri = ext === '.svg'
       ? `data:image/svg+xml,${file.toString('utf-8').replace(/%/g, '%25').replace(/#/g, '%23').replace(/\{/g, '%7B').replace(/\}/g, '%7D').replace(/"/g, '%22')}`
       : `data:${mime};base64,${file.toString('base64')}`;
@@ -2118,7 +1945,6 @@ function inlineImages(template: string, publicDir: string): string {
  */
 function emitText(expr: string, acc: string, closes: string, scope: string | null, markers = true, pair = false): string {
   if (!markers) {
-    // head block: inline escaped value, no marker comment (clean SSR html)
     return `${acc} += esc(${expr});\n`;
   }
   const fn = scope ? `(${scope}) => (${expr})` : `() => (${expr})`;
@@ -2145,9 +1971,14 @@ function compileSlot(acc: string): string {
   return `${acc} += String(children);\n`;
 }
 
-// The runtime's public surface, as one import line. Three generators emit it (page SSR,
-// page client, the middleware module) …
 const RUNTIME_IMPORTS = `import { state, setState, $data, hasState, esc, refresh, onMount, onCleanup, getContext, $query, $t, bestLocale, localeDir, ensureLocale, loadLocale, handlers, $cookies, $sessionCookie, $store, ActionError, $actionError, $actionErrorOrThrow, $boundaryFallback, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, ifMark, eachMark, headMark, rawMark } from './runtime.js';`;
+
+const API_RUNTIME_HELPERS = RUNTIME_IMPORTS
+  .replace(/^import\s*\{/, '')
+  .replace(/\}\s*from[\s\S]*$/, '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 /**
  * `export let title = 'x'` -> a per-invocation const read from the
@@ -2162,8 +1993,6 @@ function propsCode(props: Array<{ name: string; def: string | null }>): string {
     .join('\n');
 }
 
-// The named-slot helpers, identical in both bundles . __slot resolves the parent's slot
-// function and builds the object its <slot name item={...}> declared …
 const SLOT_HELPER = `const __slot = (sl, name, pairs) => {
   const fn = sl[name];
   if (typeof fn !== 'function') return null;
@@ -2183,19 +2012,13 @@ const __slotBlock = (closes, sl, name, pairs) => {
 };`;
 
 function generateSSR(script: string, templateFn: string, stateDeclsCode: string, exports = '', headFn = '', props: Array<{ name: string; def: string | null }> = [], namedSlots = false, imports = '', isComponent = false, guard = '', hasActions = false, dataDeclsCode = ''): string {
-  // The head block renders to a clean html string (no markers) and is wrapped in an h
-  // marker pair: renderPage extracts it for <head> injection …
   const headCode = headFn
     ? `
 const __head = () => { let __hd = ''; ${headFn} return __hd; };
 __html += headMark(closes, __head);`
     : '';
-  // A page's actions live at MODULE scope (the server entry imports them and dispatches by
-  // name), where render()'s per-state setters do not exist …
   const actionState = hasActions ? `
 const $setState = (key, value) => setState(key, value);` : '';
-  // A page's render is async ($data awaits); a component's is not - its parent calls it
-  // inside a string concatenation (`h += Card(...)`) …
   return `
 ${RUNTIME_IMPORTS}
 
@@ -2238,13 +2061,9 @@ function generateClient(
   isComponent = false,
   dataDeclsCode = ''
 ): string {
-  // Handlers live on a shared global (the runtime's `handlers` registry) so one delegated
-  // listener per event type can dispatch for any component, including freshly cloned nodes.
   const handlerRegistry = eventBindings.length > 0
     ? `Object.assign(handlers, { ${eventBindings.map((b) => b.fn).join(', ')} });`
     : '';
-  // The same $setState helper the SSR module defines for its actions - the client bundle
-  // needs it too …
   const clientSetState = eventBindings.length > 0
     ? `const $setState = (key, value) => setState(key, value);`
     : '';
@@ -2285,7 +2104,7 @@ const layoutsOf = (infos: RouteInfo[], idx: number): number[] =>
   infos
     .map((li, i) => ({ li, i }))
     .filter(({ li }) => li.isLayout && isAncestorDir(li.filePath, infos[idx].filePath))
-    .sort((a, b) => b.li.filePath.length - a.li.filePath.length) // deepest first
+    .sort((a, b) => b.li.filePath.length - a.li.filePath.length)
     .map(({ i }) => i);
 
 /**
@@ -2296,8 +2115,6 @@ const layoutsOf = (infos: RouteInfo[], idx: number): number[] =>
 const routeShipsNoJs = (infos: RouteInfo[], compiled: CompileResult[], i: number): boolean => {
   if (compiled[i].csr === true) return false;
   if (compiled[i].needsClient) return false;
-  // a layout needing the client bundles every document under it: its
-  // handlers would be dead code in a runtime-less document
   return !layoutsOf(infos, i).some((li) => compiled[li].needsClient);
 };
 
@@ -2402,8 +2219,6 @@ for (const el of document.querySelectorAll('[data-rosetack]')) {
 export async function buildProject(root: string, outDir: string): Promise<{ routes: RouteInfo[]; bundle: string }> {
   await fs.promises.mkdir(outDir, { recursive: true });
 
-  // stale intermediates from an older build layout must not survive into the
-  // deploy dir (they used to live directly in outDir)
   const stale = (await fs.promises.readdir(outDir)).filter((f) =>
     /^(?:comp-\d+\.(?:ssr|client)|runtime|(?:server|client)-entry)\.js$/.test(f));
   await Promise.all(stale.map((f) => fs.promises.rm(path.join(outDir, f), { force: true })));
@@ -2411,8 +2226,6 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
   const pageFiles = await scanRoseFiles(root);
   const compFiles = await scanComponentFiles(root);
   const files = [...pageFiles, ...compFiles];
- // A build that silently produces nothing is the worst possible failure mode (an empty
- // dist/ deploys as a blank site).
   if (pageFiles.length === 0) {
     throw new RoseError(
       'E-ROUTE',
@@ -2421,17 +2234,12 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
     );
   }
   const infos = files.map((f) => ({ ...getRouteInfo(f, root) }));
- // rosetack.config.js: the plugins and the i18n options , loaded fresh per build so the dev
- // server's hot rebuild picks up config edits.
   const config = await loadConfig(root);
   const plugins = config.plugins;
-  // scope key: the component's path under pages/ (index, _layout, blog/[id])
   const scopeKeys = files.map((f, i) => {
     const base = infos[i].isComponent ? path.join(root, 'src') : path.join(root, 'src', 'pages');
     return path.relative(base, f).replace(/\\/g, '/').replace(/\.rose$/, '');
   });
- // The build-wide import registry: absolute path -> module index, scope key, and the named
- // slots the component declares.
   const registry: RoseRegistry = new Map(
     files.map((f, i) => [f, { index: i, scopeKey: scopeKeys[i], slots: scanSlotDecls(f) }])
   );
@@ -2439,8 +2247,6 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
     files.map((f, i) => compileComponent(f, path.join(root, 'public'), scopeKeys[i], infos[i].isApi, plugins, registry))
   );
 
-  // A component that needs the client drags every page that imports it into the client
-  // bundle - the page renders it, so it must be able to resume it.
   const importsOf = new Map<number, number[]>();
   files.forEach((_, i) => {
     const list: number[] = [];
@@ -2451,8 +2257,6 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
     }
     importsOf.set(i, list);
   });
-  // The walk reports WHICH dependency needs the client, so the build's lint
-  // line names the component instead of the page.
   const needyDep = (i: number, seen = new Set<number>()): string | null => {
     if (compiled[i].needsClient) return path.basename(files[i]);
     if (seen.has(i)) return null;
@@ -2472,8 +2276,6 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
     }
   });
 
-  // Reachability: a component no page (transitively) imports ships in neither
-  // bundle - not the server's, not the client's.
   const reachable = new Set<number>();
   const visit = (i: number) => {
     if (reachable.has(i)) return;
@@ -2488,16 +2290,12 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
     if (!infos[i].isComponent) visit(i);
   });
 
-  // Every component's scoped CSS in one stylesheet, inlined into the shell:
-  // styles ship inside the document like the JS bundle - zero requests.
   const styles = compiled
     .map((c, i) => (reachable.has(i) ? c.style : ''))
     .filter(Boolean).join('\n');
   if (styles) await fs.promises.writeFile(path.join(outDir, 'styles.css'), styles);
   else await fs.promises.rm(path.join(outDir, 'styles.css'), { force: true });
 
- // i18n: every JSON file in src/locales/ is a language. The dictionaries are baked into
- // BOTH bundles at build time …
   let locales: Record<string, Record<string, string>> = {};
   try {
     for (const f of await fs.promises.readdir(path.join(root, 'src', 'locales'))) {
@@ -2505,13 +2303,11 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
       locales[f.slice(0, -5)] = JSON.parse(await fs.promises.readFile(path.join(root, 'src', 'locales', f), 'utf-8'));
     }
   } catch {
-    locales = {}; // no src/locales/: the app ships no translations
+    locales = {};
   }
   const defaultLocale = locales.en ? 'en' : Object.keys(locales).sort()[0] ?? 'en';
   const localesJson = JSON.stringify(locales).replace(/</g, '\\u003c');
 
- // Which dictionaries ride in the CLIENT bundle. Default: all of them, so a locale switch
- // stays a zero-request navigation.
   const preload: string[] = config.i18n.preload ?? Object.keys(locales);
   const packed = Object.keys(locales).filter((l) => !preload.includes(l));
   for (const l of preload) {
@@ -2526,18 +2322,12 @@ export async function buildProject(root: string, outDir: string): Promise<{ rout
   const clientLocales = Object.fromEntries(Object.keys(locales).filter((l) => !packed.includes(l)).map((l) => [l, locales[l]]));
   const clientLocalesJson = JSON.stringify(clientLocales).replace(/</g, '\\u003c');
 
-  // Intermediates (component modules, shared runtime, bundle entries) live in a build dir
-  // that is removed before returning: both bundles are fully self-contained …
   const buildDir = path.join(outDir, '.build');
   await fs.promises.rm(buildDir, { recursive: true, force: true });
   await fs.promises.mkdir(buildDir, { recursive: true });
 
- // The runtime half of the plugins. A transform already ran at build time (in
- // compileComponent); onRequest/onResponse must run per request INSIDE the server bundle …
   const runtimePlugins = plugins.filter((p) => p && (p.onRequest || p.onResponse));
   if (runtimePlugins.length > 0) {
-    // Relative from .build/, so the build works from any cwd (`rosetack build <dir>` from
-    // elsewhere).
     const configRel = path.relative(buildDir, path.join(root, 'rosetack.config.js')).replace(/\\/g, '/');
     await fs.promises.writeFile(path.join(buildDir, 'plugins.js'), `// Generated by rosetack - the runtime half of rosetack.config.js. Do not edit.
 // Bundled into dist/server.js: these hooks run per request on every server
@@ -2554,8 +2344,6 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
 `);
   }
 
-  // Shared runtime module, bundled once into client and server output. The runtime ships
-  // WITH THE COMPILER …
   const runtimeEntry = ['../runtime/index.ts', '../src/runtime/index.ts']
     .map((rel) => fileURLToPath(new URL(rel, import.meta.url)))
     .find((p) => fs.existsSync(p));
@@ -2570,8 +2358,6 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
   });
 
   for (let i = 0; i < compiled.length; i++) {
-    // api routes compile to a handler module (no render): still an
-    // intermediate, still removed with the rest of the build dir
     const src = compiled[i].api ?? compiled[i].ssr;
     await fs.promises.writeFile(path.join(buildDir, `comp-${i}.ssr.js`), src);
     if (!infos[i].isApi) {
@@ -2583,13 +2369,10 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
     .map((info, i) => ({ info, i }))
     .filter(({ info }) => !info.isLayout && !info.isNotFound && !info.isError && !info.isApi && !info.isMiddleware && !info.isComponent);
 
-  // API routes (pages/api/*.rose) dispatch handlers, never render HTML: they live in the
-  // server bundle only and are excluded from the client route table entirely.
   const apiRoutes = infos
     .map((info, i) => ({ info, i }))
     .filter(({ info }) => info.isApi);
 
-  // Compose render chains: page wrapped by its layouts (deepest first)
   const compose = (idx: number): string => {
     let expr = `render_${idx}`;
     for (const i of layoutsOf(infos, idx)) {
@@ -2598,45 +2381,31 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
     return expr;
   };
 
- // Mode B. `export const bundle = 'split'` (declared once, the root layout) turns every
- // route's client module into its own chunk: the document references /client.js externally …
   const bundleMode = compiled.find((c) => c.bundle)?.bundle ?? 'inline';
   const split = bundleMode === 'split';
-  // The chain a route's chunk graph must load: the page first, then its layouts
-  // deepest-first - exactly compose()'s nesting order …
   const chainOf = (idx: number): number[] => [idx, ...layoutsOf(infos, idx)];
-  // Mode B's loader expression: literal dynamic imports (esbuild needs the paths statically
-  // analyzable to emit one chunk per module) …
   const loaderInner = (idx: number): string =>
     `load: () => loadChain([${chainOf(idx).map((i) => `() => import('./comp-${i}.client.js')`).join(', ')}])`;
   const loaderOf = (idx: number): string => `{ ${loaderInner(idx)} }`;
 
- // The compiler decides zero-JS, not the developer. A route ships no client bundle - no
- // runtime, no state script, zero JavaScript …
   const routeNoJs = (i: number): boolean => routeShipsNoJs(infos, compiled, i);
 
   const serverImports = compiled
     .map((_, i) => {
-      if (!reachable.has(i)) return ''; // an unimported component ships nowhere
+      if (!reachable.has(i)) return '';
       if (infos[i].isMiddleware) {
-        // pages/_middleware.rose: server-only, imported as a namespace so a missing
-        // `handle` export is simply "no middleware" (null), never a build error
         return `import * as middlewareMod from './comp-${i}.ssr.js';`;
       }
       if (infos[i].isApi) {
-        // api route: import its HTTP-method handlers (aliased per component)
         const names = compiled[i].apiMethods ?? [];
         const handlerImports = names.map((n) => `${n} as ${n}_${i}`).join(', ');
         return handlerImports
           ? `import { ${handlerImports} } from './comp-${i}.ssr.js';`
           : `import './comp-${i}.ssr.js';`;
       }
-      // a page's server actions are imported alongside its render; layouts
-      // and the 404 page never receive POSTs, so they never need one
       const isPage = !infos[i].isLayout && !infos[i].isNotFound;
       const names = isPage ? compiled[i].actionNames : [];
       const actionImports = names.map((n) => `${n} as ${n}_${i}`).join(', ');
- // The action guard rides the same import, server-only like the actions it fronts
       const guardImport = isPage && compiled[i].guardName ? `beforeAction as beforeAction_${i}` : '';
       const named = [actionImports, guardImport].filter(Boolean).join(', ');
       return named
@@ -2645,25 +2414,17 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
     })
     .join('\n');
 
-  // pages/404.rose renders for unmatched routes (SSR + client), wrapped in
-  // its layouts like any other page; absent -> the built-in plain 404.
   const nfIdx = infos.findIndex((info) => info.isNotFound);
   const notFoundRender = nfIdx >= 0 ? (split ? loaderOf(nfIdx) : compose(nfIdx)) : 'null';
 
-  // pages/500.rose renders for routes whose render throws (a dead $data source, a bad
-  // expression): the page degrades instead of crashing the response …
   const errIdx = infos.findIndex((info) => info.isError);
   const errorRender = errIdx >= 0 ? (split ? loaderOf(errIdx) : compose(errIdx)) : 'null';
 
-  // pages/_middleware.rose: the request interceptor (absent -> null).
   const middlewareIdx = infos.findIndex((info) => info.isMiddleware);
 
   const serverRoutes = pages
     .map(({ info, i }) => {
-      // actions: name -> imported fn, so a POST's __action field …
       const actionMap = compiled[i].actionNames.map((n) => `${n}: ${n}_${i}`).join(', ');
-      // csr: false rides on the route so renderPage/renderPageStream can drop the state
-      // script + bundle from the document (; the decision is the compiler's since #29).
       if (compiled[i].csr === false && compiled[i].needsClient) {
         throw new RoseError(
           'E-EXPORT',
@@ -2684,11 +2445,7 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
         }
       }
       const csrFlag = routeNoJs(i) ? ', csr: false' : '';
-      // P0-2 (bug report): `buffer = true` rides on the route so the servers can keep it
-      // off the streaming path …
       const bufferFlag = compiled[i].buffer ? ', buffer: true' : '';
- // Guard - runs before every action of this route (null when the
-      // page exports no beforeAction)
       const guardFlag = compiled[i].guardName ? `, guard: beforeAction_${i}` : '';
       return `{ pattern: '${info.pattern}', path: '${info.routePath}', render: ${compose(i)}, actions: ${actionMap ? `{ ${actionMap} }` : 'null'}${guardFlag}${csrFlag}${bufferFlag} }`;
     })
@@ -3228,8 +2985,6 @@ export async function renderPageStream(pathname, write, shellOpen, clientTag) {
     ...TS_LOADER,
   });
 
-  // api routes and the middleware have no client module: they are server-only handlers /
-  // interceptors.
   const clientImports = split ? '' : compiled
     .map((_, i) => ({ i }))
     .filter(({ i }) => !infos[i].isApi && !infos[i].isMiddleware && reachable.has(i))
@@ -3242,18 +2997,12 @@ export async function renderPageStream(pathname, write, shellOpen, clientTag) {
       : `{ pattern: '${info.pattern}', render: ${compose(i)} }`))
     .join(',\n  ');
 
-  // P1: the app-global prefetch strategy, declared once (the root layout) as `export const
-  // prefetch = 'off' | 'hover' | 'viewport' | 'all'`.
   const prefetchMode = compiled.find((c) => c.prefetch)?.prefetch ?? 'all';
- // The client-side web-vitals hook, declared once (the root layout) as `export const vitals
- // = true`. First declaration wins, app-global like prefetch.
   const vitalsOn = compiled.some((c) => c.vitals === true);
   const vitalsBlock = vitalsOn
  ? `\n// the app asked for web-vitals - measure once, at boot, and let the\n// app decide where the numbers go (one 'rosetack:vitals' CustomEvent per metric).\nreportVitals;\n`
     : '';
 
- // The <html lang dir> tracker only exists when the app actually has a [lang] route - an
- // app without i18n pays nothing for it …
   const hasLang = infos.some((i) => i.pattern.includes(':lang'));
   const langDirBlock = hasLang
     ? `      // <html lang dir> follows the route - the one part of the document
@@ -3710,8 +3459,6 @@ setRefreshHook(async () => {
 `;
   await fs.promises.writeFile(path.join(buildDir, 'client-entry.js'), clientEntry);
   if (split) {
- // Mode B: esbuild code splitting. One chunk per route module, the shared runtime in its
- // own vendor chunk …
     await fs.promises.rm(path.join(outDir, 'chunks'), { recursive: true, force: true });
     await esbuild.build({
       entryPoints: [path.join(buildDir, 'client-entry.js')],
@@ -3739,22 +3486,19 @@ setRefreshHook(async () => {
     });
   }
 
- // The mount entry. Both modes produce a stable /client.js, so one verbatim file serves
- // either - the host page includes it, the containers declare their routes …
   await fs.promises.writeFile(path.join(outDir, 'mount.js'), MOUNT_ENTRY);
 
-  // the deploy dir now holds only real artifacts
   await fs.promises.rm(buildDir, { recursive: true, force: true });
 
   const publicDir = path.join(root, 'public');
   if (fs.existsSync(publicDir)) {
-    // P0 (BUG.md 2026.9.22): public/ is copied RECURSIVELY. The flat version - readdir
-    // once, copyFile per entry - failed on the first subdirectory it met …
     await fs.promises.cp(publicDir, path.join(outDir, 'public'), { recursive: true });
+    // Browsers ask for /favicon.ico without being told to: an app that ships one in public/
+    // gets it at the root of the build too, so every server …
+    const favicon = path.join(publicDir, 'favicon.ico');
+    if (fs.existsSync(favicon)) await fs.promises.copyFile(favicon, path.join(outDir, 'favicon.ico'));
   }
 
- // The build's zero-JS lint report - every route, its verdict, and the reason. Printed on
- // every build (dev rebuilds included) so the decision is auditable instead of silent.
   console.log('rosetack zero-JS report:');
   for (const line of buildReport(infos, compiled)) console.log('  ' + line);
   for (const { info, i } of pages) {
@@ -3820,22 +3564,14 @@ function getRouteInfo(filePath: string, root: string): RouteInfo {
   const relative = path.relative(pagesDir, filePath).replace(/\\/g, '/');
   const withoutExt = relative.replace(/\.rose$/, '');
   const base = path.posix.basename(withoutExt);
- // A component (src/components/**) is not a route at all - it is imported by one.
- // Everything below still runs so a broken file reports a sane routePath in build errors …
   const isComponent = filePath.replace(/\\/g, '/').includes('/src/components/');
   const isLayout = !isComponent && base === '_layout';
   const isNotFound = !isComponent && base === '404';
   const isError = !isComponent && base === '500';
-  // pages/api/*.rose: Web-standard handler routes (JSON in, JSON out), never
-  // HTML pages - they dispatch by method and never reach the client bundle.
   const isApi = !isComponent && (withoutExt === 'api' || withoutExt.startsWith('api/'));
-  // pages/_middleware.rose: the request interceptor. It runs before every render and is not
-  // a route: it matches nothing and never reaches the client bundle.
   const isMiddleware = !isComponent && withoutExt === '_middleware';
 
   let parts = withoutExt.split('/').filter((p) => p !== '_layout');
-  // a trailing `index` segment names its directory (blog/index -> /blog,
-  // api/index -> /api); only the root index collapses to '/'
   if (parts.length > 1 && parts[parts.length - 1] === 'index') parts = parts.slice(0, -1);
   const routeParts = parts.map((part) =>
     part.startsWith('[') && part.endsWith(']') ? `:${part.slice(1, -1)}` : part

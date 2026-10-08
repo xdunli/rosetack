@@ -1,0 +1,14 @@
+{
+  "name": "rosetack-oauth",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "rosetack dev",
+    "build": "rosetack build",
+    "preview": "rosetack preview",
+    "serve": "rosetack serve"
+  },
+  "dependencies": {
+    "rosetack": "latest"
+  }
+}
