@@ -9,6 +9,6 @@
     "serve": "rosetack serve"
   },
   "dependencies": {
-    "rosetack": "file:../.."
+    "rosetack": "latest"
   }
 }
