@@ -1,0 +1,15 @@
+{
+  "name": "rosetack-blog-pg",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "rosetack dev",
+    "build": "rosetack build",
+    "preview": "rosetack preview",
+    "serve": "rosetack serve"
+  },
+  "dependencies": {
+    "pg": "^8.13.0",
+    "rosetack": "file:../.."
+  }
+}
