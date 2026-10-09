@@ -1,9 +1,4 @@
-/**
- * rosetack Runtime - Zero-hydration, compile-time reactivity
- * Target: < 2KB gzipped
- */
-
-// === Reactive Primitives ===
+// rosetack Runtime - Zero-hydration, compile-time reactivity Target: < 2KB gzipped
 
 type Subscriber = () => void;
 type Cleanup = () => void;
@@ -11,12 +6,10 @@ type SignalEntry = { value: unknown; subs: Set<Subscriber> };
 
 let currentEffect: (() => void) | null = null;
 
-// Trade-off: global signal map, shared across all inlined modules
 let signalMap: Map<string, SignalEntry> =
   (globalThis as any).__rosetack_signalMap ?? new Map();
 (globalThis as any).__rosetack_signalMap = signalMap;
 
-// One get-or-create helper shared by state / setState / resumeState.
 function entry(key: string, initial: unknown): { value: unknown; subs: Set<Subscriber> } {
   const e = signalMap.get(key) ?? { value: initial, subs: new Set<Subscriber>() };
   signalMap.set(key, e);
@@ -24,8 +17,6 @@ function entry(key: string, initial: unknown): { value: unknown; subs: Set<Subsc
 }
 
 export function state<T>(key: string, initial: T): [() => T, (v: T) => void] {
- // The key belongs to whoever is rendering, so a mount's navigation
-  // can drop exactly its own keys (see resetContainerFx).
   ownerKeys()?.add(key);
   const e = entry(key, initial);
 
@@ -52,12 +43,8 @@ export function setState<T>(key: string, value: T): void {
   e.subs.forEach((fn: Subscriber) => fn());
 }
 
-// Effects are tracked so client-side navigation can dispose the old ones.
-// Each cleanup removes itself, so locally disposed effects do not leak.
 const cleanups = new Set<Cleanup>();
 
-// Per-container ownership. A mount (dist/mount.js) renders a rosetack app inside a FOREIGN
-// page, and a page can host several mounts …
 let fxOwner: object | null = null;
 const fxByOwner = new WeakMap<object, Set<Cleanup>>();
 const keysByOwner = new WeakMap<object, Set<string>>();
@@ -74,19 +61,12 @@ const ownerKeys = (): Set<string> | null => {
   return s;
 };
 
-/** Attribute everything the current render creates to `container` (null = the
- *  document's global bookkeeping). The client entry sets this around every
- *  mount render and clears it after. */
+// Attribute everything the current render creates to `container` (null = the document's global bookkeeping).
 export function setFxOwner(container: object | null): void {
   fxOwner = container;
 }
 
-/**
- * Dispose everything ONE container created - its effects, its onCleanups, the
- * state keys its render seeded, and the render caches - leaving every other
- * container (and the document) untouched. A mount's navigation calls this
- * instead of the global reset; the document path keeps the global pair.
- */
+// Dispose everything ONE container created - its effects, its onCleanups, the state keys its render seeded.
 export function resetContainerFx(container: object): void {
   const set = fxByOwner.get(container);
   if (set) {
@@ -107,7 +87,7 @@ export function effect(fn: () => void): Cleanup {
     try {
       fn();
     } catch {
-      // subscriber may be stale; ignore
+      
     }
   };
   const prev = currentEffect;
@@ -122,8 +102,6 @@ export function effect(fn: () => void): Cleanup {
   return cleanup;
 }
 
-// === HTML escaping (server-side interpolation safety) ===
-
 const ESC_MAP: Record<string, string> = {
   '&': '&amp;',
   '<': '&lt;',
@@ -135,9 +113,6 @@ const ESC_MAP: Record<string, string> = {
 export function esc(v: unknown): string {
   return String(v).replace(/[&<>"']/g, (c) => ESC_MAP[c]);
 }
-
-// === Generated-code marker helpers === Every reactive marker in every generated module is
-// emitted through these five functions …
 
 type Close = (s?: unknown) => unknown;
 
@@ -158,8 +133,6 @@ export function ifMark(
   scope?: unknown
 ): string {
   const i = closes.length;
-  // The content renders the FIRST time the block shows, never before: the eager version
-  // crashed `{#if user()}{user().name}{/if}` …
   let snap: { html: string; closes: Close[] } | null = null;
   closes.push(() => {
     if (!cond()) {
@@ -214,15 +187,9 @@ export function rawMark(closes: Close[], fn: Close, arg?: unknown): string {
   return `<!--\u27e6i:${i}\u27e7-->` + r.html + `<!--\u27e6/i:${i}\u27e7-->`;
 }
 
-// === Reactive DOM wiring (client) ===
-
 const MARK_RE = /^\u27e6([milh]):(\d+)\u27e7$/;
-// `m` ends a text marker whose value is followed by literal text:
-// the pair bounds exactly the value, so patching it cannot eat the prose.
 const END_RE = /^\u27e6\/([milh]):(\d+)\u27e7$/;
 
-// Comments already handled by a nested wire() pass (e.g. inside an adopted {#if} block)
-// must not be re-processed by the outer pass with the wrong closes array.
 const wired = new WeakSet<Node>();
 
 /** Parse an html string into a DocumentFragment. */
@@ -232,14 +199,8 @@ export function tpl(html: string): DocumentFragment {
   return t.content;
 }
 
-// === Document head (<head> blocks) ===
-
-// Marks the head elements rosetack manages, so stale ones can be removed when a route's
-// head changes and user-authored <head> content is never touched.
 const HEAD_ATTR = 'data-rosetack-head';
 
-// The delegated-event handler registry: every compiled module registers its handlers here
-// (Object.assign(handlers, { ...
 export const handlers: Record<string, (e: Event) => void> =
   (globalThis as { __rosetack_handlers?: Record<string, (e: Event) => void> }).__rosetack_handlers ??= {};
 
@@ -257,14 +218,10 @@ export const handlers: Record<string, (e: Event) => void> =
  */
 export function applyHead(html: string): void {
   const seen = new Set<string>();
-  // tag -> how many unkeyed elements of that tag came before (the server's
-  // mergeHeadBlocks counts the same way over the same block order)
   const positional = new Map<string, number>();
   const frag = tpl(html);
   const title = frag.querySelector('title');
   if (title) {
-    // Manage the title element directly: the document.title setter would update the FIRST
-    // title element in tree order …
     let cur = document.head.querySelector('title');
     if (!cur) {
       cur = document.createElement('title');
@@ -276,8 +233,6 @@ export function applyHead(html: string): void {
   for (const el of Array.from(frag.children)) {
     if (el.tagName === 'TITLE') continue;
     const tag = el.tagName.toLowerCase();
-    // Bug report 2026.9.22 11:46: a head element with no name/property/rel/ charset
-    // attribute used to be dropped here in silence …
     const identity = el.getAttribute('name')
       ?? el.getAttribute('property')
       ?? el.getAttribute('rel')
@@ -290,7 +245,7 @@ export function applyHead(html: string): void {
       positional.set(tag, n + 1);
       managed = `${tag}:#${n}`;
     }
-    if (seen.has(managed)) continue; // first block wins: page over layout
+    if (seen.has(managed)) continue;
     seen.add(managed);
     el.setAttribute(HEAD_ATTR, managed);
     document.head.appendChild(el);
@@ -310,7 +265,6 @@ export function clearHead(): void {
 export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Cleanup {
   let holder: Node = root;
   if (root.nodeType === 11) {
-    // DocumentFragment: wrap so querySelectorAll sees the root element too
     const div = document.createElement('div');
     div.appendChild(root);
     holder = div;
@@ -323,10 +277,8 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
   const walker = document.createTreeWalker(holder, NodeFilter.SHOW_COMMENT);
   while (walker.nextNode()) comments.push(walker.currentNode as Comment);
 
-  // Comments that live INSIDE an {#if}/{#each}/slot block belong to that block's OWN wire
-  // pass …
   const nested = new Set<Comment>();
-  const open: number[] = []; // positions of the open {#if}/{#each} starts
+  const open: number[] = [];
   for (let i = 0; i < comments.length; i++) {
     const m = (comments[i].nodeValue ?? '').match(MARK_RE);
     if (m && (m[1] === 'i' || m[1] === 'l')) {
@@ -341,9 +293,9 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
       const om = (comments[open[k]].nodeValue ?? '').match(MARK_RE)!;
       if (om[1] + om[2] === key) { at = k; break; }
     }
-    if (at < 0) continue; // an end with no open block: nothing to pair with
+    if (at < 0) continue;
     for (let k = open[at] + 1; k < i; k++) nested.add(comments[k]);
-    open.length = at; // pop this block and any inner block left unclosed
+    open.length = at;
   }
 
   const ends = new Map<number, Comment>();
@@ -353,8 +305,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     if (m) ends.set(+m[2], c);
   }
 
-  // Head blocks are collected during the walk and applied afterwards as ONE effect over the
-  // whole route's head: the blocks render in document order …
   const headBlocks: Array<{ idx: number; start: Comment; end: Comment; nodes: ChildNode[] }> = [];
 
   for (const c of comments) {
@@ -366,8 +316,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     const idx = +m[2];
 
     if (kind === 'h') {
-      // Document head: the closure re-renders the <head> block (no inner
-      // markers), so one effect drives title/meta for this route.
       const end = ends.get(idx);
       if (!end) continue;
       const nodes: ChildNode[] = [];
@@ -379,8 +327,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
       }
       headBlocks.push({ idx, start: c, end, nodes });
     } else if (kind === 'm') {
-      // Text: update the text node that follows the marker comment. When the marker is a
-      // PAIR (value followed by literal text) …
       let target = c.nextSibling;
       if (!target || target.nodeType !== 3) {
         target = document.createTextNode('');
@@ -400,8 +346,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
         tn.nodeValue = String((closes[idx] as (s?: unknown) => unknown)(scope));
       });
     } else if (kind === 'i') {
-      // Conditional block: first run adopts the server-rendered content in
-      // place (node identity preserved); later runs swap in a fresh clone.
       const anchor = c;
       const end = ends.get(idx);
       if (!end) continue;
@@ -414,13 +358,9 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
         }
         const r = (closes[idx] as (s?: unknown) => unknown)(scope) as { html: string; closes: unknown[] } | null;
         if (!r) {
-          // Hidden. The client has now evaluated this block once, so from here on whatever
-          // sits between the anchors is client-rendered: a block the server left hidden …
           st.__ever = true;
           return;
         }
-        // First run adopts the server-rendered content (move out, wire, move back -
-        // identity preserved); later runs clone the block template.
         let frag: DocumentFragment;
         if (st.__ever) {
           frag = tpl(r.html);
@@ -434,8 +374,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
             n = nx;
           }
         }
- // r.scope is set by a named slot's block: its content is scoped to the object the child
- // passed in, exactly like a list item.
         const disp = wire(frag, r.closes, (r as { scope?: unknown }).scope ?? scope);
         const nodes = Array.from(frag.childNodes);
         const parent = anchor.parentNode!;
@@ -443,7 +381,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
         st.__st = { nodes, disp };
       });
     } else {
-      // List: rebuild items between the start and end anchors
       const start = c;
       const end = ends.get(idx);
       if (!end) continue;
@@ -472,9 +409,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     }
   }
 
-  // Apply head blocks, then drop the inert placeholder nodes from the page body. A
-  // top-level wire with no head blocks (route without <head>) clears the previous route's
-  // managed …
   if (root === document.getElementById('app')) {
     if (headBlocks.length > 0) {
       const blocks = headBlocks;
@@ -491,7 +425,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     } else if (root.nodeType !== 11) clearHead();
   }
 
-  // Attributes: data-b="K:attrName"
   const els = (holder as Element).querySelectorAll('[data-b]');
   els.forEach((el) => {
     const spec = el.getAttribute('data-b')!;
@@ -516,10 +449,6 @@ export function resetEffects(): void {
   cleanups.clear();
 }
 
-// === Server Data Fetching ($data) ===
-
-// Trade-off: cache keyed by function source, cleared per request/navigation.
-// Upgrade path: explicit keys if two $data calls share identical source.
 let dataCache = new Map<string, Promise<unknown>>();
 
 export function $data<T>(fn: () => T | Promise<T>): Promise<T> {
@@ -532,16 +461,12 @@ export function $data<T>(fn: () => T | Promise<T>): Promise<T> {
   return p as Promise<T>;
 }
 
-// Per-request isolation: state + data cache reset before each SSR render. The request
-// context bag is NOT reset here: it is owned by the middleware pass (runMiddleware) …
 export function clearRequestState(): void {
   signalMap.clear();
   dataCache.clear();
   pendingDeltas.clear();
 }
 
-// === Request query (P0-1) === The parsed query string of the request being rendered
-// (?page=2&q=x -> {page:'2',q:'x'}) …
 let requestQuery: Record<string, string> = {};
 let prefetchOverride: Record<string, string> | null = null;
 
@@ -563,8 +488,6 @@ export function setPrefetchOverride(q: Record<string, string> | null): void {
   prefetchOverride = q;
 }
 
-// === Request context === A per-request bag: pages/_middleware.rose fills it
-// (getContext().user = ...) and $data, server actions and api handlers read it.
 let requestContext: Record<string, unknown> = {};
 
 export function getContext(): Record<string, unknown> {
@@ -598,7 +521,7 @@ export async function isolateStateAsync<T>(
 ): Promise<{ result: T; state: Map<string, SignalEntry>; mounts: Array<() => void>; cleanups: Set<Cleanup> }> {
   const savedSignals = signalMap;
   const savedData = dataCache;
-  const savedDeltas = new Map(pendingDeltas); // a prefetch render must not consume a delta
+  const savedDeltas = new Map(pendingDeltas);
   pendingDeltas.clear();
   const savedMounts = mountQueue.splice(0, mountQueue.length);
   const savedCleanups = new Set(cleanups);
@@ -617,8 +540,8 @@ export async function isolateStateAsync<T>(
     signalMap = savedSignals;
     dataCache = savedData;
     pendingDeltas.clear();
-    savedDeltas.forEach((d, k) => pendingDeltas.set(k, d)); // restore what was pending
-    mountQueue.splice(0, 0, ...savedMounts); // prepend what was queued before
+    savedDeltas.forEach((d, k) => pendingDeltas.set(k, d));
+    mountQueue.splice(0, 0, ...savedMounts);
     cleanups.clear();
     savedCleanups.forEach((fn: Cleanup) => cleanups.add(fn));
   }
@@ -629,8 +552,6 @@ export function restoreState(entries: Map<string, SignalEntry>): void {
   signalMap.clear();
   entries.forEach((e: SignalEntry, k: string) => signalMap.set(k, e));
 }
-
-// === Serialization (for zero-hydration resume) ===
 
 export function serializeState(): string {
   const obj: Record<string, unknown> = {};
@@ -649,8 +570,6 @@ export function resumeState(json: string): void {
   }
 }
 
-// === Client-side route refresh === The client entry registers the re-render here at boot;
-// components import refresh() like state() and call it from any handler …
 let refreshHook: (() => Promise<void>) | null = null;
 
 export function setRefreshHook(fn: () => Promise<void>): void {
@@ -661,12 +580,10 @@ export function refresh(): Promise<void> {
   return refreshHook ? refreshHook() : Promise.resolve();
 }
 
-// === Lifecycle === Client-only. onMount queues a callback; the client entry flushes the
-// queue after wire() completes - initial adoption, client-side navigation, prefetch paint …
 const mountQueue: Array<() => void> = [];
 
 export function onMount(fn: () => void): void {
-  if (typeof document === 'undefined') return; // server render: nothing mounts
+  if (typeof document === 'undefined') return;
   mountQueue.push(fn);
 }
 
@@ -696,12 +613,8 @@ export function adoptCleanups(fns: Iterable<Cleanup>): void {
   for (const fn of fns) cleanups.add(fn);
 }
 
-// === i18n: localized routes === Every JSON file in src/locales/ is a language: { "key":
-// "string" }.
 let LOCALES: Record<string, Record<string, string>> = {};
 let DEFAULT_LOCALE = 'en';
-// The locales this build did NOT bake in: they live at /locales/<lang>.json and
-// ensureLocale() fetches one on first use.
 let LOCALE_PACKS: string[] = [];
 
 export function setLocales(dicts: Record<string, Record<string, string>>, def: string): void {
@@ -742,8 +655,6 @@ export function localeList(): string[] {
 }
 
 export function isLocale(lang: string): boolean {
-  // A pack counts as a known locale BEFORE it loads: the client router must
-  // not 404 /ar/about while /locales/ar.json is still in flight.
   return Object.hasOwn(LOCALES, lang) || LOCALE_PACKS.includes(lang);
 }
 
@@ -764,6 +675,42 @@ export function bestLocale(header: string | null | undefined): string | null {
   return null;
 }
 
+/** The signal `redirect()` throws. */
+export class RoseRedirect extends Error {
+  readonly __rosetack = 'redirect';
+  constructor(readonly path: string, readonly status = 307) {
+    super(`redirect to ${path}`);
+  }
+}
+
+/** The signal `notFound()` throws. */
+export class RoseNotFound extends Error {
+  readonly __rosetack = 'notFound';
+  constructor() {
+    super('notFound()');
+  }
+}
+
+/**
+ * Send the visitor somewhere else: the response becomes a 30x with this
+ * Location. Call it from a page's `$data` body (a wall, a renamed slug, a
+ * canonical URL) or from an api handler. A route that calls it is buffered by
+ * the compiler, so the status can still be set.
+ */
+export function redirect(path: string, status = 307): never {
+  throw new RoseRedirect(path, status);
+}
+
+/**
+ * Answer 404 with the app's own 404 route (pages/404.rose) instead of the
+ * built-in page. Call it from a page's `$data` body when the slug resolves to
+ * nothing - the status is a real 404 and the body is the app's design, which
+ * is the one thing a middleware wall cannot do from outside the render.
+ */
+export function notFound(): never {
+  throw new RoseNotFound();
+}
+
 /**
  * Reading direction of a locale. The set of right-to-left scripts is closed
  * (Arabic, Hebrew and their relatives), so a base-tag test covers every
@@ -778,8 +725,6 @@ export function localeDir(lang: string): string {
   return RTL_RE.test(lang) ? 'rtl' : '';
 }
 
-// --- ICU MessageFormat, the subset real apps use --------------------- {count, plural, =0
-// {No signatures yet} one {# item} other {# items}} {n, selectordinal …
 const ICU_RE = /\{([\w$]+),\s*(plural|selectordinal|select),\s*((?:\s*[=\w]+\s*\{(?:[^{}]|\{[^{}]*\})*\})*)\}/g;
 const BRANCH_RE = /([=\w]+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/g;
 
@@ -788,7 +733,7 @@ function pluralCategory(locale: string, ordinal: boolean, n: number): string | n
   try {
     return new Intl.PluralRules(locale, ordinal ? { type: 'ordinal' } : undefined).select(n);
   } catch {
-    return null; // no Intl.PluralRules, or an invalid tag: the English-ish fallback
+    return null;
   }
 }
 
@@ -797,12 +742,10 @@ function expandIcu(msg: string, vars: Record<string, string | number> | undefine
   return msg.replace(ICU_RE, (whole, arg: string, kind: string, branchText: string) => {
     const branches: Record<string, string> = {};
     for (const m of branchText.matchAll(BRANCH_RE)) branches[m[1]] = m[2];
-    if (!branches.other) return whole; // no fallback arm: not valid ICU, render it verbatim
+    if (!branches.other) return whole;
     const v = vars?.[arg];
     if (kind === 'select') return branches[typeof v === 'string' && branches[v] ? v : 'other'];
     const num = typeof v === 'number' ? v : Number(v);
-    // An =N arm wins over the category; a value with no number in it has no category at
-    // all, so it takes the other arm - and # prints the value as given …
     const cat = isFinite(num)
       ? (branches['=' + num] ? '=' + num : pluralCategory(locale, kind === 'selectordinal', num) ?? 'other')
       : 'other';
@@ -824,10 +767,6 @@ export function $t(key: string, vars?: Record<string, string | number>): string 
   if (vars) for (const k in vars) out = out.split(`{${k}}`).join(String(vars[k]));
   return out;
 }
-
-// --- the shared server store ---------------------------------------- Module scope
-// (`export const store = {...}`) is per-PROCESS: under the cluster every worker holds its
-// own …
 
 const STORES = new Map<string, { value: unknown }>();
 let storeTransport: ((name: string, value: unknown) => void) | null = null;
@@ -878,22 +817,6 @@ export function $store<T>(name: string, initial: T): { get(): T; set(v: T): void
   };
 }
 
-// --- server action errors, guards and incremental patches -----------
-//
-// The action model's three gaps, closed with one request-scoped mechanism.
-//
-//  1. A standardized failure object. An action that cannot do its job (bad
-//     input, not signed in, a duplicate) throws ActionError; the dispatch
-//     catches it, seeds the page's state with it and re-renders, so the page
-//     answers with the failure VISIBLE (status = the error's code) instead of
-//     a 500 or a silent no-op. A bug still propagates to the 500 page.
-//  2. A guard. `export async function beforeAction(name, form)` runs before
-//     every action of its page and vetoes with an ActionError - the
-//     action-level permission check (a redirect stays the middleware's job).
-//  3. Incremental patches. A patch value may be an OPERATION ($append and
-//     friends) instead of a whole replacement, so growing a large list costs
-//     one row instead of a second copy of the list.
-
 export class ActionError extends Error {
   /** the HTTP status the response carries (400/401/403/409/422/...) */
   code: number;
@@ -922,7 +845,7 @@ export type ActionErrorInfo = { action: string; message: string; code: number; f
 export function $actionError(): ActionErrorInfo | null {
   const e = signalMap.get('actionError');
   if (!e) return null;
-  if (currentEffect) e.subs.add(currentEffect); // subscribe like a state read
+  if (currentEffect) e.subs.add(currentEffect);
   return (e.value as ActionErrorInfo | null) ?? null;
 }
 
@@ -943,8 +866,6 @@ export function $boundaryFallback(err: unknown): string {
   return '<p>This section failed to render.</p>';
 }
 
-// An incremental patch: an action's return value may map a key to an OPERATION instead of a
-// whole replacement value …
 export type StateDeltaOp = 'append' | 'prepend' | 'merge';
 
 export class StateDelta {
@@ -994,9 +915,6 @@ export function applyStateDelta(key: string, delta: StateDelta): void {
   setState(key, merged);
 }
 
-// --- cookie helpers ------------------------------------------------- Sessions are the
-// first thing every real app needs and the easiest thing to get subtly wrong …
-
 /**
  * Parse the cookies of a request (server) or of this document (client, where
  * HttpOnly cookies are invisible by design - that is the point of HttpOnly).
@@ -1038,8 +956,6 @@ export function $sessionCookie(
   ].filter(Boolean).join('; ');
 }
 
-// === Client observability: the web-vitals hook === A framework that sells TTFB, one
-// request and zero hydration owes the app a way to prove it in production.
 export function reportVitals(): void {
   if (typeof window === 'undefined' || typeof performance === 'undefined') return;
   const live: Record<string, number> = {};
@@ -1054,7 +970,7 @@ export function reportVitals(): void {
   const fcp = paints.find((p) => p.name === 'first-contentful-paint');
   if (fcp) send('fcp', Math.round(fcp.startTime));
   const PO = (window as unknown as { PerformanceObserver?: typeof PerformanceObserver }).PerformanceObserver;
-  if (!PO) return; // a browser without observers still gets ttfb/fcp above
+  if (!PO) return;
   let cls = 0;
   let inp = 0;
   const flush = () => {
