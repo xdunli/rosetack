@@ -1,6 +1,6 @@
 {
   "name": "rosetack",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Zero-hydration full-stack web framework with compile-time reactivity and zero-JS content routes.",
   "type": "module",
   "scripts": {
