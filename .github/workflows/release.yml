@@ -90,10 +90,10 @@ jobs:
           fi
           if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
             echo "auth: repository token"
-            npm stage publish --tag stage --access public --ignore-scripts
+            npm stage publish --tag latest --access public --ignore-scripts
           else
             echo "auth: OIDC trusted publishing"
-            npm stage publish --tag stage --access public --ignore-scripts --provenance
+            npm stage publish --tag latest --access public --ignore-scripts --provenance
           fi
 
       # The release body is generated from the tag's commit range, not from GitHub's
