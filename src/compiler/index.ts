@@ -3971,8 +3971,11 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
       const dir = path.posix.dirname(rel);
       const prefix = dir === '.' ? '/' : '/' + dir;
       const f: string[] = [];
-      if (routeShellOff(infos, compiled, i)) f.push('shell: false');
-      if (routeShipsNoJs(infos, compiled, i)) f.push('csr: false');
+      const shellOff = routeShellOff(infos, compiled, i);
+      if (shellOff) f.push('shell: false');
+      // A shell-less document keeps the bundle: the bootstrap wraps its SSR
+      // content into #app at boot, so it cannot be zero-JS.
+      if (!shellOff && routeShipsNoJs(infos, compiled, i)) f.push('csr: false');
       const flags = f.length ? `, { ${f.join(', ')} }` : '';
       return { prefix, render: compose(i), flags };
     })
@@ -4458,7 +4461,10 @@ const notFoundPage = async (pathname) => {
     const noJs = flags.csr === false;
     const page = await renderFallback(pathname, nf, noJs);
     // __notFound stamps the document so the client boot paints THIS route instead of re-rendering the matched one: a catch-all whose resolver threw.
-    return { ...page, ...flags, status: 404, state: noJs ? '{}' : JSON.stringify({ __notFound: true, ...JSON.parse(page.state) }) };
+    // The shell drops the state script for a zero-JS document, so keeping the
+  // stamp in the returned state costs nothing and lets renderPage() (and the
+  // client boot) still see __notFound / __route.
+  return { ...page, ...flags, status: 404, state: JSON.stringify({ ...(noJs ? {} : JSON.parse(page.state)), __route: pathname, __notFound: true }) };
   }
   return { html: '<h1>404</h1><p>Page not found</p>', state: JSON.stringify({ __route: pathname, __notFound: true }), head: [], status: 404, ...docAttrs(pathname) };
 };
@@ -4481,7 +4487,10 @@ async function renderFallback(pathname, render, noJs = false) {
     fn = (await fn.load()).render;
   }
   const { html, head } = extractHead(await fn([], ''));
-  const state = noJs ? '{}' : JSON.stringify({ __route: pathname, ...JSON.parse(serializeState()) });
+  // The shell omits the state script for a zero-JS route, so keep the real state
+  // here: renderPage() still needs __route and the route params, and the
+  // document stays script-free because the shell (not this string) decides.
+  const state = JSON.stringify({ __route: pathname, ...JSON.parse(serializeState()) });
   return { html, state, head, ...docAttrs(pathname) };
 }
 
@@ -4668,12 +4677,10 @@ async function renderPageIsolated(pathname, form) {
         return { html: '<h1>500</h1><p>Something went wrong rendering this page.</p>' + devDetail, state: '{}', head: [], status: 500, ...docAttrs(pathname) };
       }
       // __route tells the bootstrap which route this document was rendered for.
-      const noJs = route.csr === false;
-      let state = '{}';
-      if (!noJs || actionStatus !== 0) {
-        const s = serializeState();
-        state = '{"__route":' + JSON.stringify(pathname) + (s.length > 2 ? ',' + s.slice(1) : '}');
-      }
+      // Keep the real state even for a zero-JS route: the shell (csr: false)
+      // drops the state script, but renderPage() still seeds the route params.
+      const s = serializeState();
+      const state = '{"__route":' + JSON.stringify(pathname) + (s.length > 2 ? ',' + s.slice(1) : '}');
  // Csr ( auto since #29): false when the compiler found nothing in the route's chain that needs the client (or the route asserted csr = false) .
       return { html: rendered.html, state, head: rendered.head, status: actionStatus || 200, csr: route.csr !== false, shell: route.shell !== false, lang: docLang, dir: localeDir(docLang) };
   }
