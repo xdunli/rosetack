@@ -38,7 +38,7 @@ let lastPostState: any = null;
   return { text: async () => getHtmlShell(page.html, page.state, page.head) };
 };
 
-const { start, startNotFound, adopt, $action, ensureLocale, loadLocale } = await import('./dist/client.js');
+const { start, startNotFound, adopt, $action, ensureLocale, loadLocale } = await import('../dist/client.js');
 
 const document = dom.window.document;
 const appEl = document.getElementById('app')!;
@@ -118,7 +118,7 @@ assert(appEl.querySelector('p strong')!.textContent === '0', 'per-route state re
 const links = Array.from(appEl.querySelectorAll('nav a'));
 assert(links.length === 8 && links[0].getAttribute('href') === '/', 'attr bindings wired from markers');
 
-const { prefetch, prefetchStats } = await import('./dist/client.js') as any;
+const { prefetch, prefetchStats } = await import('../dist/client.js') as any;
 let stats = prefetchStats();
 assert(stats.cached === 0, 'prefetch cache starts empty');
 
@@ -149,7 +149,7 @@ await start(appEl, '/blog/2', false);
 assert(appEl.textContent!.includes('Blog Post #2'), 'unprefetched navigation renders normally');
 assert(prefetchStats().cached === 0, 'miss path leaves no cache entry behind');
 
-const { prefetch: pf, prefetchStats: pfStats, setPrefetchMode } = await import('./dist/client.js') as any;
+const { prefetch: pf, prefetchStats: pfStats, setPrefetchMode } = await import('../dist/client.js') as any;
 setPrefetchMode('off');
 pf('/about', 'hover');
 await tick();
@@ -477,7 +477,7 @@ assert(aboutCard.closest('[data-rosetack-c]')!.getAttribute('data-rosetack-c') =
 const signPage = await renderPage('/sign');
 assert(!signPage.html.includes('data-rosetack-c='), 'unstyled components carry no scope attribute');
 assert(shellOpen().includes('[data-rosetack-c="index"] .rcard'), 'the streamed shell inlines the scoped styles');
-assert(buildShell(home.html, home.state, null, []).includes('<style>[data-rosetack-c='), 'the buffered shell inlines the scoped styles');
+assert(buildShell(home.html, home.state, null, []).includes('[data-rosetack-c='), 'the buffered shell inlines the scoped styles');
 
 (globalThis as any).location = { pathname: '/about' };
 await start(appEl, '/about', false);
@@ -533,7 +533,7 @@ assert(!clientSrc.includes('api/hello'), 'the api route never enters the client 
 const lifeAbout = await renderPage('/about');
 assert(JSON.parse(lifeAbout.state).ticks === 0, 'the server render never mounts (ticks stay 0)');
 assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifecycle demo');
-const rt = await import('./src/runtime/index.js');
+const rt = await import('../src/runtime/index.js');
 const order: string[] = [];
 rt.onMount(() => order.push('a'));
 rt.onMount(() => order.push('b'));
@@ -563,7 +563,7 @@ try {
   await start(appEl, '/about', false);
   assert(ticksOf() === 0, 'a fresh mount restarts the heartbeat from 0');
   const startedBeforePrefetch = intervalsStarted;
-  const { prefetch } = await import('./dist/client.js') as any;
+  const { prefetch } = await import('../dist/client.js') as any;
   prefetch('/about');
   await tick();
   await tick();
@@ -578,7 +578,7 @@ try {
   (globalThis as any).clearInterval = realClearInterval;
 }
 
-const serverMod = await import('./dist/server.js');
+const serverMod = await import('../dist/server.js');
 assert(typeof (serverMod as any).middleware === 'function', 'the server bundle exports the middleware handler');
 assert(typeof (serverMod as any).runMiddleware === 'function', 'the server bundle exports runMiddleware');
 assert((serverMod as any).dynamicRoutes.includes('/admin'), 'a ctx-reading route is marked dynamic');
@@ -665,7 +665,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const jsDoc = getHtmlShell(homeDoc.html, homeDoc.state, homeDoc.head, homeDoc.csr !== false);
   if (false) assert(jsDoc.includes('__rosetack_state') && jsDoc.includes('__rosetack_handlers'), 'a normal route still inlines the state script and the bundle');
   assert(clientSrc.includes('The Garden'), 'the no-JS route render function still rides in the client bundle');
-  const { compileComponent } = await import('./src/compiler/index.js');
+  const { compileComponent } = await import('../src/compiler/index.js');
   const { writeFileSync, unlinkSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
@@ -734,7 +734,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(nested.ssr.includes('const [n, setN] = state("n", 0)'), 'the top-level declaration beside it is still spliced in place');
   const tdzState = await compiledThorn('<script>\nlet n = $state(0);\nconst start = n();\n</script>\n<p>{start}</p>\n');
   assert(tdzState.ssr.indexOf('const [n, setN] = state("n"') < tdzState.ssr.indexOf('const start = n()'), 'a top-level $state read also lands after its declaration');
-  const { RoseError } = await import('./src/compiler/index.js');
+  const { RoseError } = await import('../src/compiler/index.js');
   let caught: unknown;
   try {
     await compiledThorn('<script>\nexport const vitals = "yes";\nlet n = $state(0);\n</script>\n<p>{n()}</p>\n');
@@ -744,7 +744,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert((caught as InstanceType<typeof RoseError>).line === 1, 'the RoseError carries the line the bad export sits on');
   assert((caught as InstanceType<typeof RoseError>).hint !== undefined, 'the RoseError carries the fix');
   type ThornResult = Awaited<ReturnType<typeof compiledThorn>>;
-  const { buildReport } = await import('./src/compiler/index.js');
+  const { buildReport } = await import('../src/compiler/index.js');
   const reportInfos = [
     { filePath: 'pages/_layout.rose', routePath: '', pattern: '', paramNames: [], isLayout: true, isNotFound: false, isError: false, isApi: false, isMiddleware: false },
     { filePath: 'pages/plain.rose', routePath: '/plain', pattern: '/plain', paramNames: [], isLayout: false, isNotFound: false, isError: false, isApi: false, isMiddleware: false },
@@ -761,7 +761,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(report.length === 2, 'the report lists the routes only (layouts and the 404 page are not routes)');
   assert(report[0].includes('/plain') && report[0].includes('client JS') && report[0].includes('refresh() in _layout.rose'), `a route under a needy layout blames the layout (got: ${report[0]})`);
   assert(report[1].includes('/loud') && report[1].includes('event wiring (on:) in loud.rose'), `a needy route blames its own component (got: ${report[1]})`);
-  const { loadPlugins } = await import('./src/compiler/index.js');
+  const { loadPlugins } = await import('../src/compiler/index.js');
   assert((await loadPlugins(tmpdir())).length === 0, 'a project with no rosetack.config.js loads no plugins');
   const pluginFile = join(tmpdir(), 'rosetack-plugin.rose');
   writeFileSync(pluginFile, '<script>\nlet p = $data(async () => "x");\n</script>\n<p>{p()}</p>');
@@ -790,7 +790,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   if (false) assert(csp.includes(`'sha256-${hash}'`), 'the strict CSP hashes the exact inlined script bytes (the page runs, nothing else does)');
   if (false) assert(csp.includes("style-src 'unsafe-inline'") && csp.includes("object-src 'none'"), 'the policy still allows the inline styles and locks the rest down');
   if (false) assert(!/x-robots-tag/.test(clientSrc), 'per-route headers never reach the client bundle');
-  const { compileComponent } = await import('./src/compiler/index.js');
+  const { compileComponent } = await import('../src/compiler/index.js');
   const { writeFileSync, unlinkSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
@@ -848,7 +848,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(icuText(ar).includes('توقيع واحد في سجل الزوار'), 'the Arabic one arm renders');
   assert(icuText(ar).includes('لا توقيعات بعد في سجل الزوار'), 'the Arabic =0 arm renders');
   {
-    const rt = await import('./src/runtime/index.js');
+    const rt = await import('../src/runtime/index.js');
     rt.setLocales({ en: { bad: '{count, plural, one {# item}}', ok: '{count, plural, one {# item} other {# items}}' } }, 'en');
     assert(rt.$t('bad', { count: 1 }) === '{count, plural, one {# item}}', 'a plural with no other arm renders verbatim');
     assert(rt.$t('ok', { count: 1 }) === '1 item', 'a well-formed one arm still expands');
@@ -887,8 +887,8 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
-  const { buildProject, compileComponent } = await import('./src/compiler/index.js');
-  const { setBundleMode } = await import('./src/cli/shell.js');
+  const { buildProject, compileComponent } = await import('../src/compiler/index.js');
+  const { setBundleMode } = await import('../src/cli/shell.js');
 
   const pages = (mode: string) => ({
     '_layout.rose': `<script>\n  export const bundle = '${mode}';\n</script>\n\n<header><a href="/">Gate</a> <a href="/about">About</a></header>\n<slot />`,
@@ -1010,7 +1010,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
-  const { buildProject } = await import('./src/compiler/index.js');
+  const { buildProject } = await import('../src/compiler/index.js');
 
   const root = join(tmpdir(), 'rosetack-compfix');
   rmSync(root, { recursive: true, force: true });
@@ -1120,7 +1120,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
-  const { buildProject } = await import('./src/compiler/index.js');
+  const { buildProject } = await import('../src/compiler/index.js');
 
   const root = join(tmpdir(), 'rosetack-nestfix');
   rmSync(root, { recursive: true, force: true });

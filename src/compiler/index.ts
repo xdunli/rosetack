@@ -972,7 +972,7 @@ async function compileComponentMemo(
   registry: RoseRegistry,
 ): Promise<CompileResult> {
   if (plugins.length > 0) return compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry);
-  const key = compileMemoKey(filePath, scopeKey, isApi, registry);
+  const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry);
   if (key) {
     const hit = __compileMemo.get(key);
     if (hit) return { ...hit };
@@ -3450,7 +3450,7 @@ const IMG_MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
 };
-const INLINE_IMG_MAX = 4096;
+const INLINE_IMG_MAX = 8192;
 const INLINE_SVG_MAX = 16384;
 
 import { readImageSize } from "../cli/image-size";

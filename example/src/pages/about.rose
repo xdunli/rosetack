@@ -68,6 +68,7 @@
   <img src="/rose-mono.png" alt="RoseTack" width="128" height="128">
   <h1>{title()}</h1>
   <div class="rcard">
+    <img src="/logo.svg" alt="RoseTack vector logo" width="64" height="64">
     <p>RoseTack is a revolutionary web framework designed to be the fastest, simplest, and most performant framework ever created.</p>
     <p class="rfetch">data fetches: {stats.fetches}</p>
     <button on:click={reload}>Refresh data</button>
