@@ -43,7 +43,6 @@ const SECTIONS = [
 ];
 
 const buckets = new Map();
-const other = [];
 
 // Only capitalize plain words: never touch `__rosetackAuth`, `post.reads`, `src/cli`.
 const sentence = (s) => {
@@ -82,19 +81,23 @@ for (const record of raw.split('\x1e')) {
   }
   if (!subjectText) continue;
 
-  const text = sentence(subjectText);
+  // A subject may contain literal `<details>` / `<summary>` (e.g. "support
+  // bind:open for <details>"). GitHub renders raw HTML in a release body, so an
+  // unescaped tag collapsed everything after it into a fold. Wrap the subject in
+  // inline code when it has angle brackets, so the tag stays literal text.
+  let text = sentence(subjectText);
+  if (/[<>]/.test(text)) text = '`' + text.replace(/`/g, '\\`') + '`';
   const tail = (withAuthor ? ` by @${author}` : '')
     + (refs.length ? ' ' + refs.map((n) => `([#${n}](${BASE}/issues/${n}))`).join(' ') : '')
     + ` ([\`${sha.slice(0, 7)}\`](${BASE}/commit/${sha}))`;
   const bullet = scope ? `- ${text} in ${scope}${tail}` : `- ${text}${tail}`;
 
-  const section = SECTIONS.find(([t]) => t === type);
-  if (section) {
-    if (!buckets.has(section[1])) buckets.set(section[1], []);
-    buckets.get(section[1]).push(bullet);
-  } else {
-    other.push(bullet);
-  }
+  // Everything that is not one of the named types (chore, build-less metadata,
+  // an unprefixed subject) folds into the ONE "Changes" bucket: two h2s both
+  // titled "Changes" made every release read as two changelogs.
+  const section = SECTIONS.find(([t]) => t === type) || [type, 'Changes'];
+  if (!buckets.has(section[1])) buckets.set(section[1], []);
+  buckets.get(section[1]).push(bullet);
 }
 
 const lines = [];
@@ -104,7 +107,6 @@ for (const [, title] of SECTIONS) {
   // Oldest first: a release reads as the story of the range.
   lines.push(`## ${title}`, '', ...items.reverse(), '');
 }
-if (other.length) lines.push('## Changes', '', ...other.reverse(), '');
 lines.push(
   prev
     ? `**Full Changelog**: ${BASE}/compare/${prev}...${tag}`
