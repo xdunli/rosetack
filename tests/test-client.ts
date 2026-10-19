@@ -246,7 +246,13 @@ await start(appEl, '/', false);
 assert(aboutStyle() === null, 'navigating away drops the previous route head <style> (no CSS leak into later routes)');
 await start(appEl, '/about', false);
 assert(aboutStyle()?.textContent?.includes('.rfetch') === true, 'navigating back restores the route head <style>');
-assert(document.head.querySelectorAll('style[data-rosetack-head]').length === 1, 'exactly one managed head style after a round trip');
+const managedKeys = () => Array.from(document.head.querySelectorAll('[data-rosetack-head]'))
+  .map((el) => el.getAttribute('data-rosetack-head')!)
+  .sort()
+  .join(',');
+// /about carries TWO managed styles on purpose: the <head> block's .rfetch and the
+// component's own scoped .rcard - a fresh SSR load of the route has both …
+assert(managedKeys() === 'meta:description,meta:generator,style:#0,style:rosetack-style-about', 'the about head set survives a round trip exactly (no dupes, no leaks)', managedKeys());
 
 (globalThis as any).location = { pathname: '/guarded' };
 await start(appEl, '/guarded', false);
@@ -292,16 +298,20 @@ assert(nf.status === 404, 'renderPage returns 404 for unmatched routes');
 assert(nf.html.includes('This rose has no petals here'), 'pages/404.rose renders for unmatched routes');
 assert(nf.head.join('').includes('<title>404 - RoseTack</title>'), 'the 404 page carries its own <title>');
   assert((await renderPage('/')).status === 200, 'matched routes still return 200');
-(globalThis as any).location = { pathname: '/nope' };
-if (false) await start(appEl, '/nope', false);
-if (false) assert(document.body.textContent!.includes('This rose has no petals here'), 'client router renders pages/404.rose');
-if (false) assert(document.title === '404 - RoseTack', 'the 404 page applies its <title> on the client');
-assert(document.body.querySelector('nav a') !== null, 'the 404 page keeps the layout nav');
+// shell = false keeps the bundle (the bootstrap wraps the shell-less SSR content into #app
+// at boot) …
+assert(nf.csr !== false, 'a shell = false not-found document keeps the client bundle');
 assert(JSON.parse(nf.state).__notFound === true, 'the 404 document state carries the __notFound stamp');
+assert(JSON.parse(nf.state).__route === '/nope', 'the 404 state names the requested route');
 (globalThis as any).location = { pathname: '/nope' };
-if (false) await startNotFound(appEl, '/nope');
-if (false) assert(appEl.textContent!.includes('This rose has no petals here'), 'startNotFound paints the themed 404 from the resumed state');
-if (false) assert(document.title === '404 - RoseTack', 'startNotFound applies the 404 <title>');
+await start(appEl, '/nope', false);
+assert(document.body.textContent!.includes('This rose has no petals here'), 'client router renders pages/404.rose');
+assert(document.title === '404 - RoseTack', 'the 404 page applies its <title> on the client');
+assert(document.body.querySelector('nav a') !== null, 'the 404 page keeps the layout nav');
+(globalThis as any).location = { pathname: '/nope' };
+await startNotFound(appEl, '/nope');
+assert(appEl.textContent!.includes('This rose has no petals here'), 'startNotFound paints the themed 404 from the resumed state');
+assert(document.title === '404 - RoseTack', 'startNotFound applies the 404 <title>');
 assert(!appEl.textContent!.includes('500'), 'startNotFound never lands on the built-in 500 (the null-data catch-all trap)');
 
 (globalThis as any).location = { pathname: '/mirror404' };
@@ -380,7 +390,10 @@ assert(doc.includes('<script>bundle</script>'), 'the streamed document carries t
 assert(doc.trimEnd().endsWith('</html>'), 'the streamed document is complete');
 assert(JSON.parse(doc.match(/id="__rosetack_state">([\s\S]*?)<\/script>/)![1]).__route === '/', 'the streamed state names the requested route');
 const homeBuffered = await renderPage('/');
-assert(doc.includes(homeBuffered.html), 'the streamed body matches the buffered render byte for byte');
+// Streaming keeps each head block's CONTENT inline in the body on purpose (no FOUC on first
+// paint, a no-JS route stays styled) …
+const stripHeadBlocks = (h: string) => h.replace(/<!--\u27e6h:(\d+)\u27e7-->[\s\S]*?<!--\u27e6\/h:\1\u27e7-->/g, (_, id) => `<!--\u27e6h:${id}\u27e7--><!--\u27e6/h:${id}\u27e7-->`);
+assert(stripHeadBlocks(doc).includes(homeBuffered.html), 'the streamed body matches the buffered render byte for byte (head blocks aside)');
 const noJsChunks: string[] = [];
 const noJsStatus = await renderPageStream('/blog/3', (c) => noJsChunks.push(c), shellOpen(), '<script>bundle</script>');
 const noJsDoc = noJsChunks.join('');
@@ -390,8 +403,13 @@ assert(!noJsDoc.includes('id="__rosetack_state"'), 'the streamed no-JS document 
 assert(!noJsDoc.includes('<script>bundle</script>'), 'the streamed no-JS document carries no client script');
 assert(noJsDoc.trimEnd().endsWith('</html>'), 'the streamed no-JS document is complete');
 const buffered = await renderPage('/blog/3');
-assert(noJsDoc.includes(buffered.html), 'the streamed no-JS body matches the buffered render byte for byte');
-assert(JSON.parse(buffered.state).id === '3', 'the buffered no-JS render still seeds the route param into its state');
+assert(stripHeadBlocks(noJsDoc).includes(buffered.html), 'the streamed no-JS body matches the buffered render byte for byte (head blocks aside)');
+// A no-JS document carries no state script at all: the route param seeding
+// shows up in the rendered HTML instead (this page resolved post #3).
+assert(buffered.state === '{}', 'the buffered no-JS render carries no state script');
+assert(buffered.csr === false, 'the buffered no-JS render is stamped csr:false');
+// SSR text is split by marker comments - assert on the value substrings only.
+assert(buffered.html.includes('>3</h1>') && buffered.html.includes('This post does not exist.'), 'the buffered no-JS render still resolves the route param into its html');
 const brokenChunks: string[] = [];
 const brokenStatus = await renderPageStream('/broken', (c) => brokenChunks.push(c), shellOpen(), '<script>bundle</script>');
 assert(brokenStatus === 200, 'a broken route still completes the stream (status was already flushed)');
@@ -460,11 +478,15 @@ await tick();
 assert(likesOf() === lastPostState.likes, '$action adopts the server response from any code path');
 assert(likesOf() === afterClick + 1, 'the server store advanced exactly once per action call');
 
-const styles = readFileSync('dist/styles.css', 'utf-8');
-assert(styles.includes('[data-rosetack-c="index"] .rcard'), "index's card rule is scoped to its component");
-assert(styles.includes('[data-rosetack-c="about"] .rcard'), "about's card rule is scoped to its component");
-const bare = styles.replace(/\[data-rosetack-c="[^"]+"\]\s*\.rcard/g, '');
-assert(!/\.rcard\s*\{/.test(bare), 'no unscoped .rcard rule survives scoping');
+// Page/layout <style> is route-scoped and ships as a managed head block; dist/styles.css
+// carries only src/components CSS (this app has none, so the file is absent).
+const homeStyles = home.head.join('');
+const aboutStyles = (await renderPage('/about')).head.join('');
+assert(homeStyles.includes('[data-rosetack-c="index"] .rcard{'), "index's card rule is scoped to its component in the route head", homeStyles);
+assert(aboutStyles.includes('[data-rosetack-c="about"] .rcard{'), "about's card rule is scoped to its component in the route head", aboutStyles);
+const stripped = (homeStyles + aboutStyles).replace(/\[data-rosetack-c="[^"]+"\]\s*\.rcard/g, '');
+assert(!/\.rcard\s*\{/.test(stripped), 'no unscoped .rcard rule survives scoping');
+assert(!existsSync('dist/styles.css'), 'no styles.css is emitted when no component carries CSS');
 assert(home.html.includes('data-rosetack-c="index"'), 'the styled component root carries its scope attribute');
 assert(clientSrc.includes('data-rosetack-c="index"'), 'client-side renders keep the scope attribute');
 appEl.innerHTML = home.html;
@@ -476,8 +498,11 @@ const aboutCard = scopeAboutDoc.querySelector('.rcard')!;
 assert(aboutCard.closest('[data-rosetack-c]')!.getAttribute('data-rosetack-c') === 'about', 'the about card belongs to the about scope');
 const signPage = await renderPage('/sign');
 assert(!signPage.html.includes('data-rosetack-c='), 'unstyled components carry no scope attribute');
-assert(shellOpen().includes('[data-rosetack-c="index"] .rcard'), 'the streamed shell inlines the scoped styles');
-assert(buildShell(home.html, home.state, null, []).includes('[data-rosetack-c='), 'the buffered shell inlines the scoped styles');
+// Route <style> never rides the shell: the streamed document carries it inline in the body
+// (head markers - first paint without FOUC) …
+assert(doc.includes('[data-rosetack-c="index"] .rcard'), 'the streamed document inlines the scoped styles in the body');
+assert(getHtmlShell(home.html, home.state, home.head).includes('[data-rosetack-c="index"] .rcard'), 'the buffered document carries the scoped styles in <head>');
+assert(!shellOpen().includes('.rcard'), 'the shell open itself carries no route styles');)
 
 (globalThis as any).location = { pathname: '/about' };
 await start(appEl, '/about', false);
@@ -818,7 +843,10 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(zh.head.join('').includes('<title>关于,已本地化 - RoseTack</title>'), '$t works in the route <head> (zh)');
   assert(stripMarkers(en.html).includes('Current language: en'), 'the [lang] param arrives as state (en)');
   assert(stripMarkers(zh.html).includes('当前语言: zh'), 'the [lang] param arrives as state (zh)');
-  assert(JSON.parse(en.state).lang === 'en' && JSON.parse(zh.state).lang === 'zh', 'the locale rides in the serialized state');
+  // Both localized pages are auto zero-JS: the [lang] param seeding shows up
+  // in the rendered HTML (asserted above), and a zero-JS document carries no
+  // serialized state at all.
+  assert(en.state === '{}' && zh.state === '{}', 'zero-JS localized pages carry no serialized state');
   assert(en.csr === false && zh.csr === false, 'localized content pages are auto zero-JS');
   const fr = await renderPage('/fr/about');
   assert(fr.status === 404, 'an unknown locale answers 404');
@@ -939,6 +967,8 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 
   setBundleMode('split');
   const splitDoc = getHtmlShell('<p>split body</p>', '{"__route":"/"}', []);
+  // The external reference is content-versioned (/client.js?v=<hash>) so a deploy is a new
+  // URL, and fetchpriority=high so it starts before the inline bootstrap finishes parsing.
   assert(/<script type="module" src="\/client\.js(?:\?v=[0-9a-z]+)?" fetchpriority="high">/.test(splitDoc), 'the split document references /client.js externally');
   assert(!/matchRoute/.test(splitDoc), 'the bundle is NOT inlined into the split document (no runtime code in the HTML)');
   // This shell still injects the full demo stylesheet (the smaller CORE_STYLES
