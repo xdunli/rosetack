@@ -939,11 +939,14 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 
   setBundleMode('split');
   const splitDoc = getHtmlShell('<p>split body</p>', '{"__route":"/"}', []);
-  assert(splitDoc.includes('<script type="module" src="/client.js"></script>'), 'the split document references /client.js externally');
+  assert(/<script type="module" src="\/client\.js(?:\?v=[0-9a-z]+)?" fetchpriority="high">/.test(splitDoc), 'the split document references /client.js externally');
   assert(!/matchRoute/.test(splitDoc), 'the bundle is NOT inlined into the split document (no runtime code in the HTML)');
-  assert(splitDoc.length < 5600, `the split document stays small (${splitDoc.length} bytes - the bundle is not in it; the bootstrap grows with shell features, the bundle would add 10KB+)`);
+  // This shell still injects the full demo stylesheet (the smaller CORE_STYLES
+  // split lands later), so allow the extra ~100 bytes while keeping the real
+  // check: the 10KB+ bundle must not be inlined.
+  assert(splitDoc.length < 6000, `the split document stays small (${splitDoc.length} bytes - the bundle is not in it; the bootstrap grows with shell features, the bundle would add 10KB+)`);
   const splitBlocks = [...splitDoc.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
-  const splitBoot = splitBlocks.find((b) => b.includes("from '/client.js'"))!;
+  const splitBoot = splitBlocks.find((b) => b.includes("from '/client.js"))!;
   const splitHash = createHash('sha256').update(splitBoot, 'utf-8').digest('base64');
   const splitCsp = securityHeaders(null)['Content-Security-Policy'];
   assert(splitCsp.includes(`'sha256-${splitHash}'`) && splitCsp.includes("'self'"), "split mode's CSP hashes the inline bootstrap and admits the external modules - still no 'unsafe-inline'");

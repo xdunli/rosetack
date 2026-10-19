@@ -7,7 +7,7 @@ import { pathToFileURL, fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
 // The error contract every compiler failure speaks: a stable code, the file, the line when known.
 import { RoseError, lineOf, lineAt } from './errors.js';
-export { RoseError, lineOf, lineAt, errorInfo } from './errors.js';
+export { RoseError, lineOf, lineAt, errorInfo, codeFrame } from './errors.js';
 export type { RoseErrorInfo } from './errors.js';
 import type { PwaOptions } from '../pwa.js';
 
