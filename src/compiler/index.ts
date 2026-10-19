@@ -1295,7 +1295,7 @@ async function compileComponentMemo(
   plugins: Plugin[],
   registry: RoseRegistry,
 ): Promise<CompileResult> {
-  const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins);)
+  const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins);
   if (key) {
     const hit = __compileMemo.get(key);
     if (hit) return { ...hit };
@@ -5455,10 +5455,14 @@ async function renderPageIsolated(pathname, form) {
         return { html: '<h1>500</h1><p>Something went wrong rendering this page.</p>' + devDetail, state: '{}', head: [], status: 500, ...docAttrs(pathname) };
       }
       // __route tells the bootstrap which route this document was rendered for.
-      // Keep the real state even for a zero-JS route: the shell (csr: false)
-      // drops the state script, but renderPage() still seeds the route params.
-      const s = serializeState();
-      const state = '{"__route":' + JSON.stringify(pathname) + (s.length > 2 ? ',' + s.slice(1) : '}');
+      // A zero-JS document ships no state script (the shell drops it), so its
+      // buffered state stays empty; the params are already in the rendered html.
+      const noJs = route.csr === false;
+      let state = '{}';
+      if (!noJs || actionStatus !== 0) {
+        const s = serializeState();
+        state = '{"__route":' + JSON.stringify(pathname) + (s.length > 2 ? ',' + s.slice(1) : '}');
+      }
  // Csr ( auto since #29): false when the compiler found nothing in the route's chain that needs the client (or the route asserted csr = false) .
       return { html: rendered.html, state, head: rendered.head, status: actionStatus || 200, csr: route.csr !== false, shell: route.shell !== false, lang: docLang, dir: localeDir(docLang) };
   }

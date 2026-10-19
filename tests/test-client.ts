@@ -502,7 +502,7 @@ assert(!signPage.html.includes('data-rosetack-c='), 'unstyled components carry n
 // (head markers - first paint without FOUC) …
 assert(doc.includes('[data-rosetack-c="index"] .rcard'), 'the streamed document inlines the scoped styles in the body');
 assert(getHtmlShell(home.html, home.state, home.head).includes('[data-rosetack-c="index"] .rcard'), 'the buffered document carries the scoped styles in <head>');
-assert(!shellOpen().includes('.rcard'), 'the shell open itself carries no route styles');)
+assert(!shellOpen().includes('.rcard'), 'the shell open itself carries no route styles');
 
 (globalThis as any).location = { pathname: '/about' };
 await start(appEl, '/about', false);
