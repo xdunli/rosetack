@@ -12,6 +12,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 import { createEdgeHandler } from './edge.ts';
 import { requestOrigin } from './origin.ts';
+import { hotVaryValues } from './hot-vary.js';
 import { onShutdown, runShutdownHooks } from './shutdown.ts';
 
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
@@ -44,12 +45,12 @@ function resolveStaticRoots(): string[] {
     add(path.join(dist, '..'));
     add(path.join(dist, '..', '..'));
     add(path.resolve(dist, '..', 'public'));
-    add(path.resolve(dist, '..', 'oboext'));
+    add(path.resolve(dist, '..', 'eoboext'));
   }
   
-  add(path.join(dist, 'oboext'));
-  add(path.resolve(dist, '..', 'oboext'));
-  add(path.resolve(process.cwd(), 'oboext'));
+  add(path.join(dist, 'eoboext'));
+  add(path.resolve(dist, '..', 'eoboext'));
+  add(path.resolve(process.cwd(), 'eoboext'));
   extraRoots = [...seen];
   return extraRoots;
 }
@@ -128,7 +129,7 @@ if (shouldWarm) ready.then(async (h) => {
   }));
 }).catch((e) => console.error('[rosetack] warm loop aborted:', (e as Error)?.stack ?? e));
 
-const hotCache = new Map<string, { raw: Buffer; br?: Buffer; gzip?: Buffer; headers: Record<string, string>; etag: string; fetchedAt: number; status?: number; refreshing?: boolean }>();
+const hotCache = new Map<string, { raw: Buffer; br?: Buffer; gzip?: Buffer; headers: Record<string, string | string[]>; etag: string; fetchedAt: number; status?: number; refreshing?: boolean }>();
 const HOT_CACHE_MAX = 300;
 function hotCacheEvict(): void {
   while (hotCache.size >= HOT_CACHE_MAX) {
@@ -138,6 +139,19 @@ function hotCacheEvict(): void {
   }
 }
 const HOT_TTL = 10_000;
+
+// An invalidation is only sound if it lands AFTER the mutation commits. The clear used to
+// sit at the top of the non-GET handler - before the app's write …
+let hotGen = 0;
+function invalidateHot(): void {
+  hotGen++;
+  hotCache.clear();
+  const fn = (mod as any).invalidateRenderCache;
+  if (typeof fn === 'function') fn();
+}
+// An app that mutates state OUTSIDE a request - a queue consumer, a cron, a $store write
+// from a websocket handler - has no non-GET request to hang the invalidation on …
+(globalThis as unknown as { __rosetackInvalidateHot?: () => void }).__rosetackInvalidateHot = invalidateHot;
 
 const gzipFallback: zlib.ZlibOptions = { level: 6 };
 
@@ -233,19 +247,67 @@ function relTarget(u: string): string {
   return u;
 }
 
-async function refetchHot(pathname: string, cookieHeader: string): Promise<void> {
+// The hot cache is a SHARED store, so its key must name the representation exactly: same
+// path, same cookie, same negotiated language.
+function hotKey(pathname: string, cookieHeader: string, dims: string[]): string {
+  return pathname + '|' + fnv(cookieHeader + '\u0000' + dims.join('\u0000'));
+}
+
+// The headers the matched route declared with `export const hotVary`. Matching is on
+// pathname (never the query), so one declaration covers every URL a dynamic route serves.
+function hotVaryNames(target: string): string[] {
+  return mod?.hotVaryFor?.(target.split('?')[0]!) ?? [];
+}
+
+// A response that declares it must not be STORED by a shared cache - or that varies on a
+// dimension the key does not carry …
+function refusesStore(response: Response, carried: string[] = []): boolean {
+  const cc = (response.headers.get('cache-control') || '').toLowerCase();
+  for (const tok of cc.split(/[,\s]+/)) {
+    if (tok === 'no-store' || tok === 'private') return true;
+  }
+  const vary = response.headers.get('vary');
+  if (vary) {
+    for (const dim of vary.split(',')) {
+      const d = dim.trim().toLowerCase();
+      if (d === '' || d === 'accept-encoding') continue;
+      // Carried dimensions are partitioned in the store, so declaring them is a reason to
+      // KEEP the response, not to drop it: accept-language is carried unconditionally …
+      if (d === 'accept-language' || carried.includes(d)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+
+async function refetchHot(pathname: string, cookieHeader: string, dims: string[], names: string[]): Promise<void> {
+  const gen = hotGen;
   const headers: Record<string, string> = { 'user-agent': 'rosetack-hot' };
   if (cookieHeader) headers.cookie = cookieHeader;
+  // The warm render must negotiate the SAME dimensions the entry it fills is keyed by: a
+  // header-less warm render stored under a language (or a declared header) key would serve …
+  if (dims[0]) headers['accept-language'] = dims[0];
+  for (let i = 0; i < names.length; i++) if (dims[i + 1]) headers[names[i]!] = dims[i + 1]!;
   const response = await runIsolated(() => handle!(new Request('http://localhost' + pathname, { headers })));
   const csp = response.headers.get('content-security-policy') || '';
-  const key = pathname + '|' + fnv(cookieHeader);
-  if (!cacheable(response.status) || csp.includes('nonce-')) {
+  const key = hotKey(pathname, cookieHeader, dims);
+  if (!cacheable(response.status) || csp.includes('nonce-') || refusesStore(response, names)) {
     hotCache.delete(key);
     return;
   }
-  const head: Record<string, string> = {};
-  response.headers.forEach((v, k) => { if (k !== 'content-length' && k !== 'date' && k !== 'content-encoding') head[k] = v; });
+  // set-cookie is a list header: forEach delivers it per value, so a plain object
+  // assignment keeps only the last one.
+  const head: Record<string, string | string[]> = {};
+  const cookies = response.headers.getSetCookie?.() ?? [];
+  response.headers.forEach((v, k) => { if (k !== 'content-length' && k !== 'date' && k !== 'content-encoding') { if (cookies.length && k.toLowerCase() === 'set-cookie') return; head[k] = v; } });
+  if (cookies.length) head['set-cookie'] = cookies;
+  // AC (BUG.md): same cross-visitor Set-Cookie leak on the warm path. The boot/refresh warm
+  // render carries no cookie, so its key is the anonymous slot …
+  if (!cookieHeader && cookies.length) { hotCache.delete(key); return; }
   const raw = Buffer.from(await response.arrayBuffer());
+  // An invalidation landed while this render was in flight: the bytes may predate it, and
+  // the cache was already cleared …
+  if (gen !== hotGen) return;
   hotCacheEvict();
   hotCache.set(key, {
     raw,
@@ -256,14 +318,21 @@ async function refetchHot(pathname: string, cookieHeader: string): Promise<void>
   });
 }
 
-function warmHot(pathname: string, cookieHeader: string): void {
-  refetchHot(pathname, cookieHeader)
+// In-flight warm dedup: a cookieless GET storm against an empty cache used to replay the
+// whole warmList per request (the re-warm trigger has no in-flight set) …
+const warming = new Set<string>();
+function warmHot(pathname: string, cookieHeader: string, dims: string[], names: string[]): void {
+  const wkey = hotKey(pathname, cookieHeader, dims);
+  if (warming.has(wkey)) return;
+  warming.add(wkey);
+  refetchHot(pathname, cookieHeader, dims, names)
     .catch(() => {
-      const e = hotCache.get(pathname + '|' + fnv(cookieHeader));
+      const e = hotCache.get(wkey);
       if (e) { e.refreshing = false; e.fetchedAt = Date.now() - HOT_TTL + 2000; }
     })
     .finally(() => {
-      const e = hotCache.get(pathname + '|' + fnv(cookieHeader));
+      warming.delete(wkey);
+      const e = hotCache.get(wkey);
       if (e) e.refreshing = false;
     });
 }
@@ -272,16 +341,23 @@ async function tryHot(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (req.method !== 'GET') return false;
   const q = relTarget(req.url || '/');
   const cookieHeader = String(req.headers.cookie || '');
-  const key = q + '|' + fnv(cookieHeader);
+  // Same normalization the request path below applies: a key is per representation, and
+  // `en-US` / `en-us` are the same representation.
+  const names = hotVaryNames(q);
+  const dims = hotVaryValues(q.split('?')[0]!, mod?.hotVaryFor, (n) => req.headers[n] as string | undefined);
+  const key = hotKey(q, cookieHeader, dims);
   const entry = hotCache.get(key);
   if (!entry) return false;
   const age = Date.now() - entry.fetchedAt;
   if (age > HOT_TTL && !entry.refreshing) {
     entry.refreshing = true;
-    warmHot(q, cookieHeader);
+    warmHot(q, cookieHeader, dims, names);
   }
   res.statusCode = entry.status ?? 200;
   for (const k in entry.headers) res.setHeader(k, entry.headers[k]);
+  // The memoized headers come from the edge response, which carries the app's own
+  // dimensions but never the server's negotiation dimension …
+  addVary(res, 'Accept-Encoding');
   res.setHeader('ETag', entry.etag);
   if (req.headers['if-none-match'] === entry.etag) {
     res.statusCode = 304;
@@ -306,15 +382,28 @@ function cacheable(status: number): boolean {
   return status === 200 || status === 404;
 }
 
-function fillHot(pathname: string, cookieHeader: string, response: Response, memo: { raw: Buffer; br?: Buffer; gzip?: Buffer }, etag: string): void {
+function fillHot(pathname: string, cookieHeader: string, dims: string[], names: string[], response: Response, memo: { raw: Buffer; br?: Buffer; gzip?: Buffer }, etag: string, gen: number): void {
+  // The render behind this response may predate an invalidation that landed while it ran
+  // (the request path awaits the body and the compression before storing).
+  if (gen !== hotGen) return;
   if (!cacheable(response.status)) return;
   const csp = response.headers.get('content-security-policy') || '';
   if (csp.includes('nonce-')) return;
+  // The declared cacheability contract (BUG.md AB): a response that says it must not be
+  // stored, or that varies on a dimension the key does not carry …
+  if (refusesStore(response, names)) return;
   if (response.status === 404 && hotCache.size >= HOT_CACHE_MAX) return;
-  const head: Record<string, string> = {};
-  response.headers.forEach((v, k) => { if (k !== 'content-length' && k !== 'date' && k !== 'content-encoding') head[k] = v; });
+  // set-cookie is a list header: forEach delivers it per value, so a plain object
+  // assignment keeps only the last one.
+  const head: Record<string, string | string[]> = {};
+  const cookies = response.headers.getSetCookie?.() ?? [];
+  response.headers.forEach((v, k) => { if (k !== 'content-length' && k !== 'date' && k !== 'content-encoding') { if (cookies.length && k.toLowerCase() === 'set-cookie') return; head[k] = v; } });
+  if (cookies.length) head['set-cookie'] = cookies;
+  // AC (BUG.md): a Set-Cookie replayed from the anonymous (empty-cookie) key is a
+  // cross-visitor leak - session fixation, or a shared, readable CSRF token.
+  if (!cookieHeader && cookies.length) return;
   hotCacheEvict();
-  hotCache.set(pathname + '|' + fnv(cookieHeader), { ...memo, headers: head, etag, fetchedAt: Date.now(), status: response.status });
+  hotCache.set(hotKey(pathname, cookieHeader, dims), { ...memo, headers: head, etag, fetchedAt: Date.now(), status: response.status });
 }
 
 const fileCache = new Map<string, { filePath: string; raw: Buffer; br?: Buffer; gzip?: Buffer; compressed: boolean; etag: string; mtimeMs: number; checkedAt: number }>();
@@ -366,12 +455,15 @@ function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): 
     try {
       if (!revalidateMod) revalidateMod = mod;
       const payload = JSON.parse(body || '{}');
+      // The endpoint short-circuits before the handler's non-GET branch, so it owes its own
+      // invalidation - and it used to drop only the render memo …
       if (payload.all) {
-        revalidateMod.invalidateRenderCache();
+        invalidateHot();
         res.end(JSON.stringify({ revalidated: true, scope: 'all' }));
       } else {
         let n = 0;
         for (const p of payload.paths || []) n += revalidateMod.invalidatePath(String(p));
+        invalidateHot();
         res.end(JSON.stringify({ revalidated: true, paths: (payload.paths || []).length, dropped: n }));
       }
     } catch (e: any) {
@@ -475,17 +567,26 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
 }
 
 const server = http.createServer(async (req, res) => {
+  // The generation this request's renders belong to: captured before handle() runs …
+  const reqGen = hotGen;
   try {
     await ready;
     if (handleRevalidate(req, res)) return;
     if (req.method !== 'GET' && req.method !== 'HEAD') {
-      hotCache.clear();
-      const fn = (mod as any).invalidateRenderCache;
-      if (typeof fn === 'function') fn();
+      // The invalidation moves to the response's finish (or the client's disconnect): the
+      // app's mutation commits INSIDE handle() below …
+      let invalidated = false;
+      const invalidateOnce = () => {
+        if (invalidated) return;
+        invalidated = true;
+        invalidateHot();
+      };
+      res.on('finish', invalidateOnce);
+      res.on('close', invalidateOnce);
     }
     if (hotCache.size > 0 && (await tryHot(req, res))) return;
     if (req.method === 'GET' && !req.headers.cookie && hotCache.size === 0) {
-      for (const r of warmList) warmHot(r, '');
+      for (const r of warmList) warmHot(r, '', [''], hotVaryNames(r));
     }
     if (req.method === 'GET' || req.method === 'HEAD') {
       const rawUrl = relTarget(req.url || '/');
@@ -513,6 +614,11 @@ const server = http.createServer(async (req, res) => {
       (init as any).duplex = 'half';
     }
     const cookieHeader = String(req.headers.cookie || '');
+    // The negotiated dimensions are part of the representation's identity: they name the
+    // hot-cache key below and the warm render that fills it.
+    const hotTarget = relTarget(req.url || '/');
+    const names = hotVaryNames(hotTarget);
+    const dims = hotVaryValues(hotTarget.split('?')[0]!, mod?.hotVaryFor, (n) => req.headers[n] as string | undefined);
     if (earlyHintLinks.length && req.method === 'GET' && String(req.headers.accept ?? '').includes('text/html')) {
       try { res.writeEarlyHints({ link: earlyHintLinks }); } catch { /* client gone: the render still finishes */ }
     }
@@ -527,7 +633,11 @@ const server = http.createServer(async (req, res) => {
       response = await runIsolated(() => handle!(new Request(url, init)));
     }
     res.statusCode = response.status;
-    response.headers.forEach((v, k) => res.setHeader(k, v));
+    // set-cookie is a list header: forEach delivers it per value and setHeader replaces, so
+    // a multi-cookie response (session + csrf, say) would keep only the last one.
+    const setCookies = response.headers.getSetCookie?.() ?? [];
+    response.headers.forEach((v, k) => { if (setCookies.length && k.toLowerCase() === 'set-cookie') return; res.setHeader(k, v); });
+    if (setCookies.length) res.setHeader('set-cookie', setCookies);
     // The bytes below are content-negotiated on Accept-Encoding, so a cache must know the
     // response varies by it.
     addVary(res, 'Accept-Encoding');
@@ -536,13 +646,14 @@ const server = http.createServer(async (req, res) => {
     const raw = response.body ? Buffer.from(await response.arrayBuffer()) : null;
     if (raw && htmlDoc) {
       const etag = 'W/"' + createHash('sha1').update(raw).digest('base64url').slice(0, 24) + '"';
+      // RFC 9110: a 304 must carry the validators a 200 would have carried.
+      res.setHeader('ETag', etag);
       if (req.method === 'GET' && req.headers['if-none-match'] === etag) {
         res.statusCode = 304;
         res.end();
         writeAccessLine(req, res, 0);
         return;
       }
-      res.setHeader('ETag', etag);
       const memo: { raw: Buffer; br?: Buffer; gzip?: Buffer } = { raw };
       const enc = pickEncoding(raw, accept);
       const body = enc ? await encodedBodyAsync(memo, enc) : raw;
@@ -550,11 +661,11 @@ const server = http.createServer(async (req, res) => {
         res.setHeader('Content-Encoding', enc);
         res.setHeader('Content-Length', String(body.length));
       }
-      if (req.method === 'GET') fillHot(relTarget(req.url || '/'), cookieHeader, response, memo, etag);
+      if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, memo, etag, reqGen);
       res.end(body);
       writeAccessLine(req, res, body.length);
     } else if (raw) {
-      if (req.method === 'GET') fillHot(relTarget(req.url || '/'), cookieHeader, response, { raw }, `W/"${raw.length}-${fnv(cookieHeader)}"`);
+      if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, { raw }, `W/"${raw.length}-${fnv(cookieHeader)}"`, reqGen);
       res.end(raw);
       writeAccessLine(req, res, raw.length);
     } else {
