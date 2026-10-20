@@ -1,6 +1,6 @@
 {
   "name": "rosetack",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Zero-hydration full-stack web framework with compile-time reactivity and zero-JS content routes.",
   "type": "module",
   "scripts": {
@@ -17,6 +17,7 @@
     "test:e2e": "tsx tests/test-e2e.ts",
     "test:edge": "tsx tests/test-edge.ts",
     "test:harness": "tsx tests/test-harness.ts",
+    "test:sliced": "tsx tests/test-sliced.ts",
     "test:go": "tsx src/cli/index.ts build example && node tests/test-go.mjs",
     "test:pack": "node tests/test-pack.mjs",
     "build:go": "go build -o rosetack-server ."

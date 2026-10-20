@@ -31,3 +31,5 @@ tmp/
 .vfy/
 # captured sessions / local credentials
 cookies.txt
+.rosetack-build/
+.rosetack-dev/
