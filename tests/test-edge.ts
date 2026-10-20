@@ -43,9 +43,12 @@ assert(res.headers.get('content-type') === 'text/html; charset=utf-8', 'content-
 const html = await res.text();
 assert(html.includes('<div id="app">'), 'document has app container');
 assert(html.includes('__rosetack_state'), 'state serialized into document');
-const externalRefs = [...html.matchAll(/<(?:script|link)[^>]*(?:src|href)="([^"]+)"/g)]
+// Count refs in the markup the browser PARSES: the inlined bundle is one big <script> whose
+// route templates contain literal <link href="..."> strings (a route's head block) …
+const parsedRefs = (doc: string) => [...doc.replace(/<script[\s\S]*?<\/script>/g, '').matchAll(/<(?:script|link)[^>]*(?:src|href)="([^"]+)"/g)]
   .map((m) => m[1])
   .filter((u) => !u.startsWith('#') && !u.startsWith('data:'));
+const externalRefs = parsedRefs(html);
 assert(externalRefs.length === 0, `zero external asset refs (one request) - got ${externalRefs.length}`);
 
 // <style> may carry attributes since route-scoped styles became managed head
@@ -113,9 +116,7 @@ assert(streamDoc.includes('__rosetack_state'), 'the stream carries the state scr
 assert(streamDoc.trimEnd().endsWith('</html>'), 'the streamed document is complete');
 const streamState = JSON.parse(streamDoc.match(/id="__rosetack_state">([\s\S]*?)<\/script>/)![1]);
 assert(streamState.__route === '/admin', 'the streamed state names the requested route');
-const streamRefs = [...streamDoc.matchAll(/<(?:script|link|img)[^>]*(?:src|href)="([^"]+)"/g)]
-  .map((m) => m[1])
-  .filter((u) => !u.startsWith('#') && !u.startsWith('data:'));
+const streamRefs = parsedRefs(streamDoc);
 assert(streamRefs.length === 0, `the streamed document needs zero extra requests (${streamRefs.length} refs)`);
 const blog42 = await handle(new Request('http://localhost/blog/42'));
 const blog42Html = await blog42.text();
@@ -284,5 +285,23 @@ const likePass = async (headers: Record<string, string>, msg: string) => {
 await likePass({ origin: 'http://localhost' }, "a same-origin POST (the browser's own origin) runs the action");
 await likePass({ 'sec-fetch-site': 'same-origin' }, 'a same-origin Sec-Fetch-Site passes');
 await likePass({}, 'a POST with neither Origin nor Sec-Fetch-Site passes (not CSRF-attackable)');
+
+// --- R53: concurrent requests must not read each other's query --- The edge runtime has no
+// async-local store, so setQuery writes a module-level variable …
+{
+  const qOf = (html: string) => html.match(/<input[^>]*name="q"[^>]*value="([^"]*)"/)?.[1] ?? null;
+  const [rose, thorn] = await Promise.all([
+    handle(new Request('http://localhost/search?q=rose')),
+    handle(new Request('http://localhost/search?q=thorn')),
+  ]);
+  const roseHtml = await rose.text();
+  const thornHtml = await thorn.text();
+  assert(qOf(roseHtml) === 'rose', 'a concurrent /search renders its own query (rose)');
+  assert(qOf(thornHtml) === 'thorn', 'a concurrent /search renders its own query (thorn)');
+  // "rose" matches Hello RoseTack (title) and Zero-hydration magic (body: "rosetack
+  // resumes"); "thorn" matches only The thorn in every stack.
+  assert(roseHtml.includes('Hello RoseTack') && roseHtml.includes('Zero-hydration magic'), 'the rose query resolves its own hit set');
+  assert(thornHtml.includes('The thorn in every stack') && !thornHtml.includes('Hello RoseTack'), 'the thorn query resolves its own hit set');
+}
 
 console.log(`\nAll edge adapter checks passed - Web-standard handler, one request, zero hydration - ${checks} assertions.`);
