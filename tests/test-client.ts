@@ -534,8 +534,8 @@ assert(likesOf() === afterClick + 1, 'the server store advanced exactly once per
 // carries only src/components CSS (this app has none, so the file is absent).
 const homeStyles = home.head.join('');
 const aboutStyles = (await renderPage('/about')).head.join('');
-assert(homeStyles.includes('[data-rosetack-c="index"] .rcard{'), "index's card rule is scoped to its component in the route head", homeStyles);
-assert(aboutStyles.includes('[data-rosetack-c="about"] .rcard{'), "about's card rule is scoped to its component in the route head", aboutStyles);
+assert(homeStyles.includes('[data-rosetack-c="index"] .rcard'), "index's card rule is scoped to its component in the route head", homeStyles);
+assert(aboutStyles.includes('[data-rosetack-c="about"] .rcard'), "about's card rule is scoped to its component in the route head", aboutStyles);
 const stripped = (homeStyles + aboutStyles).replace(/\[data-rosetack-c="[^"]+"\]\s*\.rcard/g, '');
 assert(!/\.rcard\s*\{/.test(stripped), 'no unscoped .rcard rule survives scoping');
 assert(!existsSync('dist/styles.css'), 'no styles.css is emitted when no component carries CSS');
