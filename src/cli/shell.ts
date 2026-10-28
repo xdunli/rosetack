@@ -22,6 +22,28 @@ export function setBundleMode(mode: string): void {
 }
 
 /**
+ * Extra connect-src sources from the app's rosetack.config.js
+ * (`export const csp = { connectSrc: 'https:' }`). The framework default is
+ * 'self' - a closed network. Apps whose client talks to an API host (a cloud
+ * gateway, a user-configured LLM endpoint) widen it here; the value is
+ * appended verbatim after 'self'.
+ */
+let extraConnectSrc = '';
+let extraImgSrc = '';
+export function setExtraCsp(connectSrc: string, imgSrc: string): void {
+  extraConnectSrc = connectSrc.trim();
+  extraImgSrc = imgSrc.trim();
+  cspCache = null;
+}
+
+function cspTail(): string {
+  let tail = CSP_TAIL;
+  if (extraConnectSrc !== '') tail = tail.replace("connect-src 'self'", `connect-src 'self' ${extraConnectSrc}`);
+  if (extraImgSrc !== '') tail = tail.replace("img-src 'self' data: https://fastly.picsum.photos", `img-src 'self' data: https://fastly.picsum.photos ${extraImgSrc}`);
+  return tail;
+}
+
+/**
  * The inline bundle source for a document.
  *
  * - inline mode: dist/client.js (every route's code, inlined into every
@@ -352,7 +374,7 @@ export function mintNonce(): string {
 export function securityHeaders(client: string | null, nonce = ''): Record<string, string> {
   const headers: Record<string, string> = { ...BASELINE_SECURITY_HEADERS };
   if (nonce) {
-    headers['Content-Security-Policy'] = `script-src 'nonce-${nonce}' 'strict-dynamic'; ${CSP_TAIL}`;
+    headers['Content-Security-Policy'] = `script-src 'nonce-${nonce}' 'strict-dynamic'; ${cspTail()}`;
     return headers;
   }
   if (!cspCache || cspCache.for !== client || cspCache.v !== (client ? '' : getClientVersion())) {
@@ -364,7 +386,7 @@ export function securityHeaders(client: string | null, nonce = ''): Record<strin
     cspCache = {
       for: client,
       v: client ? '' : getClientVersion(),
-      value: `script-src ${scriptSrc}; ${CSP_TAIL}`,
+      value: `script-src ${scriptSrc}; ${cspTail()}`,
     };
   }
   headers['Content-Security-Policy'] = cspCache.value;
@@ -392,6 +414,41 @@ const STYLES = `
     ::view-transition-old(root), ::view-transition-new(root) { animation-duration: .18s; }
   `;
 
+/** The shell's own global stylesheet, exported for the native exporters: the
+ *  mini-program emitter filters it (no `<body>` there) instead of re-inventing
+ *  a base theme, so an exported app keeps the layout it was designed with. */
+export const SHELL_STYLES = STYLES;
+
+/**
+ * The part of the shell dressing that every shelled document keeps, even when
+ * the app brings a stylesheet of its own: typography, the header's flex row and
+ * the brand mark's size. The scaffold's `body { padding: 2rem }` is NOT here -
+ * that is the one rule that pushed a desktop shell's content 32 pixels off the
+ * window edge (dodovim-desktop 2026-11-04), so it stays demo-only.
+ */
+const CORE_STYLES = `
+    body { font-family: system-ui, sans-serif; margin: 0; }
+    body:has(.rh) { padding: 2rem; }
+    a { color: #e91e63; text-decoration: none; font-weight: bold; }
+    a:hover { text-decoration: underline; }
+    nav a { margin-right: 1rem; }
+    .rh { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+    .rb { font-size: 1.6rem; }
+    .rbrand { display: inline-flex; align-items: center; gap: 0.5em; }
+    .rmark { height: 1.9em; width: auto; vertical-align: middle; }
+    .rlogo { height: 1em; width: 1em; vertical-align: -0.08em; margin-right: 0.2em; }
+    @media (max-width: 640px) {
+      .rh { flex-direction: column; align-items: flex-start; gap: 0.75rem; }
+      nav a:last-child { margin-right: 0; }
+    }
+    .rn { display: inline-block; margin-left: 1.5rem; }
+  `;
+
+const CORE_STYLES_MIN = CORE_STYLES.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^"']+/g, (m) =>
+  m[0] === '"' || m[0] === "'" ? m : m.replace(/\s+/g, ' ').replace(/\s*([:;{},])\s*/g, '$1').trim()
+).trim();
+
+
 const STYLES_MIN = STYLES.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^"']+/g, (m) =>
   m[0] === '"' || m[0] === "'" ? m : m.replace(/\s+/g, ' ').replace(/\s*([:;{},])\s*/g, '$1').trim()
 ).trim();
@@ -415,7 +472,7 @@ const STYLES_MIN = STYLES.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^"']+/g,
  * any other managed element instead of leaking the previous route's CSS
  * into every route visited after it.
  *
- * Bug report 2026-10-13 (Eoboext): a `<link>` keyed by its bare `rel` meant the
+ * Bug report 2026-10-13 (Oboext): a `<link>` keyed by its bare `rel` meant the
  * SECOND link of any same-rel group was silently dropped - hreflang alternates,
  * multi-size icons, font preloads, several feeds all lost every member but the
  * first. A rel-only key now carries the link's target (`href`, or `type`/`as`
@@ -512,7 +569,9 @@ export function clientScriptTag(client: string | null, nonce = ''): string {
  */
 export function shellOpen(styles: string = getStyles(), lang = 'en', dir = '', shell = true): string {
   const styleTag = styles ? `\n  <style>${styles}</style>` : '';
-  const demoStyles = shell ? `\n  <style>${STYLES_MIN}</style>` : '';
+  const demoStyles = shell
+    ? `\n  <style>${styleTag ? CORE_STYLES_MIN : STYLES_MIN}</style>`
+    : '';
   const appOpen = shell ? `\n  <div id="app">` : '';
   return `<!DOCTYPE html>
 <html lang="${lang}"${dir ? ` dir="${dir}"` : ''}>
@@ -552,7 +611,9 @@ export function buildShell(ssrHtml: string, stateJson: string, client: string | 
     : '';
   const open = js && shell ? '<div id="app">' : '';
   const close = js && shell ? '</div>' : '';
-  const shellStyles = js && shell ? `\n  <style>${STYLES_MIN}</style>` : '';
+  const shellStyles = shell
+    ? `\n  <style>${styleTag ? CORE_STYLES_MIN : STYLES_MIN}</style>`
+    : '';
 
   return `<!DOCTYPE html>
 <html${htmlAttrs}>
