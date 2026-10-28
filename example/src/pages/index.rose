@@ -44,6 +44,7 @@
 </style>
 
 <div>
+  <img src="/rose-mono.png" alt="Rose" width="128" height="128">
   <h1>Welcome to {name()} 🌹</h1>
   <p>Count: <strong>{count()}</strong></p>
   <button on:click={increment}>Increment</button>
