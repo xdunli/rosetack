@@ -1,5 +1,5 @@
-# The hybrid deploy (innovation #34, consultant P0 §3 方案B): one command - `docker compose
-# -f deploy/docker-compose.yml up --build`.
+# The hybrid deploy: one command - `docker compose -f deploy/docker-compose.yml up
+# --build`.
 services:
   static:
     build:

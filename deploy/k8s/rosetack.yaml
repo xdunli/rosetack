@@ -1,5 +1,5 @@
-# The hybrid deploy on Kubernetes (consultant P0 §3 方案B) - the same split
-# `docker-compose.yml` runs …
+# The hybrid deploy on Kubernetes - the same split `docker-compose.yml` runs, as manifests:
+# static -> the immutable half: the Go single binary serves prerendered documents …
 apiVersion: apps/v1
 kind: Deployment
 metadata:
