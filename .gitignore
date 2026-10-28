@@ -11,6 +11,7 @@ dist-cli/
 rosetack-server
 rosetack-server-go
 rosetack-server-go.exe
+/rosetack.exe
 
 # deps
 node_modules/
@@ -31,5 +32,10 @@ tmp/
 .vfy/
 # captured sessions / local credentials
 cookies.txt
-.rosetack-build/
-.rosetack-dev/
+
+# universal export output (rosetack export <target>)
+**/.rosetack-export/
+/.rosetack-build/
+/.rosetack-dev/
+**/.rosetack-build/
+**/.rosetack-dev/
