@@ -1,0 +1,43 @@
+# rosetack - iOS build (GitHub Actions): an UNSIGNED archive. `rosetack export xcode`
+# copies this file into the export tree as .github/workflows/ios.yml …
+
+name: iOS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  archive:
+    runs-on: macos-14
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: List the project
+        run: xcodebuild -list -project rosetackApp.xcodeproj
+
+      # No certificate, no provisioning profile, no team: signing is switched off and the
+      # archive lands unsigned in build/.
+      - name: xcodebuild archive (unsigned)
+        run: |
+          xcodebuild archive \
+            -project rosetackApp.xcodeproj \
+            -scheme rosetackApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/rosetackApp.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rosetack-ios-xcarchive
+          path: build/rosetackApp.xcarchive
+          if-no-files-found: error
+
+# Signed archive: add the certificate as repository secrets, import it into a temporary
+# keychain before the archive …
