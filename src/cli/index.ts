@@ -2015,9 +2015,9 @@ async function check(): Promise<void> {
   }
 
   let tsMod: typeof ts | null = null;
-  // Two roots, in order: the framework's own installation (a dev checkout has typescript
-  // next to the compiler), then the project's.
-  for (const root of [import.meta.url, pathToFileURL(path.join(SRC_DIR, 'package.json')).href]) {
+  // Resolve from the project root only. `rosetack check` must fail loudly when the checked
+  // project has no local TypeScript …
+  for (const root of [pathToFileURL(path.join(SRC_DIR, 'package.json')).href]) {
     try {
       const req = createRequire(root);
       const mod = await import(pathToFileURL(req.resolve('typescript')).href) as typeof ts & { default?: typeof ts };
