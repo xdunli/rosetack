@@ -60,6 +60,33 @@
     "LICENSE"
   ],
   "license": "MIT",
+  "author": {
+    "name": "xdunli",
+    "url": "https://github.com/xdunli"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xdunli/rosetack.git"
+  },
+  "homepage": "https://github.com/xdunli/rosetack#readme",
+  "bugs": {
+    "url": "https://github.com/xdunli/rosetack/issues"
+  },
+  "keywords": [
+    "framework",
+    "ssr",
+    "zero-hydration",
+    "compile-time-reactivity",
+    "fullstack",
+    "miniprogram",
+    "flutter",
+    "android",
+    "arkts",
+    "swiftui",
+    "electron",
+    "edge",
+    "esm"
+  ],
   "engines": {
     "node": ">=22"
   },
@@ -73,16 +100,8 @@
     "tsx": "^4.7.0",
     "typescript": "^5.6.0"
   },
-  "author": {
-    "name": "xdunli",
-    "url": "https://github.com/xdunli"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/xdunli/rosetack.git"
-  },
-  "homepage": "https://github.com/xdunli/rosetack#readme",
-  "bugs": {
-    "url": "https://github.com/xdunli/rosetack/issues"
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   }
 }
