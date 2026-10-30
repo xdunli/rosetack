@@ -141,7 +141,7 @@ export async function createEdgeHandler(
   // The dist this handler serves, not the process cwd's: an edge runtime is handed a
   // directory …
   const clientFor = (pathname: string): string | null =>
-    sliced ? getClientSource((mod as { sliceKeyFor: (p: string) => string | null }).sliceKeyFor(pathname), outDir) : client;
+    sliced ? getClientSource((mod as unknown as { sliceKeyFor: (p: string) => string | null }).sliceKeyFor(pathname), outDir) : client;
   if (preloaded && 'styles' in preloaded) {
     styles = preloaded.styles ?? '';
   } else {

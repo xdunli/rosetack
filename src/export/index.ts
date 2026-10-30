@@ -280,6 +280,10 @@ export async function exportProject(target: TargetName, projectRoot: string, opt
         delete overrides.projectName;
         delete overrides.cloudEnv;
         delete overrides.appid;
+        // tabBar is the GENERATOR's output, not an override: miniprogram.ts reads this same
+        // manifest …
+        delete overrides.tabBar;
+        delete overrides.subPackages;
         for (const key of Object.keys(overrides)) {
           const value = overrides[key];
           if (value && typeof value === 'object' && !Array.isArray(value)
