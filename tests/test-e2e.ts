@@ -25,6 +25,21 @@ import { createHash } from 'node:crypto';
 import { gunzipSync, brotliDecompressSync } from 'zlib';
 
 const BASE = process.env.rosetack_E2E_BASE || 'http://localhost:3000';
+// The suite assumes a server is ALREADY on BASE (dev/preview started by the caller).
+{
+  let squatter = '';
+  try {
+    const probe = await fetch(BASE + '/', { signal: AbortSignal.timeout(4000) });
+    const text = await probe.text();
+    if (!text.includes('RoseTack')) squatter = `status ${probe.status}, ${text.length} bytes, no rosetack marker`;
+  } catch (err) {
+    squatter = `nothing answered (${err instanceof Error ? err.cause?.code ?? err.message : err}) - start dev/preview first, or set rosetack_E2E_BASE`;
+  }
+  if (squatter) {
+    console.error(`rosetack e2e: ${BASE} is not a rosetack server - ${squatter}`);
+    process.exit(1);
+  }
+}
 
 // Count refs in the markup the browser PARSES: the inlined bundle is one big <script> whose
 // route templates contain literal <link href="..."> strings (a route's head block) …
@@ -484,10 +499,11 @@ const aboutRes = await fetch(BASE + '/about');
 const aboutHtml = await aboutRes.text();
 assert(aboutHtml.includes('<title>About RoseTack - RoseTack</title>'), 'a prerendered route still serves its full <head>');
 assert(aboutHtml.includes('name="description" content="What RoseTack is and the ideas it is built on."'), 'the prerendered head carries the route meta');
-// The dynamic path carries the route head as body markers (the client applies them at
-// boot); the baked document's stamped server merge is asserted in test-client.
+// The head reaches the served document by one of two doors, and which one depends on how
+// the route was compiled: the dynamic path carries it as body markers …
+const aboutHead = aboutHtml.match(/<head>([\s\S]*?)<\/head>/)?.[1] ?? '';
 const aboutHeadMarkers = [...aboutHtml.matchAll(/<!--\u27e6h:\d+\u27e7-->([\s\S]*?)<!--\u27e6\/h:\d+\u27e7-->/g)].map((m) => m[1]).join('');
-assert(aboutHeadMarkers.includes('href="/api/feed.xml"') && aboutHeadMarkers.includes('href="/en/api/feed.xml"'), 'the served about document carries both same-rel feed links in its head markers (bug report 2026-10-13)');
+assert(aboutHeadMarkers.includes('href="/api/feed.xml"') && aboutHeadMarkers.includes('href="/en/api/feed.xml"'), 'the dynamic about head markers carry both same-rel feed links (bug report 2026-10-13)');
 
 const rawGet = (pathname: string, headers: Record<string, string> = {}) =>
   new Promise<{ status: number; headers: Record<string, string>; body: Buffer }>((resolve, reject) => {
