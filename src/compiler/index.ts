@@ -4861,7 +4861,7 @@ const IMG_MIME: Record<string, string> = {
   '.ico': 'image/x-icon',
 };
 // 8192 = the Next.js default: a 4-8 KB icon is a round-trip on the wire or +33% base64
-// inline, and the round-trip is the worse half on a cold mobile link.)
+// inline, and the round-trip is the worse half on a cold mobile link.
 const INLINE_IMG_MAX = 8192;
 const INLINE_SVG_MAX = 16384;
 
