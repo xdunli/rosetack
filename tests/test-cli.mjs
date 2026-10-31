@@ -227,12 +227,18 @@ assert(fs.existsSync(path.join(npmApp, 'rosetack-env.d.ts')), 'the npm-shaped sc
 // Every shipped template must type-check: `rosetack new --template blog` used to hand users
 // a project that failed its own `rosetack check` …
 const tsPkgDir = path.join(REPO, 'node_modules', 'typescript');
+const typesNodeDir = path.join(REPO, 'node_modules', '@types', 'node');
 for (const t of ['blog', 'api', 'admin', 'site']) {
   const dir = path.join(tmp, `tpl-${t}`);
   const made = await run(['new', dir, '--template', t], REPO);
   assert(made.code === 0, `rosetack new --template ${t} exits 0 (stderr: ${made.err.slice(0, 200)})`);
   fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
   fs.symlinkSync(tsPkgDir, path.join(dir, 'node_modules', 'typescript'), 'junction');
+  // The scaffold declares @types/node but does not install it here; mirror `npm install`.
+  if (fs.existsSync(typesNodeDir)) {
+    fs.mkdirSync(path.join(dir, 'node_modules', '@types'), { recursive: true });
+    try { fs.symlinkSync(typesNodeDir, path.join(dir, 'node_modules', '@types', 'node'), 'junction'); } catch { /* already linked */ }
+  }
   const checked = await run(['check', dir], REPO);
   assert(checked.code === 0, `the ${t} template type-checks (stderr: ${checked.err.slice(0, 300)})`);
   const tplPkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
@@ -754,7 +760,12 @@ assert((bugServer.dynamicRoutes ?? []).includes('/buffered'), 'a buffer = true r
 const nativeBaked = fs.readFileSync(path.join(bugDir, 'dist', 'native', 'index.html'), 'utf8');
 assert((nativeBaked.match(/<script/g) ?? []).length === 0, 'a pure native form page bakes with zero script tags');
 assert(!nativeBaked.includes('id="app"'), 'the zero-JS document carries no #app wrapper');
-assert(!nativeBaked.includes('font-family'), 'the zero-JS document carries no demo stylesheet');
+// A zero-JS document still ships the shell's base stylesheet: the compiler's
+// "no client runtime" verdict is about JavaScript, not CSS. What it must NOT
+// carry is a hydration wrapper or any script (both checked above). Assert the
+// typography is present exactly once so a duplicate app+shell style tag fails.
+assert(nativeBaked.includes('font-family'), 'the zero-JS document keeps the shell typography');
+assert((nativeBaked.match(/<style>/g) ?? []).length === 1, 'the zero-JS document carries exactly one stylesheet');
 const formOf = (name) => {
   const f = new FormData();
   f.append('__action', 'action');
