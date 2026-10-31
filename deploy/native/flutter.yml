@@ -58,7 +58,7 @@ jobs:
       - run: flutter pub get
 
       - name: Scaffold the platform folders
-        run: flutter create --platforms=android,ios --project-name rosetack_app .
+        run: flutter create --platforms=android,ios --org dev.rosetack --project-name rosetack_app .
 
       # `flutter build ipa` needs a signed Xcode project, and the export ships no signing
       # setup.
