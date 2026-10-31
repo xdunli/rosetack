@@ -352,7 +352,6 @@ async function exportInner(target: TargetName, projectRoot: string, opts: Export
         // `projectname` belongs to project.config.json, NOT app.json - WeChat DevTools
         // fails the whole app.json validation when it sees it.
         const projectName = overrides.projectname ?? overrides.projectName;
-        const cloudEnv = overrides.cloudEnv;
         // cloudEnv/appid are OUR config keys, not app.json fields - WeChat's validator
         // rejects unknown top-level keys ("无效的 app.json ["cloudEnv"]").
         delete overrides.projectname;
