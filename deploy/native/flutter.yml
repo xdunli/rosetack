@@ -31,7 +31,7 @@ jobs:
       # The export ships `lib/` and `pubspec.yaml` but no platform folders (the emitter
       # generates none).
       - name: Scaffold the platform folders
-        run: flutter create --platforms=android,ios --org dev.rosetack --project-name rosetack_app .
+        run: flutter create --platforms=android,ios --org __ROSETACK_ORG__ --project-name __ROSETACK_PROJECT__ .
 
       # Flutter falls back to the debug key until a release keystore is configured, so this
       # APK builds and installs without one …
@@ -58,7 +58,7 @@ jobs:
       - run: flutter pub get
 
       - name: Scaffold the platform folders
-        run: flutter create --platforms=android,ios --org dev.rosetack --project-name rosetack_app .
+        run: flutter create --platforms=android,ios --org __ROSETACK_ORG__ --project-name __ROSETACK_PROJECT__ .
 
       # `flutter build ipa` needs a signed Xcode project, and the export ships no signing
       # setup.
