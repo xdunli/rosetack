@@ -984,7 +984,7 @@ try {
   // R159: a $kv field is seeded at load from its own compute expression, so the
   // page shows a real value rather than a permanent null.
   assert(/T rosetackKv<T>\(String name, T Function\(\) compute, int ttlSeconds\)/.test(fread('lib/rosetack.dart')), 'the Flutter kit ships a TTL memo helper');
-  assert(/rosetackKv\("stamp", \(\) => \(\(\(\) => Date\.now\(\)\)\(\)\), 60\)/.test(fread('lib/pages/kvdemo.dart')), 'a Flutter $kv field is seeded from its compute expression at load');
+  assert(/rosetackKv\("stamp", \(\) => \(DateTime\.now\(\)\.millisecondsSinceEpoch\), 60\)/.test(fread('lib/pages/kvdemo.dart')), 'a Flutter $kv field is seeded from its compute expression at load');
   // The api base is a --dart-define overridable at build time: the kit reads
   // ROSETACK_API with the exported base as the compile-time default.
   assert(fread('lib/rosetack.dart').includes("String.fromEnvironment('ROSETACK_API', defaultValue: \"https://api.example.com\")"), 'the Flutter kit reads ROSETACK_API with the baked base as default');
