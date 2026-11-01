@@ -2614,10 +2614,12 @@ try {
     }
     assert(leaks.length === 0, `no generated JS contains a raw framework rune (${leaks.slice(0, 3).join('; ')})`);
     assert(read('utils/rosetack.js').includes('function roseThrow(message)'), 'the kit ships roseThrow');
-    assert(read('utils/rosetack.js').includes('module.exports = { rosePage, setApiBase, getApiBase, installFormData, roseThrow, __rosetackConfirm, __rosetackAlert, __rosetackPrompt, __rosetackOpen, __rosetackNative }'), 'the kit exports roseThrow, the dialog helpers and the native capability bridge');
-    // R258: the kit helpers ride along only when the page's script names them
-  // (a page that never asks for a camera does not import the camera bridge).
-  assert(read('pages/sign/sign.js').includes('const { rosePage, roseThrow, getApiBase } = require'), 'a page that throws an ActionError imports roseThrow');
+    // roseNavigate joined the shared runtime, so every page stops carrying its
+    // own 76-line copy of the same navigation.
+    assert(read('utils/rosetack.js').includes('module.exports = { rosePage, roseNavigate, setApiBase, getApiBase, installFormData, roseThrow, __rosetackConfirm, __rosetackAlert, __rosetackPrompt, __rosetackOpen, __rosetackNative }'), 'the kit exports navigation, roseThrow, the dialog helpers and the native capability bridge');
+    // R258: the kit helpers ride along only when the page's script names them (a page that
+    // never asks for a camera does not import the camera bridge).
+  assert(read('pages/sign/sign.js').includes('const { rosePage, roseThrow, getApiBase, roseNavigate } = require'), 'a page that throws an ActionError imports roseThrow, and every page shares one navigation');
     assert(read('pages/sign/sign.js').includes('roseThrow("The guestbook is full'), 'the action guard maps onto roseThrow');
     assert(!/\$store\s*\(/.test(read('pages/sign/sign.js')), 'the dead $store declaration is dropped');
   }
