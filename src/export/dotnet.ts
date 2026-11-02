@@ -30,8 +30,8 @@ import { elementStyleBinding, parseStylesheet, cascadeFor, mergeModels, isEmptyM
 import { normalizeHandler as normalizeInlineHandler, refusesEventUse, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, opsToPathData, wpfFill, type SvgShape } from './svg-path.js';
 import { bakeRouteStates, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteMemberReads, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteStringMethods, collectForms, formFieldKey, type FormInfo, persistKeys, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent } from './state-ops.js';
-import { translateExpr, rewriteToFixedCalls, type ExprDialect } from './expr-ir.js';
-import { rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls } from './state-ops.js';
+import { translateExpr, rewriteToFixedCalls, type ExprDialect, matchArrow } from './expr-ir.js';
+import { rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
 import { rewriteNativeCalls, literalOptions, nativeUsage, type NativeCapability } from './native-api.js';
 
 export interface EmitDotnetOptions {
@@ -159,7 +159,7 @@ export async function emitDotnet(opts: EmitDotnetOptions): Promise<{ pages: stri
   await fs.promises.writeFile(path.join(out, 'MainWindow.xaml'), renderMainXaml(app), 'utf8');
   await fs.promises.writeFile(path.join(out, 'MainWindow.xaml.cs'), renderMainXamlCs(), 'utf8');
   for (const comp of components) {
-    await fs.promises.writeFile(path.join(out, 'Components', comp.cls + 'View.cs'), renderComponent(comp, componentStyles.get(comp.cls)!, warnings), 'utf8');
+    await fs.promises.writeFile(path.join(out, 'Components', comp.cls + 'View.cs'), renderComponent(comp, componentStyles.get(comp.cls)!, warnings, components), 'utf8');
   }
   for (const page of pages) {
     await fs.promises.writeFile(path.join(out, 'Pages', page.cls + 'Page.cs'), renderPage(page, components, pageStyles.get(page.cls)!, warnings, content), 'utf8');
@@ -4106,7 +4106,10 @@ function csScalarCalls(code: string): string {
       .replace(/\bMath\.ceil\s*\(/g, '(int)Math.Ceiling(')
       .replace(/\bMath\.abs\s*\(/g, 'Math.Abs(')
       .replace(/\bMath\.max\s*\(/g, 'Math.Max(')
-      .replace(/\bMath\.min\s*\(/g, 'Math.Min('),
+      .replace(/\bMath\.min\s*\(/g, 'Math.Min(')
+      .replace(/(?<!RoseKit\.)\bNumber\s*\(/g, 'RoseKit.Number(')
+      .replace(/(?<!RoseKit\.)\bparseInt\s*\(/g, 'RoseKit.Number(')
+      .replace(/(?<!RoseKit\.)\bparseFloat\s*\(/g, 'RoseKit.Number('),
     (recv, d) => `RoseTheme.Fixed(${recv}, ${d})`,
   );
 }
@@ -4743,6 +4746,93 @@ function rewriteNetSearchWrites(body: string, isState: (key: string) => boolean)
   return out;
 }
 
+function spellObjectLiterals(src: string): string {
+  let out = src;
+  for (let pass = 0; pass < 96; pass++) {
+    const opens = [...out].map((c, i) => c === '{' ? i : -1).filter(i => i >= 0);
+    let changed = false;
+    for (const open of opens) {
+      const before = out.slice(0, open).trimEnd();
+      // A destructuring declaration (`const { ok } = await fn()`) is an
+      // assignment target, not an object literal.
+      if (/\b(?:const|let|var)\s*$/.test(before)) continue;
+      if (/\$t\s*\([^()]*,\s*$/.test(before) || /\bt\s*\([^()]*,\s*$/.test(before)) continue;
+      if (/\b(?:function|class|if|for|while|switch|catch|typeof)\b/.test(before.slice(-12))) continue;
+      let depth = 0, quote = '', close = -1;
+      for (let i = open; i < out.length; i++) {
+        const c = out[i];
+        if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+        if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+        if (c === '{') depth++;
+        else if (c === '}' && --depth === 0) { close = i; break; }
+      }
+      if (close < 0) continue;
+      const body = out.slice(open + 1, close).trim();
+      if (/=>|\b(?:return|function|if|for)\b/.test(body)) continue;
+      const parts = []; let depth2 = 0, q = '', start = 0;
+      for (let i = 0; i < body.length; i++) {
+        const c = body[i];
+        if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+        if (c === '"' || c === "'" || c === '`') q = c;
+        else if ('([{'.includes(c)) depth2++;
+        else if (')]}'.includes(c)) depth2--;
+        else if (c === ',' && depth2 === 0) { parts.push(body.slice(start, i)); start = i + 1; }
+      }
+      parts.push(body.slice(start));
+      const pairs = [];
+      for (const part of parts) {
+        const t = part.trim(); if (!t) continue;
+        const colon = t.indexOf(':');
+        if (colon < 0) {
+          if (/^[A-Za-z_$][\w$]*$/.test(t)) pairs.push(`("${t}", ${t})`);
+          else { pairs.length = 0; break; }
+          continue;
+        }
+        const key = t.slice(0, colon).trim().replace(/^['"]|['"]$/g, '');
+        if (!/^[A-Za-z_$][\w$-]*$/.test(key)) { pairs.length = 0; break; }
+        pairs.push(`("${key}", ${t.slice(colon + 1).trim()})`);
+      }
+      if (!pairs.length && body !== '') continue;
+      out = out.slice(0, open) + `RoseTheme.Obj(${pairs.join(', ')})` + out.slice(close + 1);
+      changed = true; break;
+    }
+    if (!changed) break;
+  }
+  return out;
+}
+
+function csObjArg(raw: string): string {
+  const t = raw.trim();
+  if (!t.startsWith('{')) return t;
+  let depth = 0, quote = '', close = -1;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
+    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+    if (c === '{') depth++; else if (c === '}' && --depth === 0) { close = i; break; }
+  }
+  if (close < 0) return t;
+  const body = t.slice(1, close);
+  const parts = []; let d = 0, q = '', start = 0;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+    if (c === '"' || c === "'" || c === '`') q = c;
+    else if ('([{'.includes(c)) d++;
+    else if (')]}'.includes(c)) d--;
+    else if (c === ',' && d === 0) { parts.push(body.slice(start, i)); start = i + 1; }
+  }
+  parts.push(body.slice(start));
+  const pairs = [];
+  for (const part of parts) {
+    const piece = part.trim(); if (!piece) continue;
+    const colon = piece.indexOf(':'); if (colon < 0) return t;
+    const key = piece.slice(0, colon).trim().replace(/^['"]|['"]$/g, '');
+    pairs.push(`("${key}", ${csObjArg(piece.slice(colon + 1).trim())})`);
+  }
+  return `RoseTheme.Obj(${pairs.join(', ')})`;
+}
+
 function translateBody(body: string, file: string, stateNames: string[], known: Set<string>, stateTypes: Map<string, string>, warnings: string[]): string {
   // No JS construct may leak into the emitted file: a state write with a spread becomes the
   // kit's append/prepend, `throw new Error` the kit's roseThrow …
@@ -4774,6 +4864,8 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
     file,
     warn: (m) => warnings.push(`dotnet: ${m}`),
   }).code.replace(/\bRoseNative\((['"][^'"]*['"]), \{\}\)/g, 'RoseNative($1, RoseTheme.Obj())');
+  body2 = rewriteSetDedupe(body2, (l) => `RoseTheme.Distinct(${l})`);
+  body2 = rewriteInCheck(body2, (key, obj) => `RoseTheme.ContainsKey(${obj}, "${key}")`);
   // A mapper setter ($setState('k', p => EXPR)) is translated before anything else: the
   // target's own state pass then never sees the JS arrow.
   {
@@ -4812,6 +4904,42 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
     return out === null ? null : `app.Set("${key}", ${out})`;
   });
 
+  body2 = rewriteLocalArrow(body2, (name, params, b) => {
+    const kw = /^(?:as|base|bool|break|byte|case|catch|char|checked|class|const|continue|decimal|default|delegate|do|double|else|enum|event|explicit|extern|false|finally|fixed|float|for|foreach|goto|if|implicit|in|int|interface|internal|is|lock|long|namespace|new|null|object|operator|out|override|params|private|protected|public|readonly|ref|sbyte|sealed|short|sizeof|stackalloc|static|string|struct|switch|this|throw|true|try|typeof|uint|ulong|unchecked|unsafe|ushort|using|virtual|void|volatile|while|var)$/;
+    const safe = kw.test(name) ? `${name}_` : name;
+    const { names, body: bb } = spellArrowParams(params, b, kw, (x) => `RoseTheme.Num(${x})`, (x) => `RoseTheme.Str(${x})`);
+    const fnType = names.length === 1
+      ? 'Func<object?, object?>'
+      : 'Func<object?, object?, object?>';
+    return [`var ${safe} = (${fnType}) delegate(${names.map((n) => `object? ${n}`).join(', ')}) { return ${bb}; };`, safe];
+  });
+  for (const arrowName of [...body2.matchAll(/var\s+([A-Za-z_$][\w$]*)\s*=\s*\(Func</g)].map((mm) => mm[1])) {
+    body2 = body2.replace(new RegExp(`\\b${arrowName}\\s*\\((?!\\))`, 'g'), `${arrowName}.Invoke(`);
+  }
+  body2 = rewriteCollectionChain(body2, (method, recv, args) => {
+    const mapBody = (arrow: { params: string[]; body: string }): string =>
+      arrow.body.replace(new RegExp(`\\b${arrow.params[0]}\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\b(?!\\s*\\()`, 'g'), (_m: string, k: string) => `RoseTheme.Get(${arrow.params[0]}, "${k}")`);
+    if (method === 'map' || method === 'filter') {
+      const arrow = matchArrow(args[0] ?? '');
+      if (!arrow || !arrow.params.length) return null;
+      const b = mapBody(arrow);
+      return method === 'map' ? `RoseTheme.Map(${recv}, delegate(object ${arrow.params[0]}) { return ${b}; })` : `RoseKit.Filter(${recv}, delegate(object ${arrow.params[0]}) { return ${b}; })`;
+    }
+    if (method === 'reduce') {
+      const arrow = matchArrow(args[0] ?? '');
+      if (!arrow || arrow.params.length !== 2) return null;
+      const seed = args[1]?.trim();
+      let b = arrow.body.trim();
+      const sum = new RegExp(`^${arrow.params[0]}\\s*\\+\\s*${arrow.params[1]}$`).exec(b);
+      if (sum) b = `RoseKit.Number(${arrow.params[0]}) + RoseKit.Number(${arrow.params[1]})`;
+      return seed !== undefined
+        ? `RoseKit.Reduce(${recv}, ${seed}, delegate(object ${arrow.params[0]}, object ${arrow.params[1]}) { return ${b}; })`
+        : `RoseKit.Reduce(${recv}, delegate(object ${arrow.params[0]}, object ${arrow.params[1]}) { return ${b}; })`;
+    }
+        if (method === 'join') return `RoseTheme.Join(${recv}, ${args[0] ?? '","'})`;
+return null;
+  });
+
   if (/\bFormData\(|\bdocument\.|\bwindow\.|\bnew\s+[A-Z]/.test(body2) || /=>/.test(body2)) {
     warnings.push(`dotnet: ${file}: a handler uses a web-only construct (DOM/FormData/new/arrow) - emitted as a stub`);
     return '        // rosetack: handler body not translated (web-only construct).';
@@ -4845,6 +4973,8 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
   // A JS array literal in a handler body is a C# syntax error; the kit spells
   // it. Runs before the `[...]` index/pattern pass below can misread it.
   out = rewriteArrayLiterals(out);
+  // A JS object literal in a handler body is a C# syntax error; the kit spells it.
+  out = spellObjectLiterals(out);
   out = out.replace(/'((?:[^'\\\\]|\\\\.)*)'/g, '"$1"');
   out = out.replace(/===/g, '==').replace(/!==/g, '!=');
   out = out.replace(/\.length\b/g, '.Count');
@@ -4853,6 +4983,43 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
   const names = new Set(stateNames);
   out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\(\s*\)/g, (whole, name: string) =>
     (names.has(name) ? csRead(name, stateTypes.get(name), 'app') : whole));
+  const objLocals = new Set<string>();
+  for (let guard = 0; guard < 32; guard++) {
+    const m = /\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\{|RoseTheme\.Assign\(|RoseTheme\.Obj\()/.exec(out);
+    if (!m) break;
+    // A kit-call shape only REGISTERS the local: there is no `{ ... }` to spell.
+    if (!/\{\s*$/.test(m[0])) { objLocals.add(m[1]); continue; }
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < out.length; i++) {
+      if (out[i] === '{') depth++;
+      else if (out[i] === '}' && --depth === 0) { close = i; break; }
+    }
+    if (close < 0) break;
+    const pairs = out.slice(open + 1, close).split(',').map((part) => part.trim()).filter(Boolean).map((part) => {
+      const colon = part.indexOf(':');
+      if (colon < 0) return null;
+      const key = part.slice(0, colon).trim().replace(/^['"]|['"]$/g, '');
+      return `("${key}", ${part.slice(colon + 1).trim()})`;
+    }).filter((x): x is string => !!x);
+    out = out.slice(0, m.index) + `var ${m[1]} = RoseTheme.Obj(${pairs.join(', ')})` + out.slice(close + 1);
+    objLocals.add(m[1]);
+  }
+  if (objLocals.size) {
+    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*([^;\n]+)/g, (whole, obj: string, key: string, rhs: string) => (objLocals.has(obj) ? `RoseTheme.Put(${obj}, "${key}", ${rhs.trim()})` : whole));
+    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\b(?!\s*\()/g, (whole, obj: string, key: string) => (objLocals.has(obj) ? `RoseTheme.Get(${obj}, "${key}")` : whole));
+  }
+  // A handler-local named after a C# keyword (`let out = ''`) is a parse error;
+  // the verbatim prefix makes it an identifier, the same rule csSafeName applies
+  // to declarations.
+  const kwLocals = [...out.matchAll(/\b(?:var|string|int|double|bool|object)\s+([A-Za-z_$][\w$]*)\s*=/g)]
+    .map((m) => m[1]).filter((n) => CS_KEYWORDS.has(n));
+  for (const n of new Set(kwLocals)) out = out.replace(new RegExp(`\\b${n}\\b`, 'g'), `@${n}`);
+  // A state read that is LOOPED needs the kit's list view: an object? is not
+  // enumerable, so `foreach (var x in app.V("items"))` would not compile.
+  out = out.replace(/foreach\s*\(var\s+([A-Za-z_$][\w$]*)\s+in\s+\(?app\.V\("([^"]+)"\)\)?\)/g,
+    (_m: string, x: string, name: string) => `foreach (var ${x} in RoseTheme.List(app.V("${name}")))`);
   // R200: same as the template - a script function reads state bare (`if (show)`)
   // and this path has no local of that name, so the read is the dictionary lookup.
   out = callifyBareReads(out, (name) => names.has(name), (name) => csRead(name, stateTypes.get(name), 'app'), (base, key) => `RoseTheme.Get(${base}, "${key}")`);
@@ -4885,7 +5052,7 @@ function componentProps(script: string | null): Array<{ name: string; init: stri
     .map((m) => ({ name: m[1], init: m[2].trim() }));
 }
 
-function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: NetStyles, warnings: string[]): string {
+function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: NetStyles, warnings: string[], components: Array<{ name: string; cls: string; nodes: IrNode[]; script: string | null; style?: string; slots: SlotUsage }> = []): string {
   const props = [...(comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
   // A component root is a panel of its own, seeded with the desktop reading size; its own
   // stylesheet was compiled against the shared shell.
@@ -4901,7 +5068,7 @@ function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; scr
     pageAction: null,
     stateTypes: new Map(props.map((p) => [p, 'object'])),
     mapBinds: new Set(),
-    components: [],
+    components,
     lines: [],
     depth: 2,
     styles,

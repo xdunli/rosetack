@@ -177,15 +177,10 @@ async function auditMissingApiBase(target: TargetName, projectRoot: string, apiB
  *  of pretending - the same rule as every other gap. ArkTS is absent because
  *  Math.* / toFixed / Number() are TypeScript and compile as-is. */
 const NUMBER_SPELLINGS: Partial<Record<TargetName, Array<[RegExp, string]>>> = {
-  // Math.* and toFixed are translated by the mobile emitters now; number
-  // PARSING from a string still has no faithful spelling there.
-  xcode: [[/\b(?:parseFloat|parseInt|Number)\s*\(/, 'parseInt/Number']],
-  flutter: [[/\b(?:parseFloat|parseInt|Number)\s*\(/, 'parseInt/Number']],
-  android: [[/\b(?:parseInt|parseFloat)\s*\(/, 'parseInt/parseFloat'], [/(?<![.\w])Number\s*\(/, 'Number()']],
-  python: [[/\bparseInt\s*\(/, 'parseInt()']],
+  // Math.*, toFixed and number PARSING from a string are translated by the emitters that
+  // can (android through roseNum); the rest still warn.
   dotnet: [[/\bparseInt\s*\(/, 'parseInt()']],
-  java: [[/\bparseInt\s*\(/, 'parseInt()']],
-  cpp: [[/\bMath\.[a-z]+/, 'Math.*'], [/\.toFixed\s*\(/, '.toFixed()'], [/\bparseInt\s*\(/, 'parseInt()']],
+  cpp: [[/\.toFixed\s*\(/, '.toFixed()'], [/\bparseInt\s*\(/, 'parseInt()']],
 };
 
 async function auditNumberSpellings(target: TargetName, projectRoot: string, warnings: string[]): Promise<void> {

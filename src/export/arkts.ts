@@ -236,7 +236,7 @@ export async function emitArkTs(opts: EmitArkTsOptions): Promise<{ pages: string
   await fs.promises.writeFile(path.join(etsRoot, 'kit', 'RoseModifier.ets'), renderRoseModifier(), 'utf8');
 
   for (const comp of components) {
-    const compSrc = renderComponent(comp, fontMap, warnings, kitExports, globalCss);
+    const compSrc = renderComponent(comp, fontMap, warnings, kitExports, globalCss, components);
     await fs.promises.writeFile(path.join(etsRoot, 'components', comp.struct + '.ets'), compSrc, 'utf8');
   }
   for (const page of pages) {
@@ -1939,7 +1939,7 @@ export class RoseModifier {
 `;
 }
 
-function renderComponent(comp: { name: string; struct: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, fontMap: Map<string, string>, warnings: string[], kitExports: { values: Set<string>; types: Set<string> }, globalCss: string): string {
+function renderComponent(comp: { name: string; struct: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, fontMap: Map<string, string>, warnings: string[], kitExports: { values: Set<string>; types: Set<string> }, globalCss: string, components: Array<{ name: string; struct: string; nodes: IrNode[]; script: string | null; style?: string; slots: SlotUsage }> = []): string {
   const propNames = [...(comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
   const pip = arkSheetPipeline([globalCss, comp.style, SHELL_STYLES].filter((s) => s && s.trim()).join('\n'));
   const sheet = parseStylesheet(pip.css);
@@ -1951,7 +1951,7 @@ function renderComponent(comp: { name: string; struct: string; nodes: IrNode[]; 
     pageAction: null,
     stateNames: new Set(propNames),
     mapBinds: new Set(),
-    components: [],
+    components,
     lines: [],
     depth: 1,
     media: new Map(),
@@ -3166,8 +3166,10 @@ function registerInlineHandler(code: string, ctx: ArkCtx): string {
   ctx.inline.set(code, name);
   const ir = normalizeInlineHandler(code, arktsHandlerDialect(ctx), ctx.stateNames);
   if (ir.reason || !ir.stmts.length) {
-    ctx.warnings.push(`arkts: an inline handler (${code.slice(0, 40)}...) is not translated (${ir.reason ?? 'empty'}); use a named function in <script>`);
-    ctx.inlineBodies.push(`  private ${name}(): void {\n    // rosetack: handler not translated (${ir.reason ?? 'empty'}).\n  }`);
+    // The generated method name is the location marker: the report names it,
+    // and the stub comment in the .ets file is greppable by it.
+    ctx.warnings.push(`arkts: ${ctx.file}: the inline handler (${code.slice(0, 40)}...) is not translated (${ir.reason ?? 'empty'}) - emitted as the stub ${name}(); use a named function in <script>`);
+    ctx.inlineBodies.push(`  private ${name}(): void {\n    // rosetack: the inline handler is a stub (${ir.reason ?? 'empty'}) - use a named function in <script>.\n  }`);
     return name;
   }
   ctx.inlineBodies.push(`  private ${name}(): void {\n${ir.stmts.map((s) => `    ${s};`).join('\n')}\n  }`);
@@ -3558,7 +3560,7 @@ ${apply}
     const open = m.index + m[0].length - 1;
     const close = matchParen(code, open);
     if (close < 0) continue;
-    const body = translateBody(code.slice(open + 1, close), page.file, [...facts.state.map((s) => s.name), ...facts.derived.map((d) => d.name), ...facts.data], warnings, bindNames);
+    const body = translateBody(code.slice(open + 1, close), page.file, [...facts.state.map((s) => s.name), ...facts.derived.map((d) => d.name), ...facts.data], warnings, bindNames, name);
     const params = m[2].split(',').map((p) => p.trim()).filter(Boolean).map((p) => {
       const [rawName, rawType] = p.split(':').map((x) => x.trim());
       const type = rawType && /^(string|number|boolean|Object|Record)/.test(rawType) ? rawType : 'Object';
@@ -3658,7 +3660,7 @@ function rewriteArkSearchWrites(body: string, stateSet: Set<string>): string {
   return out;
 }
 
-function translateBody(body: string, file: string, stateNames: string[], warnings: string[], bindNames: string[] = []): string {
+function translateBody(body: string, file: string, stateNames: string[], warnings: string[], bindNames: string[] = [], member = ''): string {
   const stateSet = new Set(stateNames);
   // useNative('camera', opts) becomes the kit's roseNative call - one dispatch shared by
   // every page.
@@ -3674,8 +3676,13 @@ function translateBody(body: string, file: string, stateNames: string[], warning
   // to) …
   body = rewriteFormReads(body);
   if (/FormData\(|\bdocument\.|\bwindow\./.test(body)) {
-    warnings.push(`arkts: ${file}: a handler touches the DOM/FormData, which has no ArkTS equivalent - emitted as a stub`);
-    return '    // rosetack: handler body not translated (web-only API).';
+    // The report asks for the stub BY NAME: the warning and the comment in the
+    // emitted file both name the member, so the degraded surface is greppable.
+    const who = member ? `the member "${member}"` : 'a handler';
+    warnings.push(`arkts: ${file}: ${who} touches the DOM/FormData, which has no ArkTS equivalent - emitted as a stub`);
+    return member
+      ? `    // rosetack: the member "${member}" is a stub - its body touches the DOM/FormData, which has no ArkTS equivalent.`
+      : '    // rosetack: handler body not translated (web-only API).';
   }
   // No JS construct may leak into the emitted file: a state write with a
   // spread becomes concat, `throw new Error` the kit's roseThrow.

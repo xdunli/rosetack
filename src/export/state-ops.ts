@@ -254,6 +254,9 @@ function receiverStart(s: string): number {
     return -1;
   }
   if (IDENT.test(last)) return chainStart(s, j);
+  // A literal receiver (`' ab '.trim()`) is a receiver too: the old fallback handed the
+  // *method name* to the kit call, which produced `" ab ".roseLower(trim())` …
+  if (last === '"' || last === "'" || last === '`') return chainStart(s, strStart(s, j - 1));
   return -1;
 }
 
@@ -309,6 +312,66 @@ export function rewriteLength(src: string, spell: (receiver: string) => string):
  * scan `.length` uses, so `a.b().join(x)` and `list().join('|')` both work while
  * a `.join` inside a string literal is never touched.
  */
+/** The expression a `.method(` sits on, scanned on the SOURCE from its dot: a
+ * name, a call, a subscript or a brace group - balanced, so
+ * `a().b(x -> ...)`.method(` and `xs.sortedWith { ... }.join(` keep their whole
+ * receiver. Returns the start of that scanned run, or -1 when nothing was
+ * consumed (a literal receiver, a stray operator) and the caller leaves the
+ * call to a later pass. */
+export function receiverStartAtDot(src: string, dot: number): number {
+  let i = dot - 1;
+  while (i >= 0 && /\s/.test(src[i])) i--;
+  let consumed = false;
+  while (i >= 0) {
+    const ch = src[i];
+    if (ch === ')' || ch === ']' || ch === '}') {
+      const open = ch === ')' ? '(' : ch === ']' ? '[' : '{';
+      let depth = 0;
+      for (; i >= 0; i--) {
+        if (src[i] === ch) depth++;
+        else if (src[i] === open) { depth--; if (!depth) { i--; consumed = true; break; } }
+      }
+      if (!consumed) return -1;
+      continue;
+    }
+    if (/[A-Za-z0-9_$.]/.test(ch)) { i--; consumed = true; continue; }
+    break;
+  }
+  return consumed ? i + 1 : -1;
+}
+
+export function rewriteForOf(code: string, spell: (name: string, list: string) => string): string {
+  let out = code;
+  for (let guard = 0; guard < 64; guard++) {
+    const at = /\bfor\s*\(/.exec(out);
+    if (!at) break;
+    const open = at.index + at[0].length - 1;
+    // The list expression ends at the BALANCED close: `for (const x of a())`
+    // would otherwise stop at the call's own `)`.
+    let depth = 0;
+    let close = -1;
+    let quote = '';
+    for (let i = open; i < out.length; i++) {
+      const ch = out[i];
+      if (quote) { if (ch === '\\') i++; else if (ch === quote) quote = ''; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+      if (ch === '(') depth++;
+      else if (ch === ')' && --depth === 0) { close = i; break; }
+    }
+    if (close < 0) break;
+    const inner = out.slice(open + 1, close);
+    const m = /^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+([\s\S]+)$/.exec(inner);
+    if (!m) {
+      // Not a for-of: skip this `for` and keep scanning after it.
+      const skip = out.slice(0, close + 1);
+      const rest = rewriteForOf(out.slice(close + 1), spell);
+      return skip + rest;
+    }
+    out = out.slice(0, at.index) + spell(m[1], m[2].trim()) + out.slice(close + 1);
+  }
+  return out;
+}
+
 export function rewriteJoinCalls(code: string, spell: (list: string, sep: string) => string): string {
   let out = '';
   let i = 0;
@@ -1909,3 +1972,439 @@ export function effectDropWarning(target: string, count: number): string {
   return `${target}: ${count} $effect ${count === 1 ? 'body does' : 'bodies do'} not run on this platform - a field an effect maintains keeps its initial value (a $derived of the same inputs is live)`;
 }
 
+
+
+/**
+ * `x?.['k']` - the optional-chain INDEX. The member-read passes spell `x.k`
+ * and the subscript passes spell `x['k']`, but the `?.` in between is a chain
+ * link neither owns: left alone it reaches the file as `x.["k"]` (Java,
+ * Python) or `x?.["a"]` (Swift, where the dot is wrong). The receiver ends at
+ * the `?` and is walked back over the same shapes - a callified state read, a
+ * chain, a local - and the caller spells the null-safe read it owns. The key
+ * is delivered WITHOUT its quotes.
+ */
+export function rewriteOptionalIndex(code: string, spell: (recv: string, key: string) => string | null): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 128; guard++) {
+    const at = out.indexOf('?.[', scan);
+    if (at < 0) break;
+    const open = at + 2;
+    let depth = 0;
+    let quote = '';
+    let close = -1;
+    for (let k = open; k < out.length; k++) {
+      const c = out[k];
+      if (quote) { if (c === '\\') k++; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+      if (c === '[') depth++;
+      else if (c === ']') { depth--; if (depth === 0) { close = k; break; } }
+    }
+    if (close < 0) break;
+    const key = out.slice(open + 1, close).trim().replace(/^(['"])(.*)\1$/, '$2');
+    if (!/^([A-Za-z_$][\w$]*)$/.test(key)) { scan = close + 1; continue; }
+    const recvAt = receiverStartAtDot(out, at);
+    if (recvAt < 0) { scan = close + 1; continue; }
+    const recv = out.slice(recvAt, at).trim();
+    const spelled = spell(recv, key);
+    if (spelled === null) { scan = close + 1; continue; }
+    out = out.slice(0, recvAt) + spelled + out.slice(close + 1);
+    scan = recvAt;
+  }
+  return out;
+}
+
+/**
+ * `s.replace(/pat/flags, repl)` - the regex-literal replace. No native target
+ * has a regex literal: the pattern arrives as a string (backslashes doubled,
+ * the quote escaped) and the caller spells the call its kit owns - a global
+ * pattern is `global` (every match), its absence replaces the first only. The
+ * receiver may be a literal, a chain or a callified state read; a receiver the
+ * scan cannot name is left alone.
+ */
+export function rewriteRegexReplace(code: string, spell: (recv: string, pat: string, repl: string, global: boolean) => string | null): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 128; guard++) {
+    const m = /\.\s*replace\s*\(\s*\//.exec(out.slice(scan));
+    if (!m) break;
+    const dot = scan + m.index;
+    let recvAt = receiverStartAtDot(out, dot);
+    if (recvAt < 0) {
+      let q = dot - 1;
+      while (q >= 0 && /\s/.test(out[q])) q--;
+      if (q >= 0 && (out[q] === '"' || out[q] === "'" || out[q] === '`')) {
+        const quote = out[q];
+        let k = q - 1;
+        while (k >= 0 && out[k] !== quote) { if (out[k] === '\\') k--; k--; }
+        recvAt = k < 0 ? -1 : k;
+      }
+    }
+    if (recvAt < 0) { scan = dot + 1; continue; }
+    const recv = out.slice(recvAt, dot).trim();
+    let i = out.indexOf('/', dot);
+    if (i < 0) break;
+    let pat = '';
+    let j = i + 1;
+    while (j < out.length) {
+      if (out[j] === '\\') { pat += out[j] + out[j + 1]; j += 2; continue; }
+      if (out[j] === '/') break;
+      pat += out[j];
+      j++;
+    }
+    if (j >= out.length) break;
+    let flags = '';
+    let k = j + 1;
+    while (k < out.length && /[a-z]/.test(out[k])) { flags += out[k]; k++; }
+    let e = k;
+    while (e < out.length && /\s/.test(out[e])) e++;
+    if (out[e] !== ',') { scan = dot + 1; continue; }
+    // The replacement runs to the close paren that matches `.replace(`'s own -
+    // it is the LAST argument, so a balanced scan from the comma is enough.
+    const open = out.indexOf('(', dot);
+    let depth = 0;
+    let close = -1;
+    let q2 = '';
+    for (let t = open; t < out.length; t++) {
+      const c = out[t];
+      if (q2) { if (c === '\\') t++; else if (c === q2) q2 = ''; continue; }
+      if (c === '"' || c === "'" || c === '`') { q2 = c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') { depth--; if (depth === 0) { close = t; break; } }
+    }
+    if (close < 0) break;
+    const repl = out.slice(e + 1, close).trim();
+    const spelled = spell(recv, pat, repl, flags.includes('g'));
+    if (spelled === null) { scan = close + 1; continue; }
+    out = out.slice(0, recvAt) + spelled + out.slice(close + 1);
+    scan = recvAt;
+  }
+  return out;
+}
+
+/**
+ * `Object.assign(a, b)` - the two-argument map copy. No native target has it:
+ * the caller spells the merge its kit owns (the arguments ride through
+ * verbatim, and each target's own object-literal pass spells the `{ ... }`
+ * arguments around it).
+ */
+export function rewriteObjectAssign(code: string, spell: (a: string, b: string) => string | null): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 64; guard++) {
+    const m = /\bObject\s*\.\s*assign\s*\(/.exec(out.slice(scan));
+    if (!m) break;
+    const open = scan + m.index + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    let q = '';
+    for (let k = open; k < out.length; k++) {
+      const c = out[k];
+      if (q) { if (c === '\\') k++; else if (c === q) q = ''; continue; }
+      if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+      if (c === '(') depth++;
+      else if (c === ')') { depth--; if (depth === 0) { close = k; break; } }
+    }
+    if (close < 0) break;
+    const inner = out.slice(open + 1, close);
+    // One top-level comma splits the two arguments (a nested call keeps its
+    // commas inside its own parens).
+    let d2 = 0;
+    let q2 = '';
+    let comma = -1;
+    for (let k = 0; k < inner.length; k++) {
+      const c = inner[k];
+      if (q2) { if (c === '\\') k++; else if (c === q2) q2 = ''; continue; }
+      if (c === '"' || c === "'" || c === '`') { q2 = c; continue; }
+      if (c === '(' || c === '[' || c === '{') d2++;
+      else if (c === ')' || c === ']' || c === '}') d2--;
+      else if (c === ',' && d2 === 0) { comma = k; break; }
+    }
+    if (comma < 0) { scan = close + 1; continue; }
+    const a = inner.slice(0, comma).trim();
+    const rest = inner.slice(comma + 1).trim();
+    // JS Object.assign merges MANY sources; fold the rest recursively.
+    const more = /^Object\s*\.\s*assign\s*\(/.test(rest);
+    const spelled = more ? null : spell(a, rest);
+    if (spelled === null) { scan = close + 1; continue; }
+    out = out.slice(0, scan + m.index) + spelled + out.slice(close + 1);
+    scan = 0;
+  }
+  return out;
+}
+
+/**
+ * `[...new Set(xs)]` - the JS dedupe idiom. The `new` trips every target's
+ * refusal before anything else runs, so the whole shape is rewritten FIRST,
+ * wherever it appears: the caller spells the deduped list its kit owns (the
+ * argument rides through verbatim).
+ */
+export function rewriteSetDedupe(code: string, spell: (list: string) => string | null): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 64; guard++) {
+    const m = /\.\.\.\s*new\s+Set\s*\(/.exec(out.slice(scan));
+    if (!m) break;
+    const open = scan + m.index + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let k = open; k < out.length; k++) {
+      if (out[k] === '(') depth++;
+      else if (out[k] === ')') { depth--; if (depth === 0) { close = k; break; } }
+    }
+    if (close < 0) break;
+    const list = out.slice(open + 1, close).trim();
+    const spelled = spell(list);
+    if (spelled === null) { scan = close + 1; continue; }
+    // The spread's `[` ... the Set's `)` ... and the spread's own `]` are all
+    // consumed: leaving the `]` behind would ride into the next expression.
+    let start = scan + m.index;
+    while (start > 0 && out[start] !== '[') start--;
+    let end = close + 1;
+    if (out[end] === ']') end++;
+    out = out.slice(0, start) + spelled + out.slice(end);
+    scan = start;
+  }
+  return out;
+}
+
+/**
+ * `key in map` - the JS membership test over a map/object. Every target reads
+ * it differently (Java `containsKey`, C# `ContainsKey`, Swift `keys.contains`,
+ * Kotlin `containsKey`, Dart `containsKey`) and the raw `in` reaches every
+ * file as garbage. Only a string-literal key is rewritten - the common shape -
+ * and the caller spells the test it owns.
+ */
+export function rewriteInCheck(code: string, spell: (key: string, obj: string) => string | null): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 128; guard++) {
+    const m = /(['"])([^'"\\\n]+)\1\s+in\s+/.exec(out.slice(scan));
+    if (!m) break;
+    const key = m[2];
+    const objStart = scan + m.index + m[0].length;
+    // The receiver is a map-ish expression: a callified read, a chain or a local.
+    const rm = /^[A-Za-z_$][\w$.]*(?:\([^()]*\))?/.exec(out.slice(objStart));
+    if (!rm) { scan = objStart; continue; }
+    const obj = rm[0];
+    const spelled = spell(key, obj);
+    if (spelled === null) { scan = objStart + obj.length; continue; }
+    out = out.slice(0, scan + m.index) + spelled + out.slice(objStart + obj.length);
+    scan = 0;
+  }
+  return out;
+}
+
+export function rewriteCollectionChain(code: string, spell: (method: string, recv: string, args: string[]) => string | null): string {
+  const NAMES = ['join', 'split', 'indexOf', 'every', 'startsWith', 'endsWith', 'toUpperCase', 'toLowerCase', 'map', 'filter', 'reduce'];
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'" || ch === '`') { const end = skipStr(code, i); out += code.slice(i, end); i = end; continue; }
+    const name = ch === '.' ? NAMES.find((m) => code.startsWith(`.${m}(`, i)) : undefined;
+    // Skip if already translated by the dialect (RoseTheme.join(...) has .join( in it)
+    if (name && out.endsWith('RoseTheme')) { out += ch; i++; continue; }
+    if (name) {
+      const open = i + name.length + 1;
+      let close = matchParen(code, open);
+      // An arrow's param parens double as the call's first paren: `xs.map((r) => r.id)`
+      // closes after `r` for a depth scan …
+      for (let guard = 0; guard < 8; guard++) {
+        if (/=>/.test(code.slice(open + 1, close)) || !/^\s*=>/.test(code.slice(close + 1))) break;
+        const next = (() => {
+          let d = 0;
+          for (let k = close + 1; k < code.length; k++) {
+            if (code[k] === '(') d++;
+            else if (code[k] === ')') { d--; if (d === 0) return k; }
+          }
+          return -1;
+        })();
+        if (next < 0) break;
+        close = next;
+      }
+      // The receiver is spelled in OUT (the text emitted so far), and it is a whole chain:
+      // `RoseTheme.filterList(app.v("items"), x -> ...)` …
+      const recvStart = close < 0 ? -1 : receiverStartAtDot(code, i);
+      if (close >= 0 && recvStart >= 0) {
+        // The receiver comes from OUT (the text emitted so far): a chained call (map ->
+        // reduce) has its inner link ALREADY converted in out …
+        const recvStartOut = out.length - (i - recvStart);
+        const recv = out.slice(recvStartOut);
+        const args = splitTopLevel(code.slice(open + 1, close));
+        const spelled = spell(name, recv, args);
+        if (spelled !== null) {
+          out = out.slice(0, recvStartOut) + spelled;
+          // Keep code and out in sync: the NEXT call in the chain (reduce)
+          // walks code for its receiver, which must read the CONVERTED text.
+          code = code.slice(0, recvStart) + spelled + code.slice(close + 1);
+          i = recvStart + spelled.length;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+/**
+ * `const name = (params) => body` inside a handler body: a LOCAL lambda. The
+ * declaration and the call sites spell differently per target - python and
+ * swift keep the call sites (`f(x)` works on a lambda/closure), java and C#
+ * need them rewritten (`f.apply(x)` / `f.Invoke(x)`). `spell` receives the
+ * declaration pieces and the CALL SITES as balanced spans, keyed by the call
+ * offset in the ORIGINAL text, so a target that rewrites calls can find them
+ * after the declaration splice shifted everything.
+ */
+export function rewriteLocalArrow(
+  code: string,
+  spell: (name: string, params: string[], body: string, callSites: Array<{ start: number; text: string }>) => string | [string, string] | null,
+): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 32; guard++) {
+    const m = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\(/.exec(out.slice(scan));
+    if (!m) break;
+    const declStart = scan + m.index;
+    const open = declStart + m[0].length - 1;
+    // The params parens: balanced from `open`.
+    let depth = 0;
+    let paramsClose = -1;
+    for (let k = open; k < out.length; k++) {
+      if (out[k] === '(') depth++;
+      else if (out[k] === ')') { depth--; if (depth === 0) { paramsClose = k; break; } }
+    }
+    if (paramsClose < 0) break;
+    // The `=>` must follow (this is an arrow, not a parenthesized expression).
+    let at = paramsClose + 1;
+    while (at < out.length && /\s/.test(out[at])) at++;
+    if (out.slice(at, at + 2) !== '=>') { scan = paramsClose + 1; continue; }
+    const arrowAt = at;
+    // The declaration ends at the statement's `;` (balanced, strings aware). The slice is
+    // bounded at that `;` BEFORE matchArrow runs …
+    let end = arrowAt + 2;
+    let d2 = 0;
+    let q2 = '';
+    while (end < out.length) {
+      const c = out[end];
+      if (q2) { if (c === '\\') end++; else if (c === q2) q2 = ''; }
+      else if (c === '"' || c === "'" || c === '`') q2 = c;
+      else if (c === '(' || c === '[' || c === '{') d2++;
+      else if (c === ')' || c === ']' || c === '}') { if (d2 === 0) break; d2--; }
+      else if (c === ';' && d2 === 0) break;
+      end++;
+    }
+    if (out[end] === ';') end++;
+    // The body slice stops before the statement `;` the splice consumed.
+    const bodyBound = out[end - 1] === ';' ? end - 1 : end;
+    const arrow = matchArrow(out.slice(open, bodyBound));
+    if (!arrow || arrow.params.length === 0) { scan = paramsClose + 1; continue; }
+    // The call sites: every `name(` inside the SAME handler body, outside the declaration
+    // span.
+    const params = arrow.params;
+    const bodyText = arrow.body.trim();
+    const spelled = spell(m[1], params, bodyText, []);
+    if (spelled === null) { scan = end; continue; }
+    const [text, safe] = Array.isArray(spelled) ? spelled : [spelled, m[1]];
+    out = out.slice(0, declStart) + text + out.slice(end);
+    // A target that renamed the arrow (a reserved word) renames its call
+    // sites too - bare calls only, member reads keep their own name.
+    if (safe !== m[1]) out = out.replace(new RegExp(`(?<![\\w$.])${m[1]}\\s*\\(`, 'g'), `${safe}(`);
+    scan = 0;
+  }
+  return out;
+}
+
+/**
+ * The arrow's parameter list and body, target-ready: a reserved-word param
+ * gains a `_` suffix (its body reads follow), and a parameter read that is an
+ * operand of unambiguous arithmetic or a comparison is wrapped (an Object
+ * parameter cannot take `*` directly). `+` stays bare - String concat
+ * compiles, numeric `+` would need real type inference; upgrade when a page
+ * trips it.
+ */
+export function spellArrowParams(params: string[], body: string, reserved: RegExp, wrap: (p: string) => string, wrapStr?: (p: string) => string): { names: string[]; body: string } {
+  const names = params.map((p) => (reserved.test(p) ? `${p}_` : p));
+  let b = body;
+  params.forEach((p, i) => { if (names[i] !== p) b = b.replace(new RegExp(`(?<![\\w$.])${p}\\b`, 'g'), names[i]); });
+  // A `+` whose other side is a literal settles the ambiguity: a string literal makes the
+  // chain concat …
+  if (wrapStr) {
+    for (const n of names) {
+      b = b.replace(new RegExp(`(?<![\\w$.])${n}\\b(?=\\s*\\+\\s*['"])`, 'g'), wrapStr(n))
+        .replace(new RegExp(`(['"])\\s*\\+\\s*(?<![\\w$.])${n}\\b`, 'g'), `$1 + ${wrapStr(n)}`)
+        .replace(new RegExp(`(?<![\\w$.])${n}\\b(?=\\s*\\+\\s*-?\\d)`, 'g'), wrap(n))
+        .replace(new RegExp(`((?<![\\w.])-?\\d+)\\s*\\+\\s*(?<![\\w$.])${n}\\b`, 'g'), `$1 + ${wrap(n)}`);
+    }
+  }
+  if (/[*%<>\/-]/.test(b)) {
+    for (const n of names) {
+      b = b.replace(new RegExp(`(?<![\\w$.])${n}\\b(?=\\s*[*%<>\\/-])`, 'g'), wrap(n))
+        .replace(new RegExp(`(?<=[*%<>\\/-]\\s*)(?<![\\w$.])${n}\\b`, 'g'), wrap(n));
+    }
+  }
+  return { names, body: b };
+}
+
+/**
+ * esbuild (target es2020) lowers `x ||= y` to `x || (x = y)` before any
+ * emitter pass runs. The shape is JS-correct and no target accepts it: the
+ * left is a state READ, and `(x = y)` assigns to it. The caller spells the
+ * whole statement from its parts - the read (identical on both sides), the
+ * operator, and the right-hand side - or returns null to leave this one as-is.
+ * The scan is statement-shaped: the operand starts after the nearest `;`, `{`,
+ * `}` or newline, and the parenthesized assignment must re-state that operand.
+ */
+export function rewriteLoweredLogicalAssign(code: string, spell: (read: string, op: '||' | '&&' | '??', rhs: string, indent: string) => string | null): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 256; guard++) {
+    const m = /\s*(\|\||&&|\?\?)\s*\(/.exec(out.slice(scan));
+    if (!m) break;
+    const op = m[1] as '||' | '&&' | '??';
+    const opAt = scan + m.index + m[0].indexOf(op);
+    let s = opAt - 1;
+    while (s >= 0 && !';{}'.includes(out[s]) && out[s] !== '\n') s--;
+    s++;
+    const read = out.slice(s, opAt).trim();
+    const open = out.indexOf('(', opAt);
+    let depth = 0;
+    let close = -1;
+    for (let k = open; k < out.length; k++) {
+      const c = out[k];
+      if (c === '(') depth++;
+      else if (c === ')') { depth--; if (depth === 0) { close = k; break; } }
+    }
+    if (close < 0) break;
+    const inner = out.slice(open + 1, close);
+    const eq = inner.indexOf('=');
+    const ok = read && !/[+\-*/%,&|?:;]/.test(read) && eq > 0
+      && inner.slice(0, eq).replace(/\s+/g, '') === read.replace(/\s+/g, '');
+    if (!ok) { scan = open + 1; continue; }
+    const rhs = inner.slice(eq + 1).trim();
+    const indent = out.slice(s, opAt).match(/^\s*/)![0];
+    const spelled = spell(read, op, rhs, indent);
+    if (spelled === null) { scan = close + 1; continue; }
+    let end = close + 1;
+    if (out[end] === ';') end++;
+    // A statement without `;` (Python) keeps its newline: skipping it would
+    // glue the replacement to the next statement.
+    while (end < out.length && (out[end] === ' ' || out[end] === '\t')) end++;
+    out = out.slice(0, s) + indent + spelled + out.slice(end);
+    scan = s;
+  }
+  return out;
+}
+
+/**
+ * JS `+` concatenates the moment one operand is a string, coercing the rest;
+ * several target languages raise on `"a" + 1` (Python, Dart, Swift, C++). Walk
+ * every top-level `+` chain (a chain ends at a comma or a bracket) and, when a
+ * top-level operand is a string literal, wrap the non-literal operands with the
+ * target's own coercion `wrap`, so the exported app produces the same string the
+ * web build does - `'Item ' + n + 1` -> `'Item 31'`. Everything outside a coerced
+ * chain - commas, spacing, plain arithmetic, `+=`, `>=` - is preserved
+ * byte-for-byte, and an operand with a top-level `:` (an object value) is left
+ * alone so `{ 'k': "x" + n }` still reads as a dict/map entry.
+ */

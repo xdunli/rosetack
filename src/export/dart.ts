@@ -31,7 +31,7 @@ import { extractAppLifecycle } from './miniprogram.js';
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { SHELL_STYLES } from '../cli/shell.js';
 import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteParams, substituteIdents, propChangeHandler, callSiteBinds, inputBoundProps, hasTagDeep, type Node as IrNode, type Attr, type SlotUsage , pageTitle} from './ir.js';
-import { bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteDirectSetValue, rewriteThrowNew, renderWarningSection, rewriteFormReads, rewriteStringTruth, rewriteStringMethods, coerceStringConcat, collectForms, formFieldKey, isSubmitButton, persistKeys, customFontFamilies, fontFaces, kvDeclarations, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, type StringMethodSpell, type FormInfo } from './state-ops.js';
+import { bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteDirectSetValue, rewriteThrowNew, renderWarningSection, rewriteFormReads, rewriteStringTruth, rewriteStringMethods, coerceStringConcat, collectForms, formFieldKey, isSubmitButton, persistKeys, customFontFamilies, fontFaces, kvDeclarations, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, type StringMethodSpell, type FormInfo, rewriteForOf, receiverStartAtDot, rewriteSetDedupe, rewriteInCheck } from './state-ops.js';
 import { translateExpr, rewriteStringCalls, rewriteToFixedCalls, splitTopLevel, type ExprDialect } from './expr-ir.js';
 import { writeDeployScaffold } from './deploy-scaffold.js';
 import { appIdentity, type AppIdentity } from './app-identity.js';
@@ -362,7 +362,7 @@ export async function emitFlutter(opts: EmitFlutterOptions): Promise<{ pages: st
   for (const comp of components) {
     await fs.promises.writeFile(
       path.join(out, 'lib', 'components', snake(comp.name) + '.dart'),
-      renderComponent(comp, warnings, globalCss),
+      renderComponent(comp, warnings, globalCss, components),
       'utf8',
     );
   }
@@ -2652,10 +2652,10 @@ ${methods}
 `;
 }
 
-function renderComponent(comp: { name: string; className: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, warnings: string[], globalCss: string = ''): string {
+function renderComponent(comp: { name: string; className: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, warnings: string[], globalCss: string = '', components: Array<{ name: string; className: string; nodes: IrNode[]; slots: SlotUsage }> = []): string {
   const styleClasses = new Set<string>();
   const propNames = [...(comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
-  const body = emitChildren(comp.nodes, { warnings, file: comp.name, components: [], styleClasses, inText: false, stateNames: new Set(propNames), mapBinds: new Set(), inline: new Map<string, string>(), awaits: [], deferred: [], scriptConsts: new Map(), componentProps: new Set(propNames), forms: [], formSubmit: null, pageAction: null, sheet: parseStylesheet([globalCss, comp.style, SHELL_STYLES].filter((s) => s && s.trim()).join('\n')), scope: comp.name, ancestors: [], hoverKeys: new Set<string>() });
+  const body = emitChildren(comp.nodes, { warnings, file: comp.name, components, styleClasses, inText: false, stateNames: new Set(propNames), mapBinds: new Set(), inline: new Map<string, string>(), awaits: [], deferred: [], scriptConsts: new Map(), componentProps: new Set(propNames), forms: [], formSubmit: null, pageAction: null, sheet: parseStylesheet([globalCss, comp.style, SHELL_STYLES].filter((s) => s && s.trim()).join('\n')), scope: comp.name, ancestors: [], hoverKeys: new Set<string>() });
   const defaults = new Map<string, string>();
   for (const m of (comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*)?=\s*([^;\n]+)/g)) {
     const lit = dartLiteral(m[2].trim());
@@ -3426,11 +3426,68 @@ function attrExpr(attr: Attr, ctx: EmitCtx): string {
 /** JS scalar calls (String / Math.* / toFixed) in one place: the template path
  *  and the handler path must spell them the same way. Dart has no Math
  *  namespace and no toFixed; the kit spells both over num. */
+function dartReceiverSpells(code: string): string {
+  const spells: Array<[RegExp, (recv: string, args: string) => string]> = [
+    [/\.\s*repeat\s*\(/, (recv, args) => `roseRepeat(${recv}, ${args})`],
+    [/\.\s*charAt\s*\(/, (recv, args) => `roseCharAt(${recv}, ${args})`],
+    [/\.\s*at\s*\(/, (recv, args) => `roseCharAt(${recv}, ${args})`],
+  ];
+  let out = code;
+  for (const [re, spell] of spells) {
+    let from = 0;
+    for (let guard = 0; guard < 48; guard++) {
+      const m = re.exec(out.slice(from));
+      if (!m) break;
+      const dot = from + m.index;
+      const open = dot + m[0].length - 1;
+      const close = closeParen(out, open);
+      if (close < 0) break;
+      let recvAt = receiverStartAtDot(out, dot);
+      if (recvAt < 0) {
+        // A string-literal receiver (`'ab'.repeat(2)`): walk back over the
+        // quoted literal the same way the string scanner does.
+        let q = dot - 1;
+        while (q >= 0 && /\s/.test(out[q])) q--;
+        if (q >= 0 && (out[q] === '"' || out[q] === "'")) {
+          const quote = out[q];
+          let k = q - 1;
+          while (k >= 0 && out[k] !== quote) { if (out[k] === '\\') k--; k--; }
+          recvAt = k < 0 ? -1 : k;
+        }
+      }
+      if (recvAt < 0) { from = dot + 1; continue; }
+      const recv = out.slice(recvAt, dot).trim();
+      const args = out.slice(open + 1, close).trim();
+      out = out.slice(0, recvAt) + spell(recv, args) + out.slice(close + 1);
+      from = 0;
+    }
+  }
+  return out;
+}
+
+/** JS scalar calls (String / Math.* / toFixed) in one place: the template path
+ *  and the handler path must spell them the same way. Dart has no Math
+ *  namespace and no toFixed; the kit spells both over num. */
 function dartScalarCalls(code: string): string {
   return rewriteToFixedCalls(
-    rewriteStringCalls(code, (arg) => `(${arg}).toString()`)
+    dartReceiverSpells(
+      rewriteStringCalls(code, (arg) => `(${arg}).toString()`)
+      .replace(/\.\s*trimStart\s*\(/g, '.trimLeft(')
+      .replace(/\.\s*trimEnd\s*\(/g, '.trimRight(')
       .replace(/\bMath\.(round|floor|ceil|abs)\s*\(/g, (_m, name: string) => 'rose' + name.charAt(0).toUpperCase() + name.slice(1) + '(')
-      .replace(/\bMath\.(max|min)\s*\(/g, (_m, name: string) => (name === 'max' ? 'roseMax(' : 'roseMin(')),
+      .replace(/\bMath\.(max|min)\s*\(/g, (_m, name: string) => (name === 'max' ? 'roseMax(' : 'roseMin('))
+      .replace(/\bMath\.(pow|sqrt)\s*\(/g, (_m, name: string) => 'rose' + name.charAt(0).toUpperCase() + name.slice(1) + '(')
+      .replace(/\bNumber\s*\(/g, 'roseNumber(')
+      .replace(/\bparseInt\s*\(/g, 'roseNumber(')
+      .replace(/\bMath\.trunc\s*\(/g, 'roseTrunc(')
+      // JS Object.assign(a, b) copies maps: Dart spells it a spread literal.
+      .replace(/\bObject\.assign\s*\(\s*([^,()]+?)\s*,\s*([^()]+?)\s*\)/g, '{...$1, ...$2}')
+      // A regex replace has no literal: `s.replace(/re/g, x)` is replaceAll
+      // over a RegExp, a non-global one is replaceFirst.
+      .replace(/\.replace\s*\(\s*\/((?:[^/\\\n]|\\.)*)\/([a-z]*)\s*,/g, (m: string, pat: string, flags: string) => {
+        const re = "RegExp('" + pat.replace(/'/g, "\\'") + "')";
+        return (flags.includes('g') ? '.replaceAll(' : '.replaceFirst(') + re + ',';
+      })),
     (recv, d) => `roseFixed(${recv}, ${d})`,
   );
 }
@@ -3666,6 +3723,48 @@ function sliceBalanced(src: string, open: number): string {
 }
 
 /** Script -> Dart: state fields, getter methods, action POSTs, warned stubs. */
+function dartMapLiteral(src: string): string {
+  let depth = 0;
+  let q = '';
+  let end = -1;
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+    if (c === "'" || c === '"' || c === '`') { q = c; continue; }
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) { end = i; break; } }
+  }
+  if (end < 0) return src;
+  const inner = src.slice(1, end);
+  const parts: string[] = [];
+  let start = 0;
+  depth = 0;
+  q = '';
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i];
+    if (q) { if (c === '\\') i++; else if (c === q) q = ''; continue; }
+    if (c === "'" || c === '"' || c === '`') { q = c; continue; }
+    if (c === '{' || c === '[' || c === '(') depth++;
+    else if (c === '}' || c === ']' || c === ')') depth--;
+    else if (c === ',' && depth === 0) { parts.push(inner.slice(start, i)); start = i + 1; }
+  }
+  parts.push(inner.slice(start));
+  const entries: string[] = [];
+  for (const raw of parts) {
+    const part = raw.trim();
+    if (!part) continue;
+    const colon = part.indexOf(':');
+    if (colon < 0) return src;
+    const key = part.slice(0, colon).trim();
+    let value = part.slice(colon + 1).trim();
+    if (value.startsWith('{')) value = dartMapLiteral(value);
+    if (/^[A-Za-z_$][\w$]*$/.test(key)) entries.push(`'${key}': ${value}`);
+    else if (/^(['"])[\s\S]*\1$/.test(key)) entries.push(`${key}: ${value}`);
+    else return src;
+  }
+  return `<String, dynamic>{${entries.join(', ')}}`;
+}
+
 function translateScript(script: string, facts: StateFacts, file: string, route: string, warnings: string[], formFields: string[] = [], mapBinds: Set<string> = new Set()): { methods: string; mounts: string[] } {
   if (!script.trim()) return { methods: '', mounts: [] };
   let code = script
@@ -3840,6 +3939,8 @@ const DART_EXPR: ExprDialect = {
 
 /** R480: a handler body goes through the same rename, strings untouched. */
 function translateBody(body: string, file: string, warnings: string[], mapBinds: Set<string> = new Set()): string {
+  // `for (const x of list)` is Dart's `for (final x in list)`.
+  body = rewriteForOf(body, (name, list) => `for (final ${name} in ${list})`);
   // A translation renders its key: this kit ships no dictionary.
   const keyed = body.replace(/\$t\s*\(\s*(['"])([^'"]*)\1[^)]*\)/g, '"$2"');
   // AFTER the shared rewrites: FormData reads are recognised on the JS shape,
@@ -3848,6 +3949,12 @@ function translateBody(body: string, file: string, warnings: string[], mapBinds:
 }
 
 function translateBodyRaw(body: string, file: string, warnings: string[], mapBinds: Set<string> = new Set()): string {
+  // esbuild (target es2020) lowers `x ||= y` to `x || (x = y)` before any pass runs -
+  // JS-correct, but Dart's `||` refuses non-bools.
+  body = body
+    .replace(/\b([\w$]+)\s*\|\|\s*\(\s*\1\s*=\s*([^;]*?)\)\s*;/g, (_m: string, x: string, y: string) => `${x} = roseOr(${x}, ${y});`)
+    .replace(/\b([\w$]+)\s*&&\s*\(\s*\1\s*=\s*([^;]*?)\)\s*;/g, (_m: string, x: string, y: string) => `${x} = roseAnd(${x}, ${y});`)
+    .replace(/\b([\w$]+)\s*\?\?\s*\(\s*\1\s*=\s*([^;]*?)\)\s*;/g, (_m: string, x: string, y: string) => `${x} ??= ${y};`);
   // `throw new Error(x)` / `throw new ActionError(...)` become the kit's roseThrow
   // before the refusal, so a boundary widget (weather) is a real throw, not a stub.
   body = rewriteThrowNew(body);
@@ -3865,7 +3972,8 @@ function translateBodyRaw(body: string, file: string, warnings: string[], mapBin
   // FormData(form).get('name')` becomes `$formRead('name')` (the state key the input widget
   // binds to) …
   body = rewriteFormReads(body);
-  // A mapper setter ($setState('k', p => EXPR)) is translated before the
+  body = rewriteSetDedupe(body, (l) => `roseDistinct(${l})`);
+  body = rewriteInCheck(body, (key, obj) => `(${obj}).containsKey("${key}")`);
   // refusal: the target's own state pass then never sees the JS arrow.
   body = rewriteMapperSets(body, (key, param, expr) => {
     const out = translateExpr(expr, DART_EXPR, new Set([param]));
@@ -3878,11 +3986,34 @@ function translateBodyRaw(body: string, file: string, warnings: string[], mapBin
     const out = translateExpr(expr, DART_EXPR, new Set());
     return out === null ? null : `__set('${key}', ${out})`;
   });
+  // JS `a?.[k]` is Dart's null-aware index `a?[k]`; a plain `a?.b` chain is
+  // Dart syntax verbatim - only the optional CALL `?.(` has no Dart spelling.
+  body = body.replace(/\?\.\[/g, '?[');
+  // A template literal has a real Dart spelling (the dialect's `template` arm). Whole
+  // assignments and direct-value writes went through it above …
+  for (let guard = 0; guard < 32 && body.includes('`'); guard++) {
+    const open = body.indexOf('`');
+    let close = -1;
+    for (let k = open + 1; k < body.length; k++) {
+      if (body[k] === '\\') { k++; continue; }
+      if (body[k] === '`') { close = k; break; }
+    }
+    if (close < 0) break;
+    const lit = body.slice(open, close + 1);
+    const spelled = translateExpr(lit, DART_EXPR, new Set());
+    if (spelled === null) break;
+    body = body.slice(0, open) + spelled + body.slice(close + 1);
+  }
+  // The per-literal loop above translated every backtick literal to Dart's own
+  // interpolation - which CONTAINS `${...}`.
+  if (body.includes('`')) {
+    warnings.push(`flutter: ${file}: a handler body uses a template literal whose interpolation has no Dart spelling - emitted as a commented stub`);
+    return '        // rosetack: handler body not translated (a template literal).';
+  }
   const unsupported: Array<[RegExp, string]> = [
     [/new\s+FormData|FormData\(/, 'FormData'],
-    [/\$\{/, 'a template literal'],
     [/\bnew\s+[A-Z]/, 'new'],
-    [/\?\./, 'optional chaining'],
+    [/\?\.\s*\(/, 'an optional call'],
     [/\bdocument\.|\bwindow\./, 'the DOM'],
     [/\bconsole\./, 'console'],
   ];
@@ -3901,6 +4032,7 @@ function translateBodyRaw(body: string, file: string, warnings: string[], mapBin
   out = out.replace(/===/g, '==').replace(/!==/g, '!=');
   out = out.replace(/\bnull\b/g, 'null').replace(/\bundefined\b/g, 'null');
   out = out.replace(/\bString\(/g, '(');
+  out = out.replace(/\bfetch\s*\(/g, 'rosetackFetch(');
   // JS Math.* and toFixed in a handler body, same spelling as the template path.
   out = dartScalarCalls(out);
   // A `$formRead('name')` is the state key the input widget binds to - the bare
@@ -3916,6 +4048,47 @@ function translateBodyRaw(body: string, file: string, warnings: string[], mapBin
   // R189: a handler body is a THIRD code path (after the template and the state
   // initializer), and the member-read rewrite was missing from it.
   if (mapBinds.size) out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)/g, (whole, obj: string, key: string) => (mapBinds.has(obj) ? `${obj}['${key}']` : whole));
+  // A local object literal (`var o = { a: 1 }`) is a Dart map, and its reads
+  // and writes are subscripts - a bare `{ a: 1 }` does not parse.
+  const objLocals = new Set<string>();
+  for (let guard = 0; guard < 32; guard++) {
+    const m = /\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*\{/.exec(out);
+    if (!m) break;
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < out.length; i++) {
+      if (out[i] === '{') depth++;
+      else if (out[i] === '}' && --depth === 0) { close = i; break; }
+    }
+    if (close < 0) break;
+    out = out.slice(0, m.index) + `var ${m[1]} = ${dartMapLiteral('{' + out.slice(open + 1, close) + '}')}` + out.slice(close + 1);
+    objLocals.add(m[1]);
+  }
+  if (objLocals.size) {
+    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*([^;\n]+)/g, (whole, obj: string, key: string, rhs: string) => (objLocals.has(obj) ? `${obj}['${key}'] = ${rhs.trim()}` : whole));
+    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\b(?!\s*[\w(])/g, (whole, obj: string, key: string) => (objLocals.has(obj) ? `${obj}['${key}']` : whole));
+    // JS arithmetic over map reads (`t.x + t.y`) is dynamic: `+` concatenates the moment
+    // one side is a string, the numeric operators coerce.
+    for (let guard = 0; guard < 32; guard++) {
+      const next = out.replace(/\b([\w$]+)\['([^']*)'\]\s*([+\-*/%])\s*([\w$]+)\['([^']*)'\]/g, (whole, a: string, ka: string, op: string, b: string, kb: string) => {
+        if (!objLocals.has(a) || !objLocals.has(b)) return whole;
+        return op === '+' ? `roseAdd(${a}['${ka}'], ${b}['${kb}'])` : `roseNum(${a}['${ka}']) ${op} roseNum(${b}['${kb}'])`;
+      });
+      if (next === out) break;
+      out = next;
+    }
+  }
+  // Quote object literal keys: `{ v: ... }` -> `{ 'v': ... }` - Dart reads
+  // unquoted keys as variable references.
+  out = out.replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, (_m: string, lead: string, key: string) => `${lead}'${key}':`);
+  // Dart statements end with `;` - the source may have dropped one, and a
+  // rewritten chain can consume it. Block heads, closers and labels stay.
+  out = out.split('\n').map((l) => {
+    const t = l.replace(/\s+$/, '');
+    if (!t.trim()) return l;
+    return /[;{}:]$/.test(t.trim()) ? l : t + ';';
+  }).join('\n');
   return `{\n${out.replace(/^/gm, '    ')}\n  }`;
 }
 
