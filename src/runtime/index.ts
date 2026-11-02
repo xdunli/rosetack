@@ -1740,6 +1740,28 @@ export function getContext(): Record<string, unknown> {
 }
 
 /**
+ * Resolve the visitor's address from a Node socket / edge request. A proxy chain
+ * names the client first; a dual-stack socket spells an IPv4 peer as ::ffff:x.
+ */
+export function clientAddress(raw: any): string | null {
+  if (!raw) return null;
+  const header = (name: string): string => {
+    const h = raw.headers;
+    if (!h) return '';
+    const v = typeof h.get === 'function' ? h.get(name) : h[name] ?? h[name.toLowerCase()];
+    return v == null ? '' : String(v);
+  };
+  const first = (v: string): string => v.split(',')[0].trim().replace(/^::ffff:/i, '');
+  const forwarded = first(header('cf-connecting-ip')) || first(header('x-real-ip')) || first(header('x-forwarded-for'));
+  const socket = String(raw.__rosetackPeer ?? raw.socket?.remoteAddress ?? raw.connection?.remoteAddress ?? '').trim().replace(/^::ffff:/i, '');
+  if (!socket) return forwarded || null;
+  const env = (globalThis as any).process?.env ?? {};
+  const trust = String(env.ROSETACK_TRUSTED_PROXIES ?? '').split(',').map((s: string) => s.trim()).filter(Boolean);
+  const proxied = trust.includes('*') || trust.includes(socket);
+  return proxied && forwarded ? forwarded : socket;
+}
+
+/**
  * Fresh bag for a new request - runMiddleware() calls this before the
  * middleware. Under a context store it must NOT assign the module-level
  * variable (that is the shared-state bug); it clears the current scope's bag

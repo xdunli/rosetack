@@ -123,7 +123,7 @@ try {
   const refs = parsedRefs(homeHtml);
   // The demo's own hero is past the inline budget (a 27 KB PNG), so it rides
   // as a cached public file: one request is the document, the rest is art.
-  assert(refs.every((u) => u === '/rose.png'), `only the app's own public art leaves the document - got ${refs.join(', ') || refs.length}`);
+  assert(refs.every((u) => u === '/rose.png' || u === '/rose-mono.png'), `only the app's own public art leaves the document - got ${refs.join(', ') || refs.length}`);
 
   const rawGet = (pathname, headers = {}) =>
     new Promise((resolve, reject) => {

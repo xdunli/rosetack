@@ -46,7 +46,18 @@ const allSuites = [
 // ship yet (the runner outlived the suite list it was written against). Reporting
 // ERR_MODULE_NOT_FOUND for it would blame this revision for a file it never had; skip it
 // the same way test-go prints SKIPPED when `go` is not on PATH.
-const suites = allSuites.filter(([, args]) => existsSync(path.resolve(REPO, args[0])));
+const suiteEntry = (args) => (path.isAbsolute(args[0]) && args[0].endsWith('cli.mjs') ? args[1] : args[0]);
+// test-export.ts is one shared file across revisions, but it imports exporter modules
+// (rust-ts, python-safety, shellDocGate) that landed later. A revision that does not ship
+// those modules cannot run the suite at all - skip it instead of reporting a module error
+// that blames this revision for a test from a later one.
+const exportReady = ['src/export/rust-ts.ts', 'src/export/python-safety.ts']
+  .every((f) => existsSync(path.resolve(REPO, f)));
+const suites = allSuites.filter(([name, args]) => {
+  if (!existsSync(path.resolve(REPO, suiteEntry(args)))) return false;
+  if (name === 'export' && !exportReady) return false;
+  return true;
+});
 
 const runOnce = (args) => new Promise((resolve) => {
   const p = spawn(process.execPath, args, { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -110,10 +121,12 @@ if (failed.length) {
 // export is the second builder (writes the same global dist/ as cli); it runs after the
 // pool so it never overlaps cli. Then client pipeline rebuilds the example; it runs after
 // export so no two builders overlap.
-const exportCode = await runOne(byName['export']);
-if (exportCode !== 0) {
-  console.error('\ntest-all: "export" failed\n');
-  process.exit(1);
+if (byName['export'] !== undefined) {
+  const exportCode = await runOne(byName['export']);
+  if (exportCode !== 0) {
+    console.error('\ntest-all: "export" failed\n');
+    process.exit(1);
+  }
 }
 const cpCode = await runOne(byName['client pipeline']);
 if (cpCode !== 0) {

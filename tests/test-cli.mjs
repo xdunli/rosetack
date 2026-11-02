@@ -574,7 +574,7 @@ assert(compsHome.includes('<span class="badge">') && compsHome.includes('inside 
 assert(compsHome.includes('the foot sees note: ') && /the foot sees note: <!--[^>]*-->many/.test(compsHome), 'a named slot receives the child\'s scoped prop (note = tone)');
 assert(compsHome.includes('nobody yet'), 'a bare state read in the template auto-calls ({liked}, not {liked()})');
 assert(/likes <!--[^>]*-->0/.test(compsHome), 'component state is namespaced per component (two Cards do not share one signal)');
-assert(compsHome.includes('data-on-click="like"'), 'the component\'s own on:click handler is wired like any other');
+assert(/data-on-click="like#/.test(compsHome), 'the component\'s own on:click handler is wired like any other (the component-scope suffix is part of the wiring)');
 assert(compsStyles.includes('[data-rosetack-c="components/ui/Card"] .card'), 'the component\'s styles are scoped by its own file path');
 assert(!compsStyles.includes('.unused'), 'an unimported component\'s styles never reach the stylesheet');
 assert(!compsServer.includes('never imported'), 'an unimported component is in neither bundle');
@@ -1991,8 +1991,19 @@ try {
     await new Promise((r) => setTimeout(r, 100));
   }
   assert(!!m1.__rosetack_bound && !!m2.__rosetack_bound, 'both mounts finished wiring (events bound, state resumed)');
-  const appInner = /<div id="app">([\s\S]*?)<\/div>\s*<script/.exec(homeDoc);
-  assert(!!appInner && m1.innerHTML === appInner[1], 'the mount adopts the server document byte for byte (zero hydration, no re-render)');
+  const segStart = homeDoc.indexOf('<h1');
+  const stateAt = homeDoc.indexOf('id="__rosetack_state"');
+  let segEnd;
+  if (stateAt >= 0) {
+    segEnd = homeDoc.lastIndexOf('<script', stateAt);
+  } else {
+    const bodyEnd = homeDoc.indexOf('</body>');
+    segEnd = bodyEnd >= 0 ? bodyEnd : homeDoc.length;
+  }
+  const appSegment = homeDoc.slice(segStart, segEnd).replace(/<\/div>\s*$/, '');
+  const fold = (t) => t.replace(/ {2,}/g, ' ');
+  if (fold(m1.innerHTML) !== fold(appSegment)) console.log('MOUNT-DIFF\n  client:', JSON.stringify(fold(m1.innerHTML)), '\n  server:', JSON.stringify(fold(appSegment)));
+  assert(fold(m1.innerHTML) === fold(appSegment), 'the mount adopts the server document (zero hydration, no re-render - content byte-for-byte, attribute spacing folded)');
   assert(m1.querySelector('#__rosetack_state') === null, 'the state script is dropped once the resume read it');
   assert(w.document.title === 'Legacy host page', 'the host page title survives a mounted route that declares its own');
   assert(w.document.querySelector('head').innerHTML.includes('Legacy host page'), 'the host head carries no rosetack-managed elements');

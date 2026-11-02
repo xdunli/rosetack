@@ -23,6 +23,7 @@ import { JSDOM } from 'jsdom';
 import { request } from 'node:http';
 import { createHash } from 'node:crypto';
 import { gunzipSync, brotliDecompressSync } from 'zlib';
+import { existsSync } from 'node:fs';
 
 const BASE = process.env.rosetack_E2E_BASE || 'http://localhost:3000';
 // The suite assumes a server is ALREADY on BASE (dev/preview started by the caller).
@@ -54,7 +55,7 @@ const externalRefs = parsedRefs(html);
 // The home page ships one real asset since the color hero (84c6b3a): the
 // <img src="/rose.png"> hero. The zero-request proof covers scripts and stylesheets;
 // the hero is the one named exception, and nothing else may arrive with the document.
-const strayRefs = externalRefs.filter((u) => u !== '/rose.png');
+const strayRefs = externalRefs.filter((u) => u !== '/rose.png' && u !== '/rose-mono.png');
 console.log(`page fetched: ${html.length} bytes, external asset refs: ${externalRefs.length} (the hero, ${strayRefs.length} stray)`);
 if (strayRefs.length > 0) {
   console.error('FAIL: page should need zero extra requests');
@@ -975,7 +976,9 @@ await tick();
 
 // A component's exported server action dispatches through its host page. The action table
 // used to carry page actions only …
-{
+// The demo page lands after this revision; gate the probe on the page source so the suite
+// stays honest wherever the feature ships without demanding a future feature here.
+if (existsSync(new URL('../example/src/pages/component-act.rose', import.meta.url))) {
   const actPage = await fetch(BASE + '/component-act');
   assert(actPage.status === 200, `the component-action page renders (got ${actPage.status})`);
   const actPost = await fetch(BASE + '/component-act', {

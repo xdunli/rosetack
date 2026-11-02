@@ -14,7 +14,6 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { spawnSync } from 'child_process';
-import { renderPage, renderPageStream, canStream, shellOff, handleApi, isApi, apiPrerender, localeList, defaultLocale } from '../dist/server.js';
 import { buildShell, getHtmlShell, shellOpen, securityHeaders } from '../src/cli/shell.js';
 
 // The suite drives the BUILT bundle in dist/ - and the cli suite builds the example
@@ -27,6 +26,10 @@ import { buildShell, getHtmlShell, shellOpen, securityHeaders } from '../src/cli
     process.exit(1);
   }
 }
+// The suite drives the BUILT bundle in dist/ - and the suite that ran last (the cli suite
+// builds example VARIANTS) may have left a different app in it. Import the bundle only
+// AFTER rebuilding, so renderPage binds to this revision's freshly built server.
+const { renderPage, renderPageStream, canStream, shellOff, handleApi, isApi, apiPrerender, localeList, defaultLocale } = await import('../dist/server.js');
 
 const dom = new JSDOM('<!DOCTYPE html><html><body><div id="app"></div></body></html>');
 (globalThis as any).document = dom.window.document;
@@ -1228,7 +1231,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(appEl.textContent!.includes('inside the default slot'), 'the adopted default slot carries the nested component');
   assert(appEl.textContent!.includes('the foot sees note: many'), 'the adopted named slot carries the child-scoped prop');
   assert(!appEl.textContent!.includes('\u27e6'), 'every marker inside a component resolved to its value');
-  const likeBtn = appEl.querySelector('[data-on-click="like"]')! as any;
+  const likeBtn = appEl.querySelector('[data-on-click^="like#"]')! as any;
   likeBtn.click();
   await tick();
   assert(appEl.querySelector('.card p')!.textContent === 'tone: many - likes 1', 'the component\'s own $state patches only its own node');
@@ -1238,7 +1241,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(appEl.querySelectorAll('.card').length === 2, 'client-side navigation renders one component per {#each} row');
   assert(appEl.textContent!.includes('one') && appEl.textContent!.includes('two'), 'each row passed its own prop value');
   assert(appEl.textContent!.includes('row 1') && appEl.textContent!.includes('row 2'), 'the loop item resolves inside the component\'s slot content');
-  (appEl.querySelector('[data-on-click="like"]')! as any).click();
+  (appEl.querySelector('[data-on-click^="like#"]')! as any).click();
   await tick();
   assert(appEl.querySelector('.card p')!.textContent === 'tone: calm - likes 1', 'the navigated-to components keep their own state and handlers');
 }
