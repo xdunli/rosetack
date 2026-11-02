@@ -76,7 +76,7 @@ if (firstCode !== 0) {
 // cli and the independent suites run concurrently (cli is the only builder here);
 // the pool is bounded so the runner's cores are not oversubscribed.
 const CONCURRENCY = 6;
-const poolIdx = suites.map((_, i) => i).filter((i) => suites[i][0] !== 'build + client' && suites[i][0] !== 'client pipeline');
+const poolIdx = suites.map((_, i) => i).filter((i) => suites[i][0] !== 'build + client' && suites[i][0] !== 'client pipeline' && suites[i][0] !== 'export');
 let next = 0;
 const worker = async () => {
   while (next < poolIdx.length) {
@@ -91,7 +91,14 @@ if (failed.length) {
   process.exit(1);
 }
 
-// client pipeline rebuilds the example; it runs after cli so no two builders overlap.
+// export is the second builder (writes the same global dist/ as cli); it runs after the
+// pool so it never overlaps cli. Then client pipeline rebuilds the example; it runs after
+// export so no two builders overlap.
+const exportCode = await runOne(byName['export']);
+if (exportCode !== 0) {
+  console.error('\ntest-all: "export" failed\n');
+  process.exit(1);
+}
 const cpCode = await runOne(byName['client pipeline']);
 if (cpCode !== 0) {
   console.error(`\ntest-all: "client pipeline" failed\n`);
