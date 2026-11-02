@@ -482,6 +482,14 @@ try {
     const plainAn = await exportProject('android', example, { apiBase: 'x', outRoot: join(scratch, 'scan-plain-android') });
     const plainKit = readFileSync(join(plainAn.outDir, 'app', 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'kit', 'RoseKit.kt'), 'utf8');
     assert(!plainKit.includes('roseScanRequested'), 'android: a project that never scans carries no scanner state');
+    // Every kit symbol an exported page imports must exist in the kit. The
+    // import collector once read the product name out of string text and
+    // emitted `import ...kit.RoseTack`, which the kit never declares, so the
+    // Compose tree did not compile.
+    const anKtFiles = walk(join(plainAn.outDir, 'app', 'src', 'main', 'java')).filter((f) => f.endsWith('.kt'));
+    const anKitNames = new Set(anKtFiles.filter((f) => /[\\/]kit[\\/]/.test(f)).flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/^(?:@\w+(?:\([^)]*\))?\s*)*(?:(?:public|private|internal|inline|suspend|operator|infix|tailrec|const|lateinit|override|open|abstract|data|enum|sealed|annotation|value|inner)\s+)*(?:fun|val|var|object|class|interface|typealias)\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?([A-Za-z_]\w*)/gm)].map((m) => m[1])));
+    const anFakeImports = anKtFiles.flatMap((f) => [...readFileSync(f, 'utf8').matchAll(/^\s*import\s+dev\.rosetack\.app\.kit\.([A-Za-z_]\w*)\s*$/gm)].filter((m) => !anKitNames.has(m[1])).map((m) => `${basename(f)}: ${m[1]}`));
+    assert(anFakeImports.length === 0, `android: every kit import names a real kit symbol (${anFakeImports.join(', ')})`);
     // scan-code is wired through the bridge: no gap warning survives.
     assert(!(an.warnings ?? []).some((x: string) => x.includes('scan-code')), 'android: the wired scan-code reports no gap');
     const k = await exportProject('arkts', svProj, { apiBase: 'x', outRoot: join(scratch, 'scanvibe-arkts') });

@@ -2568,7 +2568,7 @@ function renderPage(
     ...(ctx.scriptConsts?.keys() ?? []),
     ...components.flatMap((c) => [c.cls, compAlias(c.cls)]),
   ]);
-  const styleImports = [...new Set([...layout.matchAll(/\b((?:rose|Rose)[A-Z]\w*)\b/g)].map((m) => m[1]))]
+  const styleImports = [...new Set([...codeOnly(layout).matchAll(/\b((?:rose|Rose)[A-Z]\w*)\b/g)].map((m) => m[1]))]
     .filter((f) => !local.has(f) && f !== 'roseDarkState')
     .map((f) => `import ${PKG}.kit.${f}`).join('\n');
   // R416: Coil is imported only by a page that actually renders a remote image.
@@ -2786,13 +2786,80 @@ ${pull ? '    }' : ''}
 `, local);
 }
 
-/** Every `rose*`/`Rose*` the finished file names gets its kit import, except
- *  the one the prologue already carries and any local of the same name. The
- *  per-section scan missed the script half (a `roseContentList` seed had no
+/** The file with comments and string-literal TEXT blanked out, `${...}`
+ *  interpolations kept: a page that prints "RoseTack" names no kit symbol,
+ *  while `"${roseGet(x, "label")}"` still imports roseGet. Scanning raw text
+ *  used to emit `import ...kit.RoseTack` for every page that printed the app
+ *  name, and the exported Kotlin did not compile. */
+function codeOnly(src: string): string {
+  const out = [...src];
+  const blank = (from: number, to: number): void => {
+    for (let i = from; i < to && i < out.length; i++) if (out[i] !== '\n') out[i] = ' ';
+  };
+  const skipString = (from: number): number => {
+    const raw = src.startsWith('"""', from);
+    let i = from + (raw ? 3 : 1);
+    let segment = from;
+    while (i < src.length) {
+      if (!raw && src[i] === '\\') { i += 2; continue; }
+      if (raw && src.startsWith('"""', i)) { blank(segment, i + 3); return i + 3; }
+      if (!raw && src[i] === '"') { blank(segment, i + 1); return i + 1; }
+      if (src[i] === '$' && src[i + 1] === '{') {
+        blank(segment, i);
+        let j = i + 2;
+        let depth = 1;
+        while (j < src.length && depth > 0) {
+          if (src[j] === '"') { j = skipString(j); continue; }
+          if (src[j] === '{') depth++;
+          else if (src[j] === '}') depth--;
+          j++;
+        }
+        segment = j;
+        i = j;
+        continue;
+      }
+      i++;
+    }
+    blank(segment, src.length);
+    return src.length;
+  };
+  let i = 0;
+  while (i < src.length) {
+    if (src[i] === '/' && src[i + 1] === '/') {
+      const end = src.indexOf('\n', i);
+      const stop = end < 0 ? src.length : end;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (src[i] === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      const stop = end < 0 ? src.length : end + 2;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    if (src[i] === '"') { i = skipString(i); continue; }
+    if (src[i] === "'") {
+      let j = i + 1;
+      if (src[j] === '\\') j += 2; else j += 1;
+      if (src[j] === "'") j += 1;
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return out.join('');
+}
+
+/** Every `rose*`/`Rose*` the finished file names in CODE gets its kit import,
+ *  except the one the prologue already carries and any local of the same name.
+ *  The per-section scan missed the script half (a `roseContentList` seed had no
  *  import), so the file itself is the source of truth. */
 function withKitImports(file: string, local: Set<string>): string {
   const have = new Set([...file.matchAll(/^import [\w.]*\.kit\.(\w+)$/gm)].map((m) => m[1]));
-  const want = [...new Set([...file.matchAll(/\b((?:rose|Rose)[A-Z]\w*)\b/g)].map((m) => m[1]))]
+  const want = [...new Set([...codeOnly(file).matchAll(/\b((?:rose|Rose)[A-Z]\w*)\b/g)].map((m) => m[1]))]
     .filter((n) => !have.has(n) && !local.has(n) && n !== 'roseDarkState');
   if (!want.length) return file;
   const lines = want.map((n) => `import ${PKG}.kit.${n}`).join('\n');
@@ -4587,7 +4654,7 @@ function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; scr
     const v = hoverVarName(key);
     return `    val ${v}Source = remember { MutableInteractionSource() }\n    val ${v} by ${v}Source.collectIsHoveredAsState()`;
   }).join('\n');
-  const compStyleImports = [...new Set([...compBody.matchAll(/\b(roseBox|roseTextStyle|roseResolve|roseInlineOf|roseRich|RoseRun|roseMerge)\b/g)].map((m) => m[1]))]
+  const compStyleImports = [...new Set([...codeOnly(compBody).matchAll(/\b(roseBox|roseTextStyle|roseResolve|roseInlineOf|roseRich|RoseRun|roseMerge)\b/g)].map((m) => m[1]))]
     .map((f) => `import ${PKG}.kit.${f}`).join('\n');
   // The kit's useNative dispatch: imported only when a handler in this
   // component actually calls it.
