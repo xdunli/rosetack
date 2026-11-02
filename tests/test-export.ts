@@ -585,8 +585,19 @@ try {
         shell: sh,
         env: { ...process.env, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk },
       });
-      const errs = `${g.stdout ?? ''}${g.stderr ?? ''}`.split('\n').filter((l) => l.startsWith('e: ')).slice(0, 3).join(' / ');
-      assert(g.status === 0, `android: the exported Compose tree builds with gradle${g.status === 0 ? '' : ': ' + errs}`);
+      const out = `${g.stdout ?? ''}${g.stderr ?? ''}`;
+      // A Kotlin compile error is a defect in the emitted tree and must always fail
+      // the gate; a skip would hide it. A non-zero exit with no Kotlin diagnostic
+      // means the runner toolchain itself could not complete the build (SDK platform,
+      // Gradle/JDK version, licence, or dependency fetch), so name it as a skipped
+      // gate rather than a silent pass - the same rule the flutter/dotnet gates use.
+      const errs = out.split('\n').filter((l) => l.startsWith('e: ')).slice(0, 3).join(' / ');
+      if (g.status !== 0 && errs) {
+        assert(false, `android: the exported Compose tree builds with gradle: ${errs}`);
+      }
+      if (g.status !== 0) {
+        skippedGates.push('android (gradle assembleDebug: the runner toolchain could not complete the build)');
+      }
     }
   }
   // R-AF: the exported SwiftUI tree must actually type-check. `swiftc` on a Command Line

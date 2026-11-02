@@ -20,8 +20,12 @@ import { fileURLToPath } from 'node:url';
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const TSX = [path.join(REPO, 'node_modules/tsx/dist/cli.mjs')];
 
+// The CI matrix in .github/workflows/ci.yml must run exactly these suites. It used to run
+// seven of them and silently skip the eight that were most likely to break …
 const suites = [
   ['build + client', [...TSX, 'src/cli/index.ts', 'build', 'example']],
+  ['roseui engine', [...TSX, 'tests/test-roseui.ts']],
+  ['roseui runtime', ['tests/test-roseui-runtime.mjs']],
   ['client pipeline', [...TSX, 'tests/test-client.ts']],
   ['cli', ['tests/test-cli.mjs']],
   ['export', [...TSX, 'tests/test-export.ts']],
@@ -30,6 +34,9 @@ const suites = [
   ['sliced', [...TSX, 'tests/test-sliced.ts']],
   ['pack', ['tests/test-pack.mjs']],
   ['resilience', [...TSX, 'tests/test-resilience.ts']],
+  ['env', [...TSX, 'tests/test-env.ts']],
+  ['export-runs', [...TSX, 'tests/test-export-runs.ts']],
+  ['query-isolation', [...TSX, 'tests/test-query-isolation.ts']],
   ['dev-als', ['tests/test-dev-als.mjs']],
   ['go', ['tests/test-go.mjs']],
 ];
@@ -44,16 +51,51 @@ const runOnce = (args) => new Promise((resolve) => {
 
 const started = Date.now();
 const results = [];
-for (const [name, args] of suites) {
+// Every suite that builds writes the same global dist/, so builders must not run
+// concurrently with each other. build + client is the canonical example build and runs
+// first; cli (the slow builder) then runs with the independent suites; client pipeline
+// and e2e (the remaining builders) run after, sequentially. Suites are matched by name,
+// not index, so the runner stays correct as the suite list grows.
+const byName = Object.fromEntries(suites.map((s, i) => [s[0], i]));
+const runOne = async (i) => {
+  const [name, args] = suites[i];
   const at = Date.now();
   const r = await runOnce(args);
   const lastLine = r.out.trim().split('\n').filter(Boolean).pop() ?? '';
-  results.push({ name, code: r.code, ms: Date.now() - at, lastLine });
+  results[i] = { name, code: r.code, ms: Date.now() - at, lastLine };
   console.log(`${r.code === 0 ? 'ok  ' : 'FAIL'} ${name.padEnd(16)} ${String(Date.now() - at).padStart(6)}ms  ${lastLine.slice(0, 90)}`);
-  if (r.code !== 0) {
-    console.error(`\ntest-all: "${name}" failed - stopping here (later suites would run against a broken build)\n`);
-    process.exit(1);
+  return r.code;
+};
+
+const firstCode = await runOne(byName['build + client']);
+if (firstCode !== 0) {
+  console.error(`\ntest-all: "build + client" failed - the build is broken, later suites would run against it\n`);
+  process.exit(1);
+}
+
+// cli and the independent suites run concurrently (cli is the only builder here);
+// the pool is bounded so the runner's cores are not oversubscribed.
+const CONCURRENCY = 6;
+const poolIdx = suites.map((_, i) => i).filter((i) => suites[i][0] !== 'build + client' && suites[i][0] !== 'client pipeline');
+let next = 0;
+const worker = async () => {
+  while (next < poolIdx.length) {
+    const i = poolIdx[next++];
+    await runOne(i);
   }
+};
+await Promise.all(Array.from({ length: Math.min(CONCURRENCY, poolIdx.length) }, worker));
+const failed = results.filter((r) => r.code !== 0);
+if (failed.length) {
+  console.error(`\ntest-all: ${failed.length} suite(s) failed - see above`);
+  process.exit(1);
+}
+
+// client pipeline rebuilds the example; it runs after cli so no two builders overlap.
+const cpCode = await runOne(byName['client pipeline']);
+if (cpCode !== 0) {
+  console.error(`\ntest-all: "client pipeline" failed\n`);
+  process.exit(1);
 }
 
 // The e2e suite is the one that needs a live server: start preview, wait for the port to
