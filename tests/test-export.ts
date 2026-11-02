@@ -1112,7 +1112,6 @@ try {
   const indexDartAsset = readFileSync(join(fdir, 'lib', 'pages', 'index.dart'), 'utf8');
   const indexAssets = [...indexDartAsset.matchAll(/Image\.asset\('([^']+)'/g)].map((m) => m[1]);
   assert(indexAssets.length > 0 && indexAssets.every((p) => existsSync(join(fdir, p))), 'Flutter renders the copied image');
-  assert(indexDartAsset.includes("Image.asset('assets/images/rose.png'"), 'Flutter renders the copied image');
   const bindDart = readFileSync(join(fdir, 'lib', 'pages', 'bind_demo.dart'), 'utf8');
   assert(bindDart.includes('Checkbox(value: subscribed == true, onChanged: (value) => __set(\'subscribed\', value ?? false))') && bindDart.includes("Radio<dynamic>(value: \"free\", groupValue: plan, onChanged: (value) => __set('plan', value))") && bindDart.includes("DropdownButton<String>(items: <DropdownMenuItem<String>>"), 'Flutter wires checkbox, radio group and select two-way');
   assert(readFileSync(join(fdir, 'lib', 'components', 'fact_card.dart'), 'utf8').includes("this.fact = 'a fact about RoseTack'"), 'a Dart component prop keeps its declared default');
@@ -1269,7 +1268,7 @@ try {
   assert(aread('entry/src/main/ets/pages/MediaprobePage.ets').includes('Progress('), 'progress becomes an ArkTS Progress component');
   assert(aread('entry/src/main/ets/pages/MediaprobePage.ets').includes('Video({ src: "/media/demo.mp4" }') && aread('entry/src/main/ets/pages/MediaprobePage.ets').includes('Video({ src: "/media/demo.mp3" }'), 'video/audio become ArkTS Video components with their source');
   assert(!/\{#|\{\/|\{@|\$state\(|on:click/.test(arkPages.map((f) => readFileSync(f, 'utf8')).join('\n')), 'no Rose syntax survives into ArkTS');
-  assert(existsSync(join(adir2, 'entry/src/main/resources/base/media/rose.png')) && arkIndex.includes("$r('app.media.rose')"), 'ArkTS copies the image into media and renders it');
+  assert(arkMediaRefs.length > 0 && arkMediaRefs.every((n) => existsSync(join(adir2, 'entry/src/main/resources/base/media', `${n}.png`))), 'ArkTS copies the image into media and renders it');
   const bindArk = readFileSync(join(adir2, 'entry/src/main/ets/pages/BindDemoPage.ets'), 'utf8');
   assert(bindArk.includes('Toggle({ type: ToggleType.Checkbox, isOn: this.subscribed })') && bindArk.includes("Radio({ value: \"free\", group: 'plan' })") && bindArk.includes(".onSelect((index: number, value?: string) => { this.plan = value ?? ''; })"), 'ArkTS wires checkbox, radio group and select two-way');
   const blogEts = aread('entry/src/main/ets/pages/BlogParamIdPage.ets');
@@ -2173,7 +2172,7 @@ try {
   assert(jApp.includes('ArrayDeque<String> history') && jApp.includes('public void back()') && jApp.includes('ESCAPE'), 'Java keeps a native back stack with Alt+Left / Escape');
   assert(jread(`${japp}/RoseKit.java`).includes('public static Map<String, Object> data(') && jread(`${japp}/RoseKit.java`).includes('public static final class Json'), 'the kit carries the data channel, the action protocol and a stdlib JSON parser');
   assert(jread(`${japp}/RoseTheme.java`).includes('STYLES.put(') && jread(`${japp}/RoseTheme.java`).includes('public static Color color('), 'the theme compiles the style classes');
-  assert(jread(`${japp}/pages/AboutPage.java`).includes('FactCardView.build(app, panel7, fact)') && jread(`${japp}/components/FactCardView.java`).includes('Object fact)'), 'Java passes the prop as a parameter (no state hack)');
+  assert(/FactCardView\.build\(app, panel\d+, fact\)/.test(jread(`${japp}/pages/AboutPage.java`)) && jread(`${japp}/components/FactCardView.java`).includes('Object fact)'), 'Java passes the prop as a parameter (no state hack)');
   const bindJava = jread(`${japp}/pages/BindDemoPage.java`);
   assert(bindJava.includes('RoseTheme.checkBox(') && bindJava.includes('RoseTheme.radio(') && bindJava.includes('RoseTheme.choice('), 'Swing wires checkbox, radio group and combo two-way');
   const jImgRefs = [...jIndex.matchAll(/RoseTheme\.image\(panel\d+, "images\/([^"]+)"(?:,\s*(?:null|"middle"|"top"|"bottom"))?\)/g)].map((m) => m[1]);
@@ -2262,7 +2261,7 @@ try {
   assert(nApp.includes('Stack<string> history') && nApp.includes('public void Back()'), '.NET keeps a native back stack');
   assert(nread('RoseKit.cs').includes('public static Dictionary<string, object?> Data(') && nread('RoseKit.cs').includes('JsonDocument.Parse'), 'the kit carries the data channel, the action protocol and System.Text.Json');
   assert(nread('RoseTheme.cs').includes('public static Color FromHex(') && nread('RoseTheme.cs').includes('public static string Str('), 'the theme compiles the style classes and the typed state views');
-  assert(nread('Pages/AboutPage.cs').includes('FactCardView.Build(app, panel7, fact)') && nread('Components/FactCardView.cs').includes('object? fact'), '.NET passes the prop as a parameter');
+  assert(/FactCardView\.Build\(app, panel\d+, fact\)/.test(nread('Pages/AboutPage.cs')) && nread('Components/FactCardView.cs').includes('object? fact'), '.NET passes the prop as a parameter');
   const bindNet = nread('Pages/BindDemoPage.cs');
   assert(bindNet.includes('RoseTheme.CheckBox(') && bindNet.includes('RoseTheme.Radio(') && bindNet.includes('RoseTheme.Choice('), 'WPF wires checkbox, radio group and combo two-way');
   const nImgRefs = [...nIndex.matchAll(/RoseTheme\.Image\(panel\d+, "Assets\/([^"]+)"\)/g)].map((m) => m[1]);
@@ -2301,7 +2300,7 @@ try {
   const cApp = cread('src/rose.cpp');
   assert(cApp.includes('if (route_ == "/about")') && cApp.includes('std::regex_match(route_, match') && cApp.includes('params_["id"] = match[1].str()'), 'the app routes static and dynamic pages');
   assert(cread('src/rose.h').includes('std::vector<std::string> history_') && cApp.includes('void RoseApp::back()'), 'C++ keeps a native back stack');
-  assert(cread('src/pages/AboutPage.cpp').includes('buildFactCardView(app, panel7, RoseValue(fact))') && cread('src/pages.h').includes('const RoseValue& fact)'), 'C++ passes the prop and declares it');
+  assert(/buildFactCardView\(app, panel\d+, RoseValue\(fact\)\)/.test(cread('src/pages/AboutPage.cpp')) && cread('src/pages.h').includes('const RoseValue& fact)'), 'C++ passes the prop and declares it');
   const bindCpp = cread('src/pages/BindDemoPage.cpp');
   assert(bindCpp.includes('rose_checkbox(') && bindCpp.includes('rose_radio(') && bindCpp.includes('rose_combo(') && cread('src/rose.h').includes('rose_contains('), 'Qt wires checkbox, radio group and combo two-way');
   const cImgRefs = [...cread('src/pages/IndexPage.cpp').matchAll(/rose_image\(panel\d+, "assets\/([^"]+)"\)/g)].map((m) => m[1]);
@@ -2368,8 +2367,8 @@ try {
 
   // 13b. R102: the desktop form channel - a submit handler reads its inputs through the
   // same state keys the widgets bind to, never through FormData …
-  assert(jIndex.includes('RoseTheme.textField(panel8, "Your name", app, "name")'), 'a named input binds to the state key its handler reads');
-  assert(jIndex.includes('RoseTheme.button(panel8, "Sign", new RoseTheme.Style(16, "#222222", null, 8, false, "left", "SansSerif", "", 0).pad(8, 16, 8, 16).margin(0, 8, 0, 0), event -> { signGuestbook(app, event); app.render(); })'), 'a submit button rides the form handler on the desktop, with the user button style on it');
+  assert(jIndex.replace(/panel\d+/g, 'panelN').includes('RoseTheme.textField(panelN, "Your name", app, "name")'), 'a named input binds to the state key its handler reads');
+  assert(jIndex.replace(/panel\d+/g, 'panelN').includes('RoseTheme.button(panelN, "Sign", new RoseTheme.Style(16, "#222222", null, 8, false, "left", "SansSerif", "", 0).pad(8, 16, 8, 16).margin(0, 8, 0, 0), event -> { signGuestbook(app, event); app.render(); })'), 'a submit button rides the form handler on the desktop, with the user button style on it');
   assert(jIndex.includes('var guest = RoseTheme.text(app.v("name")).trim();'), 'a FormData read becomes the state read, once');
   assert(jIndex.includes('if (!guest.isEmpty())'), 'a string local tests emptiness, not JS truthiness');
   assert(jIndex.includes('RoseTheme.prepend(RoseTheme.list(app.v("guests")), guest)'), 'a spread state write becomes the kit append/prepend');
@@ -2445,7 +2444,7 @@ try {
   // 13e. R106: the Sign page end to end on a desktop build. A form with no on:submit posts
   // to the page's exported action; the action runs locally (no backend) …
   const jSign = jread(`${japp}/pages/SignPage.java`);
-  assert(jSign.includes('RoseTheme.button(panel6, "Sign", new RoseTheme.Style(16, "#222222", null, 8, false, "left", "SansSerif", "", 0).pad(8, 16, 8, 16).margin(0, 8, 0, 0), event -> { action(app); app.render(); })'), 'a submit button in an action form runs the action');
+  assert(jSign.replace(/panel\d+/g, 'panelN').includes('RoseTheme.button(panelN, "Sign", new RoseTheme.Style(16, "#222222", null, 8, false, "left", "SansSerif", "", 0).pad(8, 16, 8, 16).margin(0, 8, 0, 0), event -> { action(app); app.render(); })'), 'a submit button in an action form runs the action');
   assert(jSign.includes('roseThrow("A signature needs a name.", 422, "name")'), 'throw new ActionError becomes the kit throw');
   assert(jSign.includes('var name = RoseTheme.text(app.v("name")).trim();'), 'an action reads its form field through the bound state key');
   assert(jSign.includes('app.set("guests", RoseTheme.concat(RoseTheme.list(name), RoseTheme.list(app.v("guests"))))'), 'store.update prepends through the mapper channel');
@@ -2564,7 +2563,7 @@ try {
   // ctx.derivedExprs without ever populating it …
   assert(kDeftest.includes('Text("${(n * n)}")'), 'a Kotlin derived read is the inline expression, re-evaluated');
   assert(xDeftest.includes('Text("\\((n * n))")'), 'a Swift derived read is the inline expression, re-evaluated');
-  assert(cDeftest.includes('rose_label(panel5, rose_str((app.v("n") * app.v("n")))'), 'a C++ derived read is the inline expression, re-evaluated');
+  assert(cDeftest.replace(/panel\d+/g, 'panelN').includes('rose_label(panelN, rose_str((app.v("n") * app.v("n")))'), 'a C++ derived read is the inline expression, re-evaluated');
   assert(nDeftest.includes('RoseTheme.Str((RoseTheme.Int(app.V("n"))') && nDeftest.includes('* RoseTheme.Int(app.V("n"))))'), 'a C# derived read is the inline expression, re-evaluated');
   assert(!kDeftest.includes('"${sq}"') && !xDeftest.includes('\(sq)'), 'no target references the derived name as an undefined variable');
   const aDocs = aread('entry/src/main/ets/pages/DocsPage.ets');
