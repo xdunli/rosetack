@@ -64,6 +64,15 @@ const runOne = async (i) => {
   const lastLine = r.out.trim().split('\n').filter(Boolean).pop() ?? '';
   results[i] = { name, code: r.code, ms: Date.now() - at, lastLine };
   console.log(`${r.code === 0 ? 'ok  ' : 'FAIL'} ${name.padEnd(16)} ${String(Date.now() - at).padStart(6)}ms  ${lastLine.slice(0, 90)}`);
+  if (r.code !== 0) {
+    // A suite that fails with only its last line on the log sends a reader to the CI
+    // page to learn nothing: print the tail of what it actually emitted, so the failure
+    // is diagnosable from the runner's own output (a raw crash's stack ends at the
+    // Node version line, and the error is above it).
+    const tail = r.out.trim().split('\n').filter(Boolean).slice(-25);
+    console.log(`  ${name} - last ${tail.length} line(s) of its output:`);
+    for (const l of tail) console.log(`  ${l.slice(0, 400)}`);
+  }
   return r.code;
 };
 
@@ -123,6 +132,8 @@ results.push({ name: 'e2e', code: e2e.code, ms: Date.now() - e2eAt, lastLine: e2
 console.log(`${e2e.code === 0 ? 'ok  ' : 'FAIL'} e2e              ${String(Date.now() - e2eAt).padStart(6)}ms  ${e2e.out.trim().split('\n').filter(Boolean).pop()?.slice(0, 90) ?? ''}`);
 if (e2e.code !== 0) {
   console.error('\ntest-all: the e2e suite failed against a live preview server');
+  const tail = e2e.out.trim().split('\n').filter(Boolean).slice(-25);
+  for (const l of tail) console.error(`  ${l.slice(0, 400)}`);
   process.exit(1);
 }
 
