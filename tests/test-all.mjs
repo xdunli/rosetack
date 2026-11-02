@@ -103,7 +103,7 @@ if (firstCode !== 0) {
 // cli and the independent suites run concurrently (cli is the only builder here);
 // the pool is bounded so the runner's cores are not oversubscribed.
 const CONCURRENCY = 6;
-const poolIdx = suites.map((_, i) => i).filter((i) => suites[i][0] !== 'build + client' && suites[i][0] !== 'client pipeline' && suites[i][0] !== 'export');
+const poolIdx = suites.map((_, i) => i).filter((i) => suites[i][0] !== 'build + client' && suites[i][0] !== 'client pipeline' && suites[i][0] !== 'export' && suites[i][0] !== 'go');
 let next = 0;
 const worker = async () => {
   while (next < poolIdx.length) {
@@ -132,6 +132,22 @@ const cpCode = await runOne(byName['client pipeline']);
 if (cpCode !== 0) {
   console.error(`\ntest-all: "client pipeline" failed\n`);
   process.exit(1);
+}
+
+// go embeds dist/ into a single binary at build time, so it must see the EXAMPLE's build,
+// never the foreign project cli wrote into the shared dist/ during the pool. Run it after
+// every builder and rebuild the example immediately before it so the embed is deterministic.
+if (byName['go'] !== undefined) {
+  const rebuild = await runOnce([...TSX, 'src/cli/index.ts', 'build', 'example']);
+  if (rebuild.code !== 0) {
+    console.error('\ntest-all: "build example" before go failed\n');
+    process.exit(1);
+  }
+  const goCode = await runOne(byName['go']);
+  if (goCode !== 0) {
+    console.error('\ntest-all: "go" failed\n');
+    process.exit(1);
+  }
 }
 
 // The e2e suite is the one that needs a live server: start preview, wait for the port to
