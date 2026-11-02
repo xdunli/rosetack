@@ -32,7 +32,7 @@ import { JSDOM } from 'jsdom';
 // anything here, and crashing with a spawn ENOENT reads like a failure …
 {
   const hasGo = (() => {
-    try { return execSync('go version', { stdio: 'ignore', timeout: 20_000 }); } catch { return null; }
+    try { execSync('go version', { stdio: 'ignore', timeout: 20_000 }); return true; } catch { return false; }
   })();
   if (!hasGo) {
     console.log('SKIPPED: go is not on PATH - the single-binary suite did not run (install Go and re-run for the full proof)');
