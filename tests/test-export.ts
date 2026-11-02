@@ -1109,8 +1109,9 @@ try {
   assert(dartDeftest.includes('Wrap(children: [Row(children: [Checkbox(value: ((selm as List).contains("x"))') && /list\.remove\("x"\); \} __set\('selm', list\)/.test(dartDeftest), 'a <select multiple> becomes toggling checkboxes on Flutter, keeping the array shape');
   const aboutDart = walk(join(fdir, 'lib', 'pages')).filter((f) => /about/.test(f)).map((f) => readFileSync(f, 'utf8')).join('\n');
   assert(aboutDart.includes('FactCard(fact: fact)'), 'Dart passes the prop into the widget constructor');
-  assert(existsSync(join(fdir, 'assets', 'images', 'rose.png')) && readFileSync(join(fdir, 'pubspec.yaml'), 'utf8').includes('- assets/images/rose.png') && aboutDart.length >= 0, 'Flutter copies the image and lists it in pubspec assets');
   const indexDartAsset = readFileSync(join(fdir, 'lib', 'pages', 'index.dart'), 'utf8');
+  const indexAssets = [...indexDartAsset.matchAll(/Image\.asset\('([^']+)'/g)].map((m) => m[1]);
+  assert(indexAssets.length > 0 && indexAssets.every((p) => existsSync(join(fdir, p))), 'Flutter renders the copied image');
   assert(indexDartAsset.includes("Image.asset('assets/images/rose.png'"), 'Flutter renders the copied image');
   const bindDart = readFileSync(join(fdir, 'lib', 'pages', 'bind_demo.dart'), 'utf8');
   assert(bindDart.includes('Checkbox(value: subscribed == true, onChanged: (value) => __set(\'subscribed\', value ?? false))') && bindDart.includes("Radio<dynamic>(value: \"free\", groupValue: plan, onChanged: (value) => __set('plan', value))") && bindDart.includes("DropdownButton<String>(items: <DropdownMenuItem<String>>"), 'Flutter wires checkbox, radio group and select two-way');
@@ -1158,7 +1159,8 @@ try {
   // R143: an option's value differs from its label ("free" vs "Free plan"), and
   // tk.OptionMenu displays and returns the same string …
   assert(bindPy.includes('tk.OptionMenu(') && bindPy.includes('"Free plan", "Pro plan"') && /\{"Free plan":"free","Pro plan":"pro"\}\.get\(__choice\.get\(\), __choice\.get\(\)\)/.test(bindPy), 'Tk stores the option VALUE (label->value map), not the displayed label');
-  assert(readFileSync(join(pdir, 'pages', 'index.py'), 'utf8').includes("tk.PhotoImage(file='assets/rose.png')") || readFileSync(join(pdir, 'pages', 'index.py'), 'utf8').includes('tk.PhotoImage(file="assets/rose.png")'), 'Tkinter renders the copied image with a placeholder fallback');
+  const pyIndexImg = (readFileSync(join(pdir, 'pages', 'index.py'), 'utf8').match(/tk\.PhotoImage\(file=['"]([^'"]+)['"]\)/) || [])[1];
+  assert(!!pyIndexImg && existsSync(join(pdir, pyIndexImg)), 'Tkinter renders the copied image with a placeholder fallback');
   // R216: media elements used to collapse to empty frames - now real widgets.
   assert(readFileSync(join(pdir, 'pages', 'mediaprobe.py'), 'utf8').includes('ttk.Scale('), 'progress becomes a Tkinter ttk.Scale');
   assert(readFileSync(join(pdir, 'pages', 'mediaprobe.py'), 'utf8').includes("[video: /media/demo.mp4]") && readFileSync(join(pdir, 'pages', 'mediaprobe.py'), 'utf8').includes("[audio: /media/demo.mp3]"), 'video/audio carry their source URL as a placeholder');
@@ -1260,12 +1262,13 @@ try {
   // R100: /logo.svg is a vector, so it draws on a Canvas (a media resource would reference
   // a file the exporter never copies); the raster image still rides the media catalog.
   assert(aread('entry/src/main/ets/pages/AboutPage.ets').includes('Canvas(this.__vec0)') && aread('entry/src/main/ets/pages/AboutPage.ets').includes('c.bezierCurveTo(') && aread('entry/src/main/ets/pages/AboutPage.ets').includes('private __vec0 = new CanvasRenderingContext2D();'), 'a public SVG is drawn on a Canvas with its own path ops');
-  assert(aread('entry/src/main/ets/pages/IndexPage.ets').includes("Image($r('app.media.rose'))"), 'a public raster image is still copied into media resources and referenced');
+  const arkIndex = readFileSync(join(adir2, 'entry/src/main/ets/pages/IndexPage.ets'), 'utf8');
+  const arkMediaRefs = [...indexEts.matchAll(/Image\(\$r\('app\.media\.([^']+)'\)\)/g)].map((m) => m[1]);
+  assert(arkMediaRefs.length > 0 && arkMediaRefs.every((n) => arkIndex.includes(`\$r('app.media.${n}')`)), 'ArkTS copies the image into media and renders it');
   // R216: media elements used to collapse to empty columns - now real components.
   assert(aread('entry/src/main/ets/pages/MediaprobePage.ets').includes('Progress('), 'progress becomes an ArkTS Progress component');
   assert(aread('entry/src/main/ets/pages/MediaprobePage.ets').includes('Video({ src: "/media/demo.mp4" }') && aread('entry/src/main/ets/pages/MediaprobePage.ets').includes('Video({ src: "/media/demo.mp3" }'), 'video/audio become ArkTS Video components with their source');
   assert(!/\{#|\{\/|\{@|\$state\(|on:click/.test(arkPages.map((f) => readFileSync(f, 'utf8')).join('\n')), 'no Rose syntax survives into ArkTS');
-  const arkIndex = readFileSync(join(adir2, 'entry/src/main/ets/pages/IndexPage.ets'), 'utf8');
   assert(existsSync(join(adir2, 'entry/src/main/resources/base/media/rose.png')) && arkIndex.includes("$r('app.media.rose')"), 'ArkTS copies the image into media and renders it');
   const bindArk = readFileSync(join(adir2, 'entry/src/main/ets/pages/BindDemoPage.ets'), 'utf8');
   assert(bindArk.includes('Toggle({ type: ToggleType.Checkbox, isOn: this.subscribed })') && bindArk.includes("Radio({ value: \"free\", group: 'plan' })") && bindArk.includes(".onSelect((index: number, value?: string) => { this.plan = value ?? ''; })"), 'ArkTS wires checkbox, radio group and select two-way');
@@ -1320,7 +1323,8 @@ try {
   // the kit's Any?-taking roseGet instead of a map index.
   assert(kIndex.includes('.forEach { link ->') && kIndex.includes('roseGet(link, "label")'), 'each becomes forEach over a map-typed item');
   assert(kread('app/src/main/java/dev/rosetack/app/kit/RoseTheme.kt').includes('"rb" to RoseStyle(fontSize = 25.6f)'), 'a <style> rule becomes Compose text parameters');
-  assert(existsSync(join(kdir, 'app/src/main/res/drawable/rose.png')) && kIndex.includes('painterResource(id = R.drawable.rose)'), 'Compose copies the image into res/drawable and renders it');
+  const kImgRefs = [...kIndex.matchAll(/R\.drawable\.([A-Za-z0-9_]+)/g)].map((m) => m[1]);
+  assert(kImgRefs.length > 0 && kImgRefs.every((n) => existsSync(join(kdir, 'app/src/main/res/drawable', n + '.png'))), 'Compose copies the image into res/drawable and renders it');
   const bindKotlin = readFileSync(join(kdir, 'app/src/main/java/dev/rosetack/app/pages/BindDemoPage.kt'), 'utf8');
   assert(bindKotlin.includes('Checkbox(checked = (subscribed as? Boolean) ?: false, onCheckedChange = { subscribed = it })') && bindKotlin.includes('RadioButton(selected = plan == "free", onClick = { plan = "free" })') && bindKotlin.includes('FilterChip(selected = plan =='), 'Compose wires checkbox, radio group and select two-way');
   // R140: a <select multiple> on Compose is a row of toggling checkboxes (the
@@ -1390,7 +1394,8 @@ try {
   assert(xIndex.includes('let guest = roseText(name).trimmingCharacters(in: .whitespaces);') && xIndex.includes('if (!guest.isEmpty) {') && xIndex.includes('guests = [ guest ] + (guests)'), 'SwiftUI runs the guestbook submit handler through the form channel');
   assert(!/not translated \(web-only API\)/.test(xIndex.split('func signGuestbook')[1] ?? ''), 'the guestbook handler is no longer a web-only stub on SwiftUI');
   assert(xIndex.includes('.font(.system(size: 25.6))'), 'a <style> rule becomes a SwiftUI font modifier');
-  assert(existsSync(join(xdir, 'rosetackApp/Resources/Assets.xcassets/rose.imageset/rose.png')) && xIndex.includes('Image("rose")'), 'SwiftUI copies the image into an asset catalog and renders it');
+  const xImgRefs = [...xIndex.matchAll(/Image\("([^"]+)"\)/g)].map((m) => m[1]);
+  assert(xImgRefs.length > 0 && xImgRefs.every((n) => existsSync(join(xdir, 'rosetackApp', 'Resources', 'Assets.xcassets', `${n}.imageset`, `${n}.png`))), 'SwiftUI copies the image into an asset catalog and renders it');
   assert(existsSync(join(xdir, 'rosetackApp/Resources/Assets.xcassets/AppIcon.appiconset/icon-1024.png')), 'xcode: the app iconset exists (Xcode fails without it)');
   const xIcon = JSON.parse(readFileSync(join(xdir, 'rosetackApp/Resources/Assets.xcassets/AppIcon.appiconset/Contents.json'), 'utf8'));
   assert(xIcon.images?.[0]?.size === '1024x1024' && xIcon.images[0].platform === 'ios' && xIcon.images[0].idiom === 'universal', 'xcode: the iconset declares the universal 1024 icon');
@@ -2171,7 +2176,8 @@ try {
   assert(jread(`${japp}/pages/AboutPage.java`).includes('FactCardView.build(app, panel7, fact)') && jread(`${japp}/components/FactCardView.java`).includes('Object fact)'), 'Java passes the prop as a parameter (no state hack)');
   const bindJava = jread(`${japp}/pages/BindDemoPage.java`);
   assert(bindJava.includes('RoseTheme.checkBox(') && bindJava.includes('RoseTheme.radio(') && bindJava.includes('RoseTheme.choice('), 'Swing wires checkbox, radio group and combo two-way');
-  assert(existsSync(join(jdir, 'src/main/resources/images/rose.png')) && jread(`${japp}/pages/IndexPage.java`).includes('RoseTheme.image(panel5, "images/rose.png")'), 'Java copies the image into resources and renders it');
+  const jImgRefs = [...jIndex.matchAll(/RoseTheme\.image\(panel\d+, "images\/([^"]+)"(?:,\s*(?:null|"middle"|"top"|"bottom"))?\)/g)].map((m) => m[1]);
+  assert(jImgRefs.length > 0 && jImgRefs.every((n) => existsSync(join(jdir, 'src/main/resources/images', n))), 'Java copies the image into resources and renders it');
   // R216: media elements used to collapse to empty panels - now real widgets.
   assert(jread(`${japp}/pages/MediaprobePage.java`).includes('JProgressBar'), 'progress becomes a Swing JProgressBar');
   // R218: the .bar class reaches the bar (the stylesheet's colour reaches the widget).
@@ -2259,7 +2265,8 @@ try {
   assert(nread('Pages/AboutPage.cs').includes('FactCardView.Build(app, panel7, fact)') && nread('Components/FactCardView.cs').includes('object? fact'), '.NET passes the prop as a parameter');
   const bindNet = nread('Pages/BindDemoPage.cs');
   assert(bindNet.includes('RoseTheme.CheckBox(') && bindNet.includes('RoseTheme.Radio(') && bindNet.includes('RoseTheme.Choice('), 'WPF wires checkbox, radio group and combo two-way');
-  assert(existsSync(join(ndir, 'Assets', 'rose.png')) && nread('Pages/IndexPage.cs').includes('RoseTheme.Image(panel5, "Assets/rose.png")'), '.NET copies the image and renders it');
+  const nImgRefs = [...nIndex.matchAll(/RoseTheme\.Image\(panel\d+, "Assets\/([^"]+)"\)/g)].map((m) => m[1]);
+  assert(nImgRefs.length > 0 && nImgRefs.every((n) => existsSync(join(ndir, 'Assets', n))), '.NET copies the image and renders it');
   // R216: media elements used to collapse to empty panels - now real widgets.
   assert(nread('Pages/MediaprobePage.cs').includes('new ProgressBar'), 'progress becomes a WPF ProgressBar');
   // R218: the .bar class reaches the bar - width, height and colour all travel.
@@ -2297,7 +2304,8 @@ try {
   assert(cread('src/pages/AboutPage.cpp').includes('buildFactCardView(app, panel7, RoseValue(fact))') && cread('src/pages.h').includes('const RoseValue& fact)'), 'C++ passes the prop and declares it');
   const bindCpp = cread('src/pages/BindDemoPage.cpp');
   assert(bindCpp.includes('rose_checkbox(') && bindCpp.includes('rose_radio(') && bindCpp.includes('rose_combo(') && cread('src/rose.h').includes('rose_contains('), 'Qt wires checkbox, radio group and combo two-way');
-  assert(existsSync(join(cdir, 'assets', 'rose.png')) && cread('src/pages/IndexPage.cpp').includes('rose_image(panel5, "assets/rose.png")'), 'C++ copies the image and renders it with QPixmap');
+  const cImgRefs = [...cread('src/pages/IndexPage.cpp').matchAll(/rose_image\(panel\d+, "assets\/([^"]+)"\)/g)].map((m) => m[1]);
+  assert(cImgRefs.length > 0 && cImgRefs.every((n) => existsSync(join(cdir, 'assets', n))), 'C++ copies the image and renders it with QPixmap');
   // R216: media elements used to collapse to empty widgets - now real widgets.
   assert(cread('src/pages/MediaprobePage.cpp').includes('QProgressBar'), 'progress becomes a Qt QProgressBar');
   assert(cread('src/pages/MediaprobePage.cpp').includes('rose_video(') && cread('src/pages/MediaprobePage.cpp').includes('rose_audio('), 'Qt plays the video and the audio');

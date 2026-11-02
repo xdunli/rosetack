@@ -1099,9 +1099,21 @@ function parseCompound(src: string): Compound | null {
   return comp;
 }
 
+/** CSS Modules' `:global(...)` only opts a selector out of scoping; this engine does no
+ *  scoping, so unwrap the wrapper (including one level of nested parens) and parse the
+ *  inner selector instead of reporting the wrapper as outside the engine's subset. */
+function unwrapGlobal(selector: string): string {
+  let src = selector;
+  for (;;) {
+    const next = src.replace(/:global\(((?:[^()]|\([^()]*\))*)\)/g, '$1');
+    if (next === src) return src;
+    src = next;
+  }
+}
+
 /** Parse a selector list into matchable compounds. Returns null for a selector this engine cannot model. */
 function parseSelector(selector: string): { parts: Compound[]; combinators: Array<'descendant' | 'child'> } | null {
-  const src = selector.trim();
+  const src = unwrapGlobal(selector.trim());
   if (!src || src.startsWith('@') || src.includes('::')) return null;
   // Split on combinators while keeping them: `a > b c` -> [a, >, b, ' ', c]
   const tokens: Array<{ text: string; comb: 'descendant' | 'child' | null }> = [];
