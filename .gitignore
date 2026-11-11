@@ -39,3 +39,7 @@ cookies.txt
 /.rosetack-dev/
 **/.rosetack-build/
 **/.rosetack-dev/
+
+# local toolchains and benchmark scratch (never published)
+toolchains/
+bench/

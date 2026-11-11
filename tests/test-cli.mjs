@@ -1480,7 +1480,8 @@ try {
   lang.kill();
 }
 
-// AC (BUG.md): the hot cache used to store and replay responses that carry a Set-Cookie.
+// the hot cache used to store and replay responses that carry a Set-Cookie. The key folds
+// the cookie principal, and anonymous visitors share the empty-cookie slot …
 const scDir = path.join(tmp, 'setcookie');
 fs.mkdirSync(path.join(scDir, 'src', 'pages', 'api'), { recursive: true });
 fs.writeFileSync(path.join(scDir, 'src', 'pages', 'api', 'issue.rose'), `<script>
@@ -1521,7 +1522,7 @@ try {
   const a1 = await anonGet('/api/issue');
   assert(a1.status === 200 && a1.sid && a1.sid.startsWith('sid='), `the first anonymous visitor is issued a cookie (got ${a1.status} ${a1.sid})`);
   // Second anonymous visitor must get its OWN cookie - not a replay of the
-  // first visitor's (which is the cross-visitor leak BUG.md AC describes).
+  // first visitor's (the cross-visitor leak described above).
   const a2 = await anonGet('/api/issue');
   assert(a2.status === 200, `the second anonymous request answers (got ${a2.status})`);
   assert(a2.sid !== a1.sid, `a Set-Cookie is never replayed across anonymous visitors - each gets its own (first ${a1.sid}, second ${a2.sid})`);
@@ -1536,8 +1537,8 @@ try {
   scSrv.kill();
 }
 
-// AM (BUG.md): the conditional-request layer was HTML-only. A feed, a sitemap, a robots.txt
-// or a JSON API is the most-polled dynamic document there is …
+// the conditional-request layer was HTML-only. A feed, a sitemap, a robots.txt or a JSON
+// API is the most-polled dynamic document there is …
 const tagDir = path.join(tmp, 'condtag');
 fs.mkdirSync(path.join(tagDir, 'src', 'pages', 'api'), { recursive: true });
 fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'api', 'feed.rose'), `<script>
@@ -3479,17 +3480,17 @@ assert(parsedOne.ok === true && parsedOne.target === 'weapp' && parsedOne.pages.
 const groupedHuman = await run(['export', 'weapp', path.join(REPO, 'example')], REPO);
 assert(groupedHuman.out.includes('server calls with no --api endpoint'), 'the grouped output collapses the missing-endpoint warning to its fact, not its file list');
 assert(!groupedHuman.out.includes('+8 more'), 'the grouped output does not print the file list the --json output already carries');
-const allJson = await run(['export', 'all', path.join(REPO, 'example'), '--json'], REPO);
+const allJson = await run(['export', 'all', path.join(REPO, 'example'), '--build', '--json'], REPO);
 const parsedAll = JSON.parse(allJson.out.trim().split('\n').pop());
-assert(parsedAll.ok === true && parsedAll.targets.length === targetCount && parsedAll.targets.every((t) => t.pages >= 0), 'export all reports every target as JSON');
+const allDiagnostics = `exit=${allJson.code} failed=${JSON.stringify(parsedAll.failed ?? [])} stderr=${allJson.err.slice(-400)}`;
+assert(parsedAll.ok === true && parsedAll.targets.length === targetCount && parsedAll.targets.every((t) => t.pages >= 0), `export all reports every target as JSON (${allDiagnostics})`);
 // `export all` writes the index a CI reads: one file saying where each tree is.
 const allManifest = JSON.parse(fs.readFileSync(path.join(REPO, 'example', '.rosetack-export', 'rosetack-export-all.json'), 'utf8'));
 assert(allManifest.targets.length === targetCount && allManifest.targets.every((t) => typeof t.outDir === 'string' && !t.outDir.split('').some((c) => c.charCodeAt(0) === 92)), 'export all writes a portable manifest of every tree it produced');
 const human = await run(['export', 'weapp', path.join(REPO, 'example')], REPO);
 assert(human.out.includes('warning(s) -') && human.out.includes('kind(s)'), 'the human exporter groups its warnings by kind instead of dumping 40 lines');
 
-// BUG.md AP: a vendored copy of this tree sits on a live sync, so a gate that compares
-// BYTES flaps.
+// a vendored copy of this tree sits on a live sync, so a gate that compares BYTES flaps.
 const surfHuman = await run(['export', 'surface'], REPO);
 assert(surfHuman.code === 0 && surfHuman.out.includes('public surface') && surfHuman.out.includes('kit/RoseKit.kt'), 'export surface names every target kit in its human output');
 const surfJson = JSON.parse((await run(['export', 'surface', '--json'], REPO)).out.trim().split('\n').pop());
@@ -3545,8 +3546,8 @@ await rmTreeStable(tmp);
   for (const f of srcFiles) {
     try { esbuild.transformSync(fs.readFileSync(f, 'utf8'), { loader: f.endsWith('.mjs') ? 'js' : 'ts' }); }
     catch (err) {
-      // BUG.md AN: a backtick in a `///` comment opens a template literal and the failure
-      // surfaces hundreds of lines away …
+ // a backtick in a `///` comment opens a template literal and the failure surfaces hundreds
+ // of lines away, so the message must name the file AND the offending line …
       const first = err?.errors?.[0];
       const where = first?.location ? `${f}:${first.location.line}:${first.location.column}` : f;
       transformBad.push(`${where} ${first?.text ?? String(err?.message ?? err)}`);

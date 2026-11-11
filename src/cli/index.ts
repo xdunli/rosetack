@@ -157,8 +157,8 @@ async function sendWebResponse(req: any, web: any, res: any): Promise<void> {
   // `rosetack serve` adds it to every dynamic response …
   addVary(res, 'Accept-Encoding');
   res.statusCode = web.status;
-  // AM (BUG.md): a short-circuit used to be the one exit in this server with no validator
-  // at all - a 302 from middleware, a JSON error from an auth guard …
+ // a short-circuit used to be the one exit in this server with no validator at all - a 302
+ // from middleware, a JSON error from an auth guard, a static file the app served itself …
   if (raw.length > 0) {
     const etag = responseEtag(web, raw);
     // RFC 9110: a 304 must carry the validators a 200 would have carried.
@@ -1340,8 +1340,8 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
             ssrModule.setQuery?.(queryOf(req.url));
             if ((req.method || 'GET') !== 'GET') ssrModule.invalidateRenderCache?.();
             let apiRes = await ssrModule.handleApi(reqMethod, apiPath, request);
-            // AM (BUG.md): the JSON half of an app is the most-polled dynamic document
-            // there is, and it used to be the one buffered exit with no validator at all.
+ // the JSON half of an app is the most-polled dynamic document there is, and it used to be
+ // the one buffered exit with no validator at all.
             const apiRaw = Buffer.from(await apiRes.arrayBuffer());
             if (hookCtx) {
               const hooked = await ssrModule.runResponseHooks(
@@ -1788,7 +1788,7 @@ function projectTag(): string {
  * packed layout, until pack.mjs re-runs besides). The banner names the
  * fingerprint so "I fixed it but nothing changed" is visible at a glance:
  * two servers printing different fingerprints are running different
- * compilers, whatever their version line says. AW in BUG.md.
+ * compilers, whatever their version line says.
  */
 function compilerFingerprint(): string {
   for (const rel of ['../compiler/index.ts', '../../src/compiler/index.ts']) {
@@ -1988,8 +1988,7 @@ async function serve(): Promise<void> {
         // response varies by it - the same header the static and streamed branches set.
         addVary(res, 'Accept-Encoding');
         const htmlDoc = (response.headers.get('content-type') ?? '').startsWith('text/html');
-        // AM (BUG.md): the validator no longer lives behind the text/html gate. A feed, a
-        // sitemap …
+ // the validator no longer lives behind the text/html gate. A feed, a sitemap …
         if (response.body) {
           const raw = Buffer.from(await response.arrayBuffer());
           if (raw.length > 0) {
@@ -2622,6 +2621,17 @@ async function exportCmd(): Promise<void> {
     const cssAll = flagAll('--css');
     const startedAll = Date.now();
     const done: string[] = [];
+    // The batch's WebView shells bake dist/index.html; a fresh checkout has no built site …
+    if (rest.includes('--build')) {
+      const built = spawnSync(process.execPath, [...process.execArgv, process.argv[1], 'build', '.'], {
+        cwd: projectRootAll,
+        stdio: asJson ? ['ignore', 'ignore', 'inherit'] : 'inherit',
+      });
+      if (built.status !== 0) {
+        console.error('rosetack export all: the project build failed - nothing was exported (fix the build first)');
+        process.exit(1);
+      }
+    }
     const failures: Array<{ target: string; error: string }> = [];
     const allResults: Array<{ target: string; pages: number; components: number; outDir: string; warnings: number; bytes?: number; files?: number; ms?: number; error?: string; kernelChecks?: number }> = [];
     // One target's failure must not hide the other sixteen: a batch command reports
