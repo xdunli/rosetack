@@ -36,8 +36,8 @@ import { appIdentity, type AppIdentity } from './app-identity.js';
 import { scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { parseRose, substituteParams, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, findSlotNode, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteIdents, callSiteBinds, type Node as IrNode } from './ir.js';
 import { elementStyleBinding, parseStylesheet, cascadeFor, mergeModels, flexDirectionOf, sanitizeFor, ruleMatches, type StyleSheet, type StyleModel, type StyleSubject, type StyleRule, type Justify, type Align, type ElementStyleBinding, type Gradient } from './style-engine.js';
-import { bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteAutoSetterWrites, rewriteArrayMutations, replaceOutsideStrings, rewriteDirectSetValue, rewriteThrowNew, initializerLeak, renderWarningSection, rewriteInitializer, rewriteFormReads, coerceStringConcat, rewriteLength, rewriteJoinCalls, rewriteStringMethods, rewriteForOf, type StringMethodSpell, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, callifyBareReads, rewriteSetDedupe, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
-import { translateExpr, type ExprDialect, matchArrow } from './expr-ir.js';
+import { bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteAutoSetterWrites, rewriteArrayMutations, replaceOutsideStrings, rewriteDirectSetValue, rewriteThrowNew, initializerLeak, renderWarningSection, rewriteInitializer, rewriteFormReads, coerceStringConcat, rewriteLength, rewriteJoinCalls, rewriteStringMethods, type StringMethodSpell, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, callifyBareReads } from './state-ops.js';
+import { translateExpr, type ExprDialect } from './expr-ir.js';
 import { normalizeHandler as normalizeInlineHandler, inlineHandlerName, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, type SvgShape } from './svg-path.js';
 import { literalOptions, nativeUsage, rewriteNativeCalls, type NativeCapability } from './native-api.js';
@@ -3199,6 +3199,7 @@ function pythonHandlerDialect(ctx: PyCtx): HandlerDialect {
         [/\bFormData\(/, 'FormData'],
         [/\bdocument\.|\bwindow\./, 'the DOM'],
         [/\bnew\s+[A-Z]/, 'new'],
+        [/\.map\(/, '.map('],
         [/=>/, 'an arrow function'],
       ];
       for (const [re, what] of webOnly) if (re.test(body)) return what;
@@ -3995,10 +3996,6 @@ function pyReceiverStart(s: string): number {
 
 function translateBody(body: string, file: string, warnings: string[], indentSpaces: number, stateNames: string[] = [], bindNames0: string[] = [], keepRender = true): string {
   const pad = ' '.repeat(indentSpaces);
-  // A JS `for (const x of xs)` has no Python `of`: spell it as `for x in xs`
-  // before the refusal scan, so the head reaches the emitter as an `in` loop.
-  body = rewriteForOf(body, (name, list) => `for ${name} in ${list}`);
-  body = rewriteSetDedupe(body, (l) => `rose_distinct(${l})`);
   const stateSet = new Set(stateNames);
   const webOnly: Array<[RegExp, string]> = [
     [/\bFormData\(/, 'FormData'],
@@ -4051,41 +4048,6 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
     const out = translateExpr(expr, { ...PY_EXPR, read: (n) => (stateSet.has(n) ? `st.get('${n}')` : n) }, new Set());
     return out === null ? null : `st['${key}'] = ${out}`;
   });
-
-  body = rewriteLocalArrow(body, (name, params, b) => {
-    const kw = /^(?:False|None|True|and|as|assert|async|await|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|nonlocal|not|or|pass|raise|return|try|while|with|yield)$/;
-    const safe = kw.test(name) ? `${name}_` : name;
-    const { names, body: bb } = spellArrowParams(params, b, kw, (x) => x);
-    return [`${safe} = lambda ${names.join(', ')}: ${bb}`, safe];
-  });
-  body = rewriteCollectionChain(body, (method, recv, args) => {
-    const mapBody = (arrow: { params: string[]; body: string }): string =>
-      arrow.body.replace(new RegExp(`\\b${arrow.params[0]}\\s*\\.\\s*([A-Za-z_$][0-9A-Za-z_$]*)\\b(?!\\s*\\()`, 'g'), (_m: string, k: string) => `${arrow.params[0]}['${k}']`);
-    if (method === 'map' || method === 'filter') {
-      const arrow = matchArrow(args[0] ?? '');
-      if (!arrow || !arrow.params.length) return null;
-      const b = mapBody(arrow);
-      return method === 'map' ? `[${b} for ${arrow.params[0]} in ${recv}]` : `[${arrow.params[0]} for ${arrow.params[0]} in ${recv} if ${b}]`;
-    }
-    if (method === 'reduce') {
-      const arrow = matchArrow(args[0] ?? '');
-      if (!arrow || arrow.params.length !== 2) return null;
-      const seed = args[1]?.trim();
-      // The SECOND parameter is renamed first: the first one's name is a
-      // prefix of it in real code (`a` / `acc`), and renaming the first would
-      // rewrite the second's name too.
-      const b = arrow.body.trim()
-        .replace(new RegExp(`\\b${arrow.params[1]}\\b`, 'g'), 'item')
-        .replace(new RegExp(`\\b${arrow.params[0]}\\b`, 'g'), 'acc');
-      const num = new RegExp(`^${arrow.params[0]}\\s*\\+\\s*${arrow.params[1]}$`).exec(arrow.body.trim());
-      const bodyExpr = num ? `rose_number(acc) + rose_number(item)` : b;
-      return seed !== undefined
-        ? `__rose_reduce(lambda acc, item: ${bodyExpr}, ${recv}, ${seed})`
-        : `__rose_reduce(lambda acc, item: ${bodyExpr}, ${recv})`;
-    }
-    if (method === 'join') return `rose_join(${recv}, ${args[0] ?? '","'})`;
-    return null;
-  });
   // R291: the string + search family inside a HANDLER body - a fourth code path (after the
   // template, the state initializer and the inline handler).
   body = rewritePySearchOps(body, { ...PY_EXPR, read: (n) => (stateSet.has(n) ? `st.get('${n}')` : n) });
@@ -4111,22 +4073,8 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
   out = out.replace(/\bawait\s+/g, '');
   out = out.replace(/\$action\s*\(\s*(['"])([^'"]*)\1\s*\)/g, (_m, _q: string, name: string) => `__action('${name}')`);
   out = out.replace(/\$t\s*\(/g, 'rosetack.t(');
-function lambdaParamHeads(code: string): Set<number> {
-  const out = new Set<number>();
-  for (const m of code.matchAll(/\blambda\s+/g)) {
-    const at = m.index + m[0].length;
-    const colon = code.indexOf(':', at);
-    if (colon < 0) continue;
-    // Only a parameter list (no brackets, no quotes) counts.
-    const head = code.slice(at, colon);
-    if (/[\[\]{}()"']/.test(head)) continue;
-    for (const w of head.matchAll(/[A-Za-z_$][\w$]*/g)) out.add(at + w.index!);
-  }
-  return out;
-}
   // A JS object literal is a Python dict: bare keys need quotes.
-  const lambdaParams = lambdaParamHeads(out);
-  out = out.replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, (_m: string, lead: string, key: string, off: number) => (lambdaParams.has(off + lead.length) ? `${lead}${key}:` : `${lead}'${key}:'`));
+  out = out.replace(/([{,]\s*)([A-Za-z_$][\w$]*)\s*:/g, (_m, lead: string, key: string) => `${lead}'${key}':`);
   out = out.replace(/\brefresh\s*\(\s*\)/g, 'app.render()');
   out = out.replace(/\bconsole\.(?:log|warn|error)\(/g, 'print(');
   // A form read is the state read the widgets bind to; `String(x)` is a cast.

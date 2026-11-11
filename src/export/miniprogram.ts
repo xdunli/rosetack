@@ -72,13 +72,6 @@ const TAG_MAP: Record<string, string> = {
   picker: 'picker', 'picker-view': 'picker-view', 'picker-view-column': 'picker-view-column',
   video: 'video', audio: 'audio', canvas: 'canvas', slot: 'slot', table: 'view',
   thead: 'view', tbody: 'view', tr: 'view', td: 'view', th: 'view', caption: 'text', iframe: 'web-view',
-  // WXML's own components, passed through verbatim: <progress value max> and friends are
-  // native views, not the page's own .rose components …
-  progress: 'progress', switch: 'switch', slider: 'slider', swiper: 'swiper',
-  'swiper-item': 'swiper-item', 'scroll-view': 'scroll-view', 'rich-text': 'rich-text',
-  'cover-view': 'cover-view', 'cover-image': 'cover-image', 'movable-area': 'movable-area',
-  'movable-view': 'movable-view', navigator: 'navigator', 'web-view': 'web-view',
-  camera: 'camera', map: 'map', 'page': 'view',
 };
 
 /**
@@ -1095,29 +1088,16 @@ async function writeComponent(out: string, root: string, dialect: Dialect, targe
   // emitted Component() declares …
   const facts = scanScript(comp.script, warnings, comp.file);
   ctx.stateNames = new Set(facts.state.map((s) => s.name));
-  // The component's own exported action: its submit button posts through it.
-  ctx.pageAction = facts.actions[0] ?? null;
   // R244: same hover-class collection as the page path.
   for (const m of (comp.style ?? '').matchAll(/([.\w-]+):hover\b/g)) ctx.hoverSelectors.add(m[1]);
   // R271: `:active` halves join the same set.
   for (const m of (comp.style ?? '').matchAll(/([.\w-]+):active\b/g)) ctx.hoverSelectors.add(m[1]);
   const usingComponents = new Map<string, string>();
-  // The nested components this one renders: the map the platform reads
-  // from the component json to find them.
-  for (const [name, cf] of compFiles ?? new Map()) usingComponents.set(camelToKebab(name), `/components/${name}/${name}`);
   const template = emitNodes(comp.nodes, ctx, dialect, usingComponents, compFiles);
   const props = [...(comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*)?(?:=\s*([^;\n]+))?/g)].map((m) => ({ name: m[1], init: (m[2] ?? '').trim() }));
   const scopedTemplate = `<view class="${scopeClass(comp.scope)}">\n${template}\n</view>`;
   await fs.promises.writeFile(path.join(dir, comp.name + '.' + dialect.tpl), scopedTemplate + '\n', 'utf8');
-  // The component's own usingComponents map: the nested tags the template emitted resolve
-  // through it - without it the platform renders an unknown element.
-  const usedComps: Record<string, string> = {};
-  for (const tag of ctx.usedComponents) {
-    const target = usingComponents.get(tag);
-    if (target) usedComps[tag] = target;
-  }
-  const compJson = { component: true, ...(Object.keys(usedComps).length ? { usingComponents: usedComps } : {}) };
-  await fs.promises.writeFile(path.join(dir, comp.name + '.json'), JSON.stringify(compJson, null, 2) + '\n', 'utf8');
+  await fs.promises.writeFile(path.join(dir, comp.name + '.json'), JSON.stringify({ component: true }, null, 2) + '\n', 'utf8');
   // A custom component is style-isolated: app.<style> never reaches inside it, so the theme
   // has to be written here too - unscoped, ahead of the component's own rules …
   const compCss = (globalCss ? globalCss + '\n' : '') + resolveCssVars(inlineFonts(scopeCss(comp.style ?? '', comp.scope), root, warnings, comp.file), warnings, comp.file);
@@ -2758,9 +2738,6 @@ async function transformScript(script: string, facts: ScriptFacts, ctx: EmitCont
     // behaviour) is what made every cloud-backed page render empty. A bare
     // package specifier still has no resolver and is warned about.
     .replace(/^\s*import\s+([\s\S]*?)\s+from\s*['"](\.[^'"]*)['"]\s*;?\s*$/gm, (m, what, spec) => {
-      // A .rose component is not a JS module: the mini program references it through the
-      // json usingComponents map …
-      if (/\.rose$/.test(spec)) return '';
       const bind = String(what).trim();
       const req = "require(" + JSON.stringify(spec) + ")";
       const ns = bind.match(/^\*\s+as\s+([A-Za-z_$][\w$]*)$/);

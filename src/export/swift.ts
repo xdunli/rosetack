@@ -32,8 +32,8 @@ import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/i
 import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteParams, substituteIdents, propChangeHandler, callSiteBinds, inputBoundProps, type Node as IrNode, type SlotUsage } from './ir.js';
 import { normalizeHandler as normalizeInlineHandler, inlineHandlerName, refusesEventUse, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, swiftFill, type SvgShape } from './svg-path.js';
-import { bakeRouteStates, rewritePromiseExprs, rewriteThrowNew, renderWarningSection, rewriteMemberReads, rewriteSpreadWrites, rewriteMapperSets, rewriteAutoSetterWrites, rewriteDirectSetValue, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteTernaryTruth, rewriteJoinCalls, rewriteStringMethods, coerceStringConcat, callifyBareReads, collectForms, formFieldKey, isSubmitButton, type FormInfo, persistKeys, customFontFamilies, fontFaces, kvDeclarations, kvCallable, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, rewriteForOf, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
-import { translateExpr, rewriteStringCalls, rewriteToFixedCalls, type ExprDialect, matchArrow } from './expr-ir.js';
+import { bakeRouteStates, rewritePromiseExprs, rewriteThrowNew, renderWarningSection, rewriteMemberReads, rewriteSpreadWrites, rewriteMapperSets, rewriteAutoSetterWrites, rewriteDirectSetValue, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteTernaryTruth, rewriteJoinCalls, rewriteStringMethods, coerceStringConcat, callifyBareReads, collectForms, formFieldKey, isSubmitButton, type FormInfo, persistKeys, customFontFamilies, fontFaces, kvDeclarations, kvCallable, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent } from './state-ops.js';
+import { translateExpr, rewriteStringCalls, rewriteToFixedCalls, type ExprDialect } from './expr-ir.js';
 import { writeDeployScaffold } from './deploy-scaffold.js';
 import { nativeUsage, nativeManifestEntries, rewriteNativeCalls, literalOptions, type NativeCapability } from './native-api.js';
 import {
@@ -248,7 +248,7 @@ export async function emitSwift(opts: EmitSwiftOptions): Promise<{ pages: string
   await fs.promises.writeFile(path.join(appDir, 'Kit', 'RoseKit.swift'), renderKit(opts.apiBase ?? '', content, native, pages.map((p) => p.route), bakeRouteStates(root)), 'utf8');
   await fs.promises.writeFile(path.join(appDir, 'Kit', 'RoseTheme.swift'), renderTheme(styles, fontMap), 'utf8');
   for (const comp of components) {
-    await fs.promises.writeFile(path.join(appDir, 'Components', comp.view + '.swift'), renderComponent(comp, assets, warnings, fontMap, globalCss, components), 'utf8');
+    await fs.promises.writeFile(path.join(appDir, 'Components', comp.view + '.swift'), renderComponent(comp, assets, warnings, fontMap, globalCss), 'utf8');
   }
   for (const page of pages) {
     await fs.promises.writeFile(path.join(appDir, 'Pages', page.view + '.swift'), renderPage(page, components, assets, vectors, warnings, content, fontMap, globalCss), 'utf8');
@@ -2081,8 +2081,6 @@ interface SwiftCtx {
   /** The forms this page declares and the page's exported action. */
   forms: FormInfo[];
   pageAction: string | null;
-  /** The host page's route: a component-owned action posts to it. */
-  hostRoute?: string;
   /** Inline handlers registered for this page: code -> generated method name. */
   inline: Map<string, string>;
   /** The generated methods themselves, appended to the page's handler block. */
@@ -2180,7 +2178,6 @@ function renderPage(
     componentProps: new Set(),
     forms: collectForms(page.nodes),
     pageAction: pageAction,
-    hostRoute: page.route,
     inline: new Map(),
     inlineBodies: [],
     // R256: state name -> its Swift field type, for the ternary-truth pass.
@@ -3049,10 +3046,10 @@ function emitElementStyled(
     const pad = '        '.repeat(ctx.depth);
     const argPad = '        '.repeat(ctx.depth + 1);
     if (!slotArgs.length) {
-      emit(`${comp.view}(${[args, ...bindArgs, ctx.hostRoute ? `route: "${ctx.hostRoute}"` : ''].filter(Boolean).join(', ')})`, ctx);
+      emit(`${comp.view}(${[args, ...bindArgs].filter(Boolean).join(', ')})`, ctx);
       return;
     }
-    const all = [args, ...bindArgs, ...slotArgs, ctx.hostRoute ? `route: "${ctx.hostRoute}"` : ''].filter(Boolean).join(',\n').split('\n').map((l) => argPad + l).join('\n');
+    const all = [args, ...bindArgs, ...slotArgs].filter(Boolean).join(',\n').split('\n').map((l) => argPad + l).join('\n');
     emit(`${comp.view}(\n${all}\n${pad})`, ctx);
     return;
   }
@@ -3290,7 +3287,7 @@ function emitElementStyled(
     const click = node.attrs.find((a) => a.name === 'on:click' || a.name === 'on:submit');
     let action = click && click.value.kind === 'expr' ? handlerCall(click.value.code.trim(), ctx) : '';
     // A submit button in a form with no handler posts to the page's action.
-    if (!click && isSubmitButton(node) && ctx.pageAction) action = `Task { await ${ctx.pageAction}() }`;
+    if (!click && isSubmitButton(node) && ctx.pageAction) action = `${ctx.pageAction}()`;
     const label = textOf(node.children, ctx) || '""';
     // disabled - static or bound - greys the control and stops the action.
     const disabledAttr = node.attrs.find((a) => a.name === 'disabled');
@@ -3497,9 +3494,7 @@ function swiftScalarCalls(code: string): string {
   return rewriteToFixedCalls(
     rewriteStringCalls(code, (arg) => `roseText(${arg})`)
       .replace(/\bMath\.(round|floor|ceil)\s*\(/g, (_m, name: string) => `${name === 'round' ? 'roseRound' : name === 'floor' ? 'roseFloor' : 'roseCeil'}(`)
-      .replace(/\bMath\.(max|min|abs)\s*\(/g, (_m, name: string) => `Swift.${name}(`)
-      .replace(/\bNumber\s*\(/g, 'roseNum(')
-      .replace(/\bparseInt\s*\(/g, 'roseNum('),
+      .replace(/\bMath\.(max|min|abs)\s*\(/g, (_m, name: string) => `Swift.${name}(`),
     (recv, d) => `roseFixed(${recv}, ${d})`,
   );
 }
@@ -3966,10 +3961,6 @@ function rewriteFamilyAutoSetters(body: string, setterFor: (setter: string) => s
 
 /** R478: a handler body goes through the same keyword rename as an expression. */
 function translateBody(body: string, file: string, stateNames: string[], knownBinds: Set<string>, warnings: string[]): string {
-  // A JS `for (const x of xs)` is Swift's `for x in xs`.
-  body = rewriteForOf(body, (name, list) => `for ${name} in ${list}`);
-  body = rewriteSetDedupe(body, (l) => `roseDistinct(${l})`);
-  body = rewriteInCheck(body, (key, obj) => `roseHas(${obj}, "${key}")`);
   return swRename(translateBodyRaw(body, file, stateNames, knownBinds, warnings));
 }
 
@@ -4010,36 +4001,6 @@ function translateBodyRaw(body: string, file: string, stateNames: string[], know
   body2 = rewriteDirectSetValue(body2, (key, expr) => {
     const out = translateExpr(expr, SWIFT_EXPR, new Set());
     return out === null ? null : `${key} = ${out}`;
-  });
-
-  body2 = rewriteLocalArrow(body2, (name, params, b) => {
-    const kw = /^(?:as|break|case|catch|class|continue|default|defer|do|else|enum|extension|fallthrough|for|func|guard|if|import|in|is|let|nil|repeat|return|self|super|switch|throw|throws|try|var|where|while)$/;
-    const safe = kw.test(name) ? `${name}_` : name;
-    const { names, body: bb } = spellArrowParams(params, b, kw, (x) => `roseNumber(${x})`, (x) => `roseText(${x})`);
-    return [`let ${safe} = { (${names.join(', ')}: Any?) in ${bb} }`, safe];
-  });
-  body2 = rewriteCollectionChain(body2, (method, recv, args) => {
-    const mapBody = (arrow: { params: string[]; body: string }): string =>
-      arrow.body.replace(new RegExp(`\\b${arrow.params[0]}\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\b(?!\\s*\\()`, 'g'), (_m: string, k: string) => `roseGet(${arrow.params[0]}, "${k}")`);
-    if (method === 'map' || method === 'filter') {
-      const arrow = matchArrow(args[0] ?? '');
-      if (!arrow || !arrow.params.length) return null;
-      const b = mapBody(arrow);
-      return method === 'map' ? `roseMap(${recv}, { ${arrow.params[0]} in ${b} })` : `roseFilter(${recv}, { ${arrow.params[0]} in ${b} })`;
-    }
-    if (method === 'reduce') {
-      const arrow = matchArrow(args[0] ?? '');
-      if (!arrow || arrow.params.length !== 2) return null;
-      const seed = args[1]?.trim();
-      let b = arrow.body.trim();
-      const sum = new RegExp(`^${arrow.params[0]}\\s*\\+\\s*${arrow.params[1]}$`).exec(b);
-      if (sum) b = `roseNumber(${arrow.params[0]}) + roseNumber(${arrow.params[1]})`;
-      return seed !== undefined
-        ? `roseReduce(${recv}, ${seed}, { ${arrow.params[0]}, ${arrow.params[1]} in ${b} })`
-        : `roseReduce(${recv}, { ${arrow.params[0]}, ${arrow.params[1]} in ${b} })`;
-    }
-    if (method === 'join') return `roseJoin(${recv}, ${args[0] ?? '","'})`;
-    return null;
   });
   // R291b: the AUTO-SETTER form of that write - `setNums(nums().filter(...))`. The compiler
   // mints `setNums` for every `let nums = $state(...)` …
@@ -4132,16 +4093,14 @@ function componentProps(script: string | null): Array<{ name: string; init: stri
     .map((m) => ({ name: m[1], init: m[2].trim() }));
 }
 
-function renderComponent(comp: { name: string; view: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, assets: Map<string, string>, warnings: string[], fontMap: Map<string, string>, globalCss: string = '', components: Array<{ name: string; view: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }> = []): string {
+function renderComponent(comp: { name: string; view: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, assets: Map<string, string>, warnings: string[], fontMap: Map<string, string>, globalCss: string = ''): string {
   const props = [...(comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
-  // The component's exported async functions are server actions (see the twins below).
-  const compActionNames = (() => { try { return extractExports(comp.script ?? '').actions.map((a) => a.name); } catch { return []; } })();
   const ctx: SwiftCtx = {
     warnings,
     file: comp.view,
     stateNames: new Set(props),
     mapBinds: new Set(),
-    components,
+    components: [],
     lines: [],
     depth: 3,
     sheet: parseStylesheet([globalCss, comp.style, SHELL_STYLES].filter((s) => s && s.trim()).join('\n')),
@@ -4156,20 +4115,13 @@ function renderComponent(comp: { name: string; view: string; nodes: IrNode[]; sc
     inline: new Map(),
     inlineBodies: [],
     deferred: [],
-    forms: collectForms(comp.nodes),
-    pageAction: compActionNames[0] ?? null,
+    forms: [],
+    pageAction: null,
     cssExtras: swiftCssExtras([globalCss, comp.style].filter((s) => s && s.trim()).join('\n'), warnings),
   };
   emitNodes(comp.nodes, ctx);
   const defaults = new Map(componentProps(comp.script).map((p) => [p.name, swiftLiteral(p.init)]));
   let fields = props.map((p) => `    var ${p}: Any? = ${defaults.get(p) ?? 'nil'}`).join('\n');
-  // A form field that names no state is still a real, editable field: it
-  // becomes an @State the TextField binds and the action twin posts.
-  const fieldStates = collectForms(comp.nodes)
-    .flatMap((f) => f.fields)
-    .filter((fl) => !props.includes(fl))
-    .map((fl) => `    @State private var ${swName(fl)}: String = ""`);
-  if (fieldStates.length) fields += (fields ? '\n' : '') + fieldStates.join('\n');
   // Two-way props: the inputs that render a prop get an implicit change closure.
   const twoWay = inputBoundProps(comp.nodes, props);
   for (const p of twoWay) fields += `\n    var ${propChangeHandler(p)}: (Any?) -> Void = { _ in }`;
@@ -4180,24 +4132,10 @@ function renderComponent(comp: { name: string; view: string; nodes: IrNode[]; sc
     fields += `\n    var slot${s.name.charAt(0).toUpperCase()}${s.name.slice(1)}: (_ props: [String: Any]) -> AnyView = { _ in AnyView(EmptyView()) }`;
   }
   const inlineDefs = ctx.inlineBodies.length ? '\n\n' + ctx.inlineBodies.join('\n\n') : '';
-  // A server action's body is server-only code (it reads FormData and module state the
-  // client does not carry): the twin POSTs through the kit's roseAction and seeds none.
-  const compFormFields = collectForms(comp.nodes).flatMap((f) => f.fields);
-  const compFns = compActionNames.map((name) => {
-    const fieldPayload = compFormFields.map((fl) => '"' + fl + '": ' + swName(fl)).join(', ');
-    return '    private func ' + swName(name) + '() async {\n'
-      + '        let (patch, wall) = await roseAction(route, "' + name + '"' + (fieldPayload ? ', [' + fieldPayload + ']' : '') + ')\n'
-      + '        if wall != nil { return }\n'
-      + '        guard !patch.isEmpty else { return }\n'
-      + '        _ = patch\n'
-      + '    }';
-  }).join('\n');
   return `import SwiftUI
 import AVKit
 
 struct ${comp.view}: View {
-    // The host page's route: a component-owned action posts to it.
-    var route: String = ""
 ${fields}
 
     var body: some View {
@@ -4206,7 +4144,7 @@ ${ctx.lines.join('\n')}
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
-${inlineDefs}${compFns ? '\n' + compFns : ''}
+${inlineDefs}
 }
 `;
 }

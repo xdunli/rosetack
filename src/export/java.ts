@@ -28,9 +28,9 @@ import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlo
 import { elementStyleBinding, warnLegacyDrops, parseStylesheet, cascadeFor, mergeModels, isEmptyModel, sanitizeFor, parseColor, parseLen, declarationsOf, splitValues, type ElementStyleBinding, type StyleSheet, type StyleModel, type StyleSubject } from './style-engine.js';
 import { normalizeHandler as normalizeInlineHandler, refusesEventUse, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, opsToPathData, type SvgOp, type SvgShape } from './svg-path.js';
-import { bakeRouteStates, chunkLiteral, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, rewriteStringMethods, rewriteForOf } from './state-ops.js';
+import { bakeRouteStates, chunkLiteral, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, rewriteStringMethods } from './state-ops.js';
 import { translateExpr, rewriteToFixedCalls, matchArrow, type ExprDialect } from './expr-ir.js';
-import { rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
+import { rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls } from './state-ops.js';
 import { rewriteNativeCalls, literalOptions, nativeUsage, type NativeCapability } from './native-api.js';
 
 export interface EmitJavaOptions {
@@ -171,7 +171,7 @@ export async function emitJava(opts: EmitJavaOptions): Promise<{ pages: string[]
   await fs.promises.writeFile(path.join(srcRoot, 'RoseApp.java'), renderApp(pages, [...new Set(pages.flatMap((p) => persistKeys(p.script ?? '')))], app), 'utf8');
   await fs.promises.writeFile(path.join(srcRoot, 'Main.java'), renderMain(), 'utf8');
   for (const comp of components) {
-    await fs.promises.writeFile(path.join(srcRoot, 'components', comp.cls + 'View.java'), renderComponent(comp, styles, warnings, sheets.get(comp.cls) ?? parseStylesheet(''), components), 'utf8');
+    await fs.promises.writeFile(path.join(srcRoot, 'components', comp.cls + 'View.java'), renderComponent(comp, styles, warnings, sheets.get(comp.cls) ?? parseStylesheet('')), 'utf8');
   }
   for (const page of pages) {
     await fs.promises.writeFile(path.join(srcRoot, 'pages', page.cls + 'Page.java'), renderPage(page, components, styles, warnings, content, sheets.get(page.cls) ?? parseStylesheet('')), 'utf8');
@@ -3368,9 +3368,6 @@ function javaLiteral(init: string): string {
   // spelling, which rewriteInitializer applies as its step 0b.
   out = out.replace(/\$(?:store|kv|cookies|actionError|actionPending|sessionCookie)\s*\([^)]*\)(?:\s*\.\s*[A-Za-z_$][\w$]*)?/g, 'null');
   out = out.replace(/\$t\s*\(\s*(['"])([^'"]*)\1[^)]*\)/g, '"$2"');
-  out = out.replace(/\bNumber\s*\(/g, 'RoseTheme.number(');
-  out = out.replace(/\bparseInt\s*\(/g, 'RoseTheme.number(');
-  out = out.replace(/\bString\s*\(/g, 'RoseTheme.str(');
   // R177: a state initializer is a fourth code path with its own translator, so "a ?? b"
   // and "n === 2" no longer survive verbatim into Java.
   out = rewriteInitializer(out, {
@@ -4274,8 +4271,6 @@ function javaScalarCalls(code: string): string {
     code
       .replace(/\bMath\.round\s*\(/g, '(int)Math.round(')
       .replace(/\bMath\.floor\s*\(/g, '(int)Math.floor(')
-      .replace(/\bparseInt\s*\(/g, 'RoseTheme.number(')
-      .replace(/\bparseFloat\s*\(/g, 'RoseTheme.number(')
       .replace(/\bMath\.ceil\s*\(/g, '(int)Math.ceil('),
     (recv, d) => `RoseTheme.fixed(${recv}, ${d})`,
   );
@@ -4811,10 +4806,6 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
     file,
     warn: (m) => warnings.push(`java: ${m}`),
   }).code.replace(/\broseNative\((['"][^'"]*['"]), \{\}\)/g, 'roseNative($1, RoseKit.nativeOpts())');
-  // A JS `for (const x of xs)` is a Java for-each over the kit list.
-  body2 = rewriteForOf(body2, (name, list) => `for (var ${name} : ${list})`);
-  body2 = rewriteSetDedupe(body2, (l) => `RoseTheme.distinct(${l})`);
-  body2 = rewriteInCheck(body2, (key, obj) => `RoseTheme.containsKey(${obj}, "${key}")`);
   // A mapper setter ($setState('k', p => EXPR)) is translated before anything else: the
   // target's own state pass then never sees the JS arrow.
   {
@@ -4849,51 +4840,14 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
     const out = translateExpr(expr, { ...JAVA_EXPR, read: (n) => `app.v("${n}")` }, new Set());
     return out === null ? null : `app.set("${key}", ${out})`;
   });
-  body2 = rewriteLocalArrow(body2, (name, params, b) => {
-    const kw = /^(?:abstract|assert|boolean|break|byte|case|catch|char|class|const|continue|default|do|double|else|enum|extends|final|finally|float|for|goto|if|implements|import|instanceof|int|interface|long|native|new|package|private|protected|public|return|short|static|strictfp|super|switch|synchronized|this|throw|throws|transient|try|void|volatile|while)$/;
-    const safe = kw.test(name) ? `${name}_` : name;
-    const { names, body: bb } = spellArrowParams(params, b, kw, (x) => `RoseTheme.number(${x})`, (x) => `RoseTheme.str(${x})`);
-    const fnType = names.length === 1
-      ? 'java.util.function.Function<Object, Object>'
-      : 'java.util.function.BiFunction<Object, Object, Object>';
-    return [`${fnType} ${safe} = ${names.join(', ')} -> ${bb};`, safe];
-  });
-  // The call sites: `name(x)` -> `name.apply(x)` (BiFunction keeps `.apply` too).
-  for (const arrowName of [...body2.matchAll(/(?:Function|BiFunction)<[^>]+>\s+([A-Za-z_$][\w$]*)\s*=/g)].map((mm) => mm[1])) {
-    body2 = body2.replace(new RegExp(`\\b${arrowName}\\s*\\((?!\\))`, 'g'), `${arrowName}.apply(`);
-  }
-  body2 = rewriteCollectionChain(body2, (method, recv, args) => {
+  // R291: `.join(s)` / `.split(s)` / `.indexOf(x)` / `.every((x) => ...)` /
+  // `.startsWith(p)` / `.endsWith(s)` / `.toUpperCase()` / `.toLowerCase()`, BEFORE the
+  // refusal below …
+  body2 = rewriteStringOps(body2, (method, recv, args) => {
     switch (method) {
       case 'join': return `RoseTheme.join(${recv}, ${args[0] ?? '","'})`;
-
       case 'split': return `RoseTheme.split(${recv}, ${args[0] ?? '","'})`;
       case 'indexOf': return `RoseTheme.indexOf(${recv}, ${args[0] ?? '""'})`;
-      // A list transform over a state list of maps: the lambda parameter is a Map …
-      case 'map': {
-        const arrow = matchArrow(args[0] ?? '');
-        if (!arrow || !arrow.params.length) return null;
-        const b = arrow.body.replace(new RegExp(`\\b${arrow.params[0]}\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\b(?!\\s*\\()`, 'g'), (_m: string, k: string) => `RoseTheme.get(${arrow.params[0]}, "${k}")`);
-        return `RoseTheme.mapList(${recv}, ${arrow.params[0]} -> ${b})`;
-      }
-      case 'filter': {
-        const arrow = matchArrow(args[0] ?? '');
-        if (!arrow || !arrow.params.length) return null;
-        const b = arrow.body.replace(new RegExp(`\\b${arrow.params[0]}\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\b(?!\\s*\\()`, 'g'), (_m: string, k: string) => `RoseTheme.get(${arrow.params[0]}, "${k}")`);
-        return `RoseTheme.filterList(${recv}, ${arrow.params[0]} -> ${b})`;
-      }
-      case 'reduce': {
-        const arrow = matchArrow(args[0] ?? '');
-        if (!arrow || arrow.params.length !== 2) return null;
-        const seed = args[1]?.trim();
-        let b = arrow.body.trim();
-        const sum = new RegExp(`^${arrow.params[0]}\\s*\\+\\s*${arrow.params[1]}$`).exec(b);
-        // `a + b` over two Object params does not compile: the numeric seed
-        // shape (the sum) coerces both sides.
-        if (sum) b = `RoseTheme.number(${arrow.params[0]}) + RoseTheme.number(${arrow.params[1]})`;
-        return seed !== undefined
-          ? `RoseTheme.reduceList(${recv}, ${seed}, (${arrow.params[0]}, ${arrow.params[1]}) -> ${b})`
-          : `RoseTheme.reduceList(${recv}, (${arrow.params[0]}, ${arrow.params[1]}) -> ${b})`;
-      }
       case 'every': {
         const arrow = matchArrow(args[0] ?? '');
         if (!arrow || !arrow.params.length) return null;
@@ -4973,79 +4927,6 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
   out = rewriteStringTruth(out, (name) => `!${name}.isEmpty()`);
   // `e.key || ''` is JS truthiness; Java has no truthy String either.
   out = rewriteOrFallback(out, (operand) => `!RoseTheme.text(${operand}).isEmpty()`, () => true);
-  // A JS template literal is a Java concatenation: `${x}` interpolates through
-  // the kit (the value may be any state read), the literal halves stay quoted.
-  for (let guard = 0; guard < 16; guard++) {
-    const at = out.indexOf('`');
-    if (at < 0) break;
-    const end = out.indexOf('`', at + 1);
-    if (end < 0) break;
-    const inner = out.slice(at + 1, end);
-    const pieces: string[] = [];
-    let buf = '';
-    for (let i = 0; i < inner.length; i++) {
-      const ch = inner[i];
-      if (ch === '$' && inner[i + 1] === '{') {
-        let depth = 1;
-        let j = i + 2;
-        while (j < inner.length && depth > 0) {
-          if (inner[j] === '{') depth++;
-          else if (inner[j] === '}') depth--;
-          j++;
-        }
-        const expr = inner.slice(i + 2, j - 1);
-        if (buf) { pieces.push(JSON.stringify(buf)); buf = ''; }
-        pieces.push(`RoseTheme.str(${expr})`);
-        i = j - 1;
-        continue;
-      }
-      if (ch === '\\' && i + 1 < inner.length) { buf += inner[i + 1]; i++; continue; }
-      buf += ch;
-    }
-    if (buf) pieces.push(JSON.stringify(buf));
-    const spelled = pieces.length === 0 ? '""' : pieces.length === 1 ? pieces[0] : `(${pieces.join(' + ')})`;
-    out = out.slice(0, at) + spelled + out.slice(end + 1);
-  }
-  // Java insists on the exception's type in a catch clause.
-  out = out.replace(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/g, 'catch (Exception $1)');
-  // A local object literal (`var o = { a: 1 }`) is the kit's map: the literal and
-  // every member write/read on it ride RoseTheme.obj/put/get.
-  const objLocals = new Set<string>();
-  for (let guard = 0; guard < 32; guard++) {
-    const m = /\b(?:const|let|var|final var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:\{|RoseTheme\.assign\(|RoseTheme\.obj\(|Object\s*\.\s*assign\s*\()/.exec(out);
-    if (!m) break;
-    // A kit-call/assign shape only REGISTERS the local: there is no `{ ... }`
-    // to spell, and the open paren is a call, not a literal.
-    if (!/\{\s*$/.test(m[0])) { objLocals.add(m[1]); continue; }
-    const open = m.index + m[0].length - 1;
-    let depth = 0;
-    let close = -1;
-    for (let i = open; i < out.length; i++) {
-      if (out[i] === '{') depth++;
-      else if (out[i] === '}' && --depth === 0) { close = i; break; }
-    }
-    if (close < 0) break;
-    const pairs = out.slice(open + 1, close).split(',').map((part) => part.trim()).filter(Boolean).map((part) => {
-      const colon = part.indexOf(':');
-      if (colon < 0) return null;
-      const key = part.slice(0, colon).trim().replace(/^['"]|['"]$/g, '');
-      return `"${key}", ${part.slice(colon + 1).trim()}`;
-    }).filter((x): x is string => !!x);
-    out = out.slice(0, m.index) + `var ${m[1]} = RoseTheme.obj(${pairs.join(', ')})` + out.slice(close + 1);
-    objLocals.add(m[1]);
-  }
-  if (objLocals.size) {
-    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*([^;\n]+)/g, (whole, obj: string, key: string, rhs: string) => (objLocals.has(obj) ? `RoseTheme.put(${obj}, "${key}", ${rhs.trim()})` : whole));
-    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\b(?!\s*\()/g, (whole, obj: string, key: string) => (objLocals.has(obj) ? `RoseTheme.get(${obj}, "${key}")` : whole));
-  }
-  // A leftover `??` is Java's ternary - but only for a value that CAN be null. A state
-  // field typed long/int/double/boolean answers a primitive: the kit's reader never returns …
-  out = rewriteNullish(out, (left, right) => {
-    // A primitive left can never be null: the state read spells through the kit's
-    // integer/bool/list helpers (and `.size()`), all of which answer a value …
-    if (/\bRoseTheme\.(?:integer|bool)\s*\(|\.size\(\)/.test(left) || /^RoseTheme\.list\(/.test(left)) return left;
-    return `(${left} != null ? ${left} : ${right})`;
-  });
   const statements = out.split('\n').map((l) => l.trim()).filter(Boolean);
   if (!statements.length) return '        // rosetack: an empty handler.';
   return statements.map((l) => '        ' + l).join('\n');
@@ -5100,7 +4981,7 @@ function componentProps(script: string | null): Array<{ name: string; init: stri
     .map((m) => ({ name: m[1], init: m[2].trim() }));
 }
 
-function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: Map<string, JavaStyle>, warnings: string[], sheet: StyleSheet, components: Array<{ name: string; cls: string; nodes: IrNode[]; script: string | null; style?: string; slots: SlotUsage }> = []): string {
+function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: Map<string, JavaStyle>, warnings: string[], sheet: StyleSheet): string {
   const props = [...(comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
   const ctx: JavaCtx = {
     warnings,
@@ -5109,7 +4990,7 @@ function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; scr
     componentProps: new Set(props),
     stateTypes: new Map(props.map((p) => [p, 'Object'])),
     mapBinds: new Set(),
-    components,
+    components: [],
     lines: [],
     depth: 1,
     styles,

@@ -27,7 +27,7 @@ import { elementStyleBinding, warnLegacyDrops, parseStylesheet, cascadeFor, merg
 import { normalizeHandler as normalizeInlineHandler, refusesEventUse, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, opsToPathData, qtFill, type SvgOp, type SvgShape } from './svg-path.js';
 import { literalOptions, nativeUsage, rewriteNativeCalls, type NativeCapability } from './native-api.js';
-import { bakeRouteStates, chunkLiteral, literalChunkSize, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteLength, rewriteJoinCalls, coerceStringConcat, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, rewriteStringMethods, rewriteForOf, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, callifyBareReads } from './state-ops.js';
+import { bakeRouteStates, chunkLiteral, literalChunkSize, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteLength, rewriteJoinCalls, coerceStringConcat, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, rewriteStringMethods, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, callifyBareReads } from './state-ops.js';
 import { translateExpr, type ExprDialect } from './expr-ir.js';
 import { rewriteMapperSets, rewriteDirectSetValue } from './state-ops.js';
 
@@ -162,7 +162,7 @@ export async function emitCpp(opts: EmitCppOptions): Promise<{ pages: string[]; 
   await fs.promises.writeFile(path.join(out, 'src', 'main.cpp'), renderMain([...new Set(pages.flatMap((p) => persistKeys(p.script ?? '')))]), 'utf8');
   await fs.promises.writeFile(path.join(out, 'CMakeLists.txt'), renderCMake(pages, components, hasMedia), 'utf8');
   for (const comp of components) {
-    await fs.promises.writeFile(path.join(out, 'src', 'components', comp.cls + 'View.cpp'), renderComponent(comp, styles, warnings, sheetFor(comp.style ?? '', globalCss), components), 'utf8');
+    await fs.promises.writeFile(path.join(out, 'src', 'components', comp.cls + 'View.cpp'), renderComponent(comp, styles, warnings, sheetFor(comp.style ?? '', globalCss)), 'utf8');
   }
   for (const page of pages) {
     await fs.promises.writeFile(path.join(out, 'src', 'pages', page.cls + 'Page.cpp'), renderPage(page, components, styles, warnings, content, sheetFor(page.style ?? '', globalCss)), 'utf8');
@@ -3628,9 +3628,6 @@ function cppExpr(code: string, ctx: CppCtx): string {
   // A content read can also appear inline in a template (`{@html ...get(...)}`),
   // not just as a module const - the rewrite has to reach both.
   let out = rewriteContentReads(code.trim(), 'roseContentList', 'roseContentGet', 'RoseValue()');
-  // JS Math.* is <cmath>'s std:: family (same names), the same spelling the
-  // handler-body pass uses.
-  out = out.replace(/\bMath\.(round|floor|ceil|abs|max|min|pow|sqrt)\s*\(/g, 'std::$1(');
   // R276: the four R273 constructs translate BEFORE the $-name rewrite and the state-getter
   // unwrap - a template literal's interpolation would be mangled and would never fire.
   if (/`/.test(out) || /\?\./.test(out) || /\?\?/.test(out) || /\[\s*(?:'[^']*'|[A-Za-z0-9_.]+)\s*\]/.test(out) || /\.(?:map|filter|reduce|find|some|every|slice|concat|join|split|indexOf|startsWith|endsWith|toUpperCase|toLowerCase)\s*\(/.test(out)) {
@@ -4122,13 +4119,7 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
     file,
     warn: (m) => warnings.push(`cpp: ${m}`),
   }).code;
-  // A JS `for (const x of xs)` is a C++ range-for over the kit list.
-  body2 = rewriteForOf(body2, (name, list) => `for (auto ${name} : ${list})`);
-  // JS Math.* is <cmath>'s std:: family, same names, same order of arguments -
-  // only the namespace differs (the java emitter needs casts where these do not).
-  body2 = body2.replace(/\bMath\.(round|floor|ceil|abs|max|min|pow|sqrt)\s*\(/g, 'std::$1(');
-  body2 = rewriteNullish(body2, (left, right) => `(rose_is_null(${left}) ? ${right} : ${left})`);
-
+  // A mapper setter ($setState('k', p => EXPR)) is translated before anything else: the
   // target's own state pass then never sees the JS arrow.
   {
     let n = 0;
@@ -4235,7 +4226,7 @@ function componentProps(script: string | null): Array<{ name: string; init: stri
     .map((m) => ({ name: m[1], init: m[2].trim() }));
 }
 
-function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: Map<string, CppStyle>, warnings: string[], sheet: StyleSheet, components: Array<{ name: string; cls: string; nodes: IrNode[]; script: string | null; style?: string; slots: SlotUsage }> = []): string {
+function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: Map<string, CppStyle>, warnings: string[], sheet: StyleSheet): string {
   const props = [...(comp.script ?? '').matchAll(/export\s+let\s+([A-Za-z_$][\w$]*)/g)].map((m) => m[1]);
   const ctx: CppCtx = {
     warnings,
@@ -4245,7 +4236,7 @@ function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; scr
     scope: comp.cls,
     stateTypes: new Map(props.map((p) => [p, 'RoseValue'])),
     mapBinds: new Set(),
-    components,
+    components: [],
     lines: [],
     depth: 1,
     sheet,

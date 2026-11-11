@@ -23,7 +23,6 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import { transformSync } from 'esbuild';
 import { extractAppLifecycle } from './miniprogram.js';
 import { SHELL_STYLES } from '../cli/shell.js';
@@ -222,22 +221,6 @@ export async function emitAndroid(opts: EmitAndroidOptions): Promise<{ pages: st
   const media = await copyMedia(root, drawable, pages.map((p) => p.nodes), warnings);
   androidMedia = media;
   await fs.promises.writeFile(path.join(drawable, 'ic_launcher.png'), appIcon(root, 'android', warnings));
-  // The adaptive icon (API 26+): the launcher masks a foreground layer over a background
-  // layer, so the same picture gets the system's shape - a circle, a squircle …
-  const mipmap = path.join(out, 'app', 'src', 'main', 'res', 'mipmap-anydpi-v26');
-  await fs.promises.mkdir(mipmap, { recursive: true });
-  await fs.promises.writeFile(path.join(mipmap, 'ic_launcher.xml'), `<?xml version="1.0" encoding="utf-8"?>
-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-    <background android:drawable="@color/ic_launcher_background" />
-    <foreground android:drawable="@drawable/ic_launcher_foreground" />
-</adaptive-icon>
-`, 'utf8');
-  await fs.promises.writeFile(path.join(drawable, 'ic_launcher_foreground.png'), appIcon(root, 'android', warnings));
-  // The legacy icon (API 25 and older, which cannot mask anything): the same picture, in
-  // the mipmap folder the launcher looks in. One source-sized PNG
-  const mipmapHdpi = path.join(out, 'app', 'src', 'main', 'res', 'mipmap-hdpi');
-  await fs.promises.mkdir(mipmapHdpi, { recursive: true });
-  await fs.promises.writeFile(path.join(mipmapHdpi, 'ic_launcher.png'), appIcon(root, 'android', warnings));
   // Styles: every page compiles its own <style> block under its own scope - two pages may
   // both define .rcard (the demo does) …
   const styles = new Map<string, StyleModel>();
@@ -277,7 +260,7 @@ export async function emitAndroid(opts: EmitAndroidOptions): Promise<{ pages: st
   // the composable recomposes …
   await fs.promises.writeFile(path.join(javaRoot, 'kit', 'RoseTheme.kt'), renderRoseTheme(styles, fontMap), 'utf8');
   for (const comp of components) {
-    await fs.promises.writeFile(path.join(javaRoot, 'components', comp.cls + '.kt'), renderComponent(comp, styles, media, fontMap, warnings, globalCss, components), 'utf8');
+    await fs.promises.writeFile(path.join(javaRoot, 'components', comp.cls + '.kt'), renderComponent(comp, styles, media, fontMap, warnings, globalCss), 'utf8');
   }
   for (const page of pages) {
     await fs.promises.writeFile(path.join(javaRoot, 'pages', page.cls + 'Page.kt'), renderPage(page, components, styles, media, fontMap, warnings, content, globalCss), 'utf8');
@@ -405,7 +388,7 @@ ${native.includes('scan-code') ? `    // The scan-code await bridge (AGENTS.md �
 ${nativeManifestEntries('android', native).map((perm) => `    <uses-permission android:name="${perm}" />`).join('\n')}
     <application
         android:allowBackup="true"
-        android:icon="@mipmap/ic_launcher"
+        android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.rosetack">
@@ -441,13 +424,6 @@ ${app.scheme ? `            <!-- Deep links: ${app.scheme}://blog/7 opens the ap
   const bgHex = shortHex
     ? (shortHex[1].length === 3 ? '#' + shortHex[1].split('').map((c) => c + c).join('') : shortHex[0])
     : '#ffffff';
-  // The adaptive icon's background layer is the same body colour - the icon
-  // and the launch frame are one look.
-  await fs.promises.writeFile(path.join(out, 'app', 'src', 'main', 'res', 'values', 'colors.xml'), `<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <color name="ic_launcher_background">${bgHex}</color>
-</resources>
-`, 'utf8');
   const rgb = [1, 3, 5].map((i) => parseInt(bgHex.slice(i, i + 2), 16));
   const dark = (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]) / 255 < 0.5;
   await fs.promises.writeFile(path.join(out, 'app', 'src', 'main', 'res', 'values', 'themes.xml'), `<?xml version="1.0" encoding="utf-8"?>
@@ -460,91 +436,6 @@ ${app.scheme ? `            <!-- Deep links: ${app.scheme}://blog/7 opens the ap
   await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, app.scheme), 'utf8');
   await writeDeployScaffold('android', out, warnings);
 
-  // the kit files are regenerated on every export, and a project whose UI never calls them
-  // carries dead code forever.
-  const ktFiles = [
-    ...pages.map((p) => path.join(javaRoot, 'pages', p.cls + 'Page.kt')),
-    ...components.map((c) => path.join(javaRoot, 'components', c.cls + '.kt')),
-  ].filter((f) => fs.existsSync(f));
-  // an export that reports "0 errors" while the Kotlin does not parse costs the user a full
-  // IDE round-trip to discover.
-  let syntaxOk: number | null = null;
-  const jars = kotlinGateJars();
-  if (!jars) {
-    warnings.push('android: syntax check skipped - no Kotlin compiler jar found (set ROSETACK_KOTLIN_HOME)');
-  } else {
-    const { execFileSync } = await import('node:child_process');
-    const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', 'java') : 'java';
-    let javaOk = false;
-    try {
-      const v = execFileSync(java, ['-version'], { stdio: 'pipe', timeout: 30_000 }) as unknown as { stderr?: Buffer };
-      javaOk = !/unable to locate|could not find|no such file/i.test((v?.stderr ?? '').toString());
-    } catch {
-      javaOk = false;
-    }
-    if (!javaOk) {
-      warnings.push('android: syntax check skipped - no usable Java runtime (set JAVA_HOME)');
-    } else {
-      const dest = path.join(out, '.rosetack-syntax');
-      try {
-        execFileSync(java, ['-cp', [jars.compiler, jars.stdlib, jars.trove].filter(Boolean).join(path.delimiter), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler', '-no-stdlib', '-cp', jars.stdlib, '-d', dest, '-nowarn', ...ktFiles], { stdio: 'pipe', timeout: 180_000 });
-        fs.rmSync(dest, { recursive: true, force: true });
-        syntaxOk = ktFiles.length;
-      } catch (e: unknown) {
-        fs.rmSync(dest, { recursive: true, force: true });
-        const err = e as { stdout?: Buffer; stderr?: Buffer; message?: string; status?: number | null; signal?: string };
-        const out2 = (err.stdout?.toString() ?? '') + (err.stderr?.toString() ?? '');
-        // Semantic failures (unresolved references to Compose symbols, overload ambiguity)
-        // need the full gradle classpath - they are not what this gate checks.
-        const semantic = /unresolved reference|cannot access|overload|type mismatch|inferred type|none of the following|not enough|too many|modifier|conflicting|initializer|required|visibility|named argument|compile-time constant|variable expected|suspend function|must be|no value passed/i;
-        const syntaxErrors = out2.split('\n').filter((l) => /error:/.test(l) && /unexpected tokens|Expecting|Unexpected token/i.test(l) && !semantic.test(l));
-        // One count per FILE: a single broken file trips the parser many times.
-        const failed = new Set<string>();
-        for (const line of syntaxErrors) {
-          const m = /([A-Za-z0-9_]+\.kt)[:(]/.exec(line);
-          if (m) failed.add(m[1]);
-        }
-        if (syntaxErrors.length) {
-          syntaxOk = Math.max(0, ktFiles.length - (failed.size || 1));
-          // The first parser error of each file, so a broken component is named
-          // instead of every line blaming the first page.
-          const named = new Set<string>();
-          for (const line of syntaxErrors) {
-            const m = /([A-Za-z0-9_]+\.kt)[:(]/.exec(line);
-            const name = m ? m[1] : 'the emitted Kotlin';
-            if (named.has(name)) continue;
-            named.add(name);
-            warnings.push(`android: the Kotlin syntax gate FAILED - ${name}: ${line.trim()}`);
-          }
-          if (!syntaxOk) warnings.push(`android: none of the ${ktFiles.length} emitted Kotlin files parse - the generated code is not a program`);
-        } else if (/error:/.test(out2)) {
-          // Semantic failures only (unresolved Compose symbols without the
-          // gradle classpath): every file parses, and gradle answers the rest.
-          syntaxOk = ktFiles.length;
-        } else {
-          // The compiler never got to the files (no JDK behind the launcher, a
-          // missing jar): a silent pass here would be a false green.
-          const why = (out2.trim().split('\n')[0] || err.message || '').slice(0, 160);
-          warnings.push(`android: syntax check skipped - the Kotlin compiler did not run${why ? ` (${why})` : ''}`);
-        }
-      }
-    }
-  }
-  if (syntaxOk !== null) warnings.push(`android: syntax check - ${syntaxOk}/${ktFiles.length} Kotlin files parse${syntaxOk === ktFiles.length ? '' : ' - the failed files are named above'}`);
-  const businessKt = [
-    path.join(javaRoot, 'RoseApp.kt'),
-    path.join(javaRoot, 'MainActivity.kt'),
-    ...ktFiles,
-  ].filter((f) => fs.existsSync(f)).map((f) => fs.readFileSync(f, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')).join('\n');
-  // the kit is referenced by its symbols (`import ...kit.roseGet`) as often as by its class
-  // name, so an import from the kit package counts for RoseKit …
-  const usesKitImport = /import\s+[\w.]+\.kit\./.test(businessKt);
-  const dead = [
-    ['kit/RoseKit.kt', !usesKitImport && !/RoseKit/.test(businessKt)],
-    ['kit/RoseTheme.kt', !/RoseTheme/.test(businessKt)],
-  ].filter(([, isDead]) => isDead).map(([f]) => f);
-  if (dead.length === 1) warnings.push(`android: ${dead[0]} is generated but no business source references it - safe to delete (a re-export recreates it)`);
-  else if (dead.length) warnings.push(`android: ${dead.join(', ')} are generated but no business source references them - safe to delete (a re-export recreates them)`);
   return { pages: pages.map((p) => `app/src/main/java/${PKG_PATH}/pages/${p.cls}Page.kt`), components: components.map((c) => `app/src/main/java/${PKG_PATH}/components/${c.cls}.kt`) };
 }
 
@@ -2090,40 +1981,6 @@ fun roseTruth(value: Any?): Boolean = when (value) {
     else -> true
 }
 
-/** JS typeof: the tag a page tests with (typeof x === "string"). Kotlin has
- *  no operator for it and a field arrives as Any?, so the shape decides. */
-fun roseTypeOf(value: Any?): String = when (value) {
-    null -> "object"
-    is Boolean -> "boolean"
-    is Number -> "number"
-    is String -> "string"
-    else -> "object"
-}
-
-/** Array.isArray: a list, whatever the field's declared type says. */
-fun roseIsList(value: Any?): Boolean = value is List<*> || value is Array<*>
-
-/** Object.keys over the map a state field holds: the names, as strings. */
-fun roseKeys(value: Any?): List<String> = (value as? Map<*, *>)?.keys?.map { it.toString() } ?: emptyList()
-
-/** delete state.key: a map without the key. Kotlin has no delete operator. */
-fun roseDelete(value: Any?, key: String): Any? = (value as? Map<*, *>)?.let { it - key }
-
-/** JSON.stringify over whatever a page holds: org.json is part of the platform,
- *  and a value that has no JSON shape reads as its own text quoted. */
-fun roseJsonText(value: Any?): String = try {
-    when (value) {
-        null -> "null"
-        is String -> org.json.JSONObject.quote(value)
-        is Number, is Boolean -> value.toString()
-        is Map<*, *> -> org.json.JSONObject(value).toString()
-        is Iterable<*> -> org.json.JSONArray(value.toList()).toString()
-        else -> org.json.JSONObject.quote(value.toString())
-    }
-} catch (error: Exception) {
-    "null"
-}
-
 fun roseThrow(message: Any?): Nothing = throw RuntimeException(message?.toString() ?: "error")
 
 /** An ActionError carries its own status; the local app has no response to
@@ -2293,18 +2150,6 @@ fun roseIndexOf(value: Any?, item: Any?): Int {
 /// The session cookie: the last Set-Cookie the server sent, relayed verbatim on
 /// the next request. One variable, most recent wins - the minimum that keeps a
 /// signed-in visitor signed in, not a cookie jar.
-/** The web's fetch, in the kit's own currency: a map with ok plus the JSON
- *  body's fields, so a page reads .ok and .json() exactly as it would off a
- *  Response - and neither of those methods exists on Kotlin's Any?. */
-fun roseFetch(url: String, method: String = "GET", body: String? = null): Any? {
-    val target = if (url.startsWith("http://") || url.startsWith("https://")) url else ROSE_API_BASE + url
-    val state = roseRequest(target, method, body, "")
-    if (state.isEmpty()) return mapOf("ok" to false)
-    val out = HashMap<String, Any?>(state)
-    out["ok"] = true
-    return out
-}
-
 private var roseCookie: String = ""
 
 private fun roseRequest(url: String, method: String, body: String?, route: String): Map<String, Any?> {
@@ -3536,11 +3381,11 @@ function emitElementStyled(
     }
     const inner = '    '.repeat(ctx.depth + 1);
     if (!slotArgs.length) {
-      const single = [args, ...bindArgs, 'route = route'].filter(Boolean).join(', ');
+      const single = [args, ...bindArgs].filter(Boolean).join(', ');
       emit(`${compAlias(comp.cls)}(${single})`, ctx);
       return;
     }
-    const all = [args, ...slotArgs, 'route = route'].filter(Boolean).join(',\n').split('\n').map((l) => inner + l).join('\n');
+    const all = [args, ...slotArgs].filter(Boolean).join(',\n').split('\n').map((l) => inner + l).join('\n');
     emit(`${compAlias(comp.cls)}(\n${all}\n${'    '.repeat(ctx.depth)})`, ctx);
     return;
   }
@@ -4022,10 +3867,7 @@ function ktScalarCalls(code: string): string {
     rewriteStringCalls(code, (arg) => `(${arg}).toString()`)
       .replace(/\bMath\.(round|floor|ceil)\s*\(/g, (_m, name: string) => `${name === 'round' ? 'roseRound' : name === 'floor' ? 'roseFloor' : 'roseCeil'}(`)
       .replace(/\bMath\.(max|min)\s*\(/g, (_m, name: string) => (name === 'max' ? 'maxOf(' : 'minOf('))
-      .replace(/\bMath\.abs\s*\(/g, 'kotlin.math.abs(')
-      .replace(/\bMath\.random\s*\(\s*\)/g, 'kotlin.random.Random.nextDouble()')
-      .replace(/\bArray\s*\.\s*isArray\s*\(/g, 'roseIsList(')
-      .replace(/\bfetch\s*\(/g, 'roseFetch('),
+      .replace(/\bMath\.abs\s*\(/g, 'kotlin.math.abs('),
     (recv, d) => `roseFixed(${recv}, ${d})`,
   );
 }
@@ -4154,238 +3996,6 @@ function ktExprTail(out: string): string {
   return out.replace(/===/g, '==').replace(/!==/g, '!=');
 }
 
-function ktExprTailLine(line: string): string {
-  const out = line.replace(/===/g, '==').replace(/!==/g, '!=');
-  return out.includes('?') ? ternaryDeep(out) : out;
-}
-
-/** A JS `switch (x) { case 'a': ...; break; }` is Kotlin's `when`. Fallthrough
- *  is not translated (a case runs only its own body), which is what every real
- *  handler writes; the result is one line so the per-statement pass below can
- *  still see it whole. */
-function rewriteSwitchStatements(code: string): string {
-  let out = code;
-  for (let guard = 0; guard < 16; guard++) {
-    const at = /\bswitch\s*\(/.exec(out);
-    if (!at) break;
-    const openParen = at.index + at[0].length - 1;
-    const closeParen = matchParen(out, openParen);
-    if (closeParen < 0) break;
-    let braceOpen = closeParen + 1;
-    while (braceOpen < out.length && /\s/.test(out[braceOpen])) braceOpen++;
-    if (out[braceOpen] !== '{') break;
-    const braceClose = matchParen(out, braceOpen);
-    if (braceClose < 0) break;
-    const scrutinee = out.slice(openParen + 1, closeParen).trim();
-    const body = out.slice(braceOpen + 1, braceClose);
-    const arms: Array<{ test: string | null; body: string }> = [];
-    let depth = 0;
-    let quote = '';
-    let current: { test: string | null; body: string } | null = null;
-    let start = 0;
-    const labelRe = /\bcase\s+([^:]+):|\bdefault\s*:/gy;
-    for (let i = 0; i <= body.length; i++) {
-      const ch = body[i];
-      if (quote) {
-        if (ch === '\\') i++;
-        else if (ch === quote) quote = '';
-        continue;
-      }
-      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
-      if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
-      if (ch === ')' || ch === ']' || ch === '}') { depth--; continue; }
-      const atStart = depth === 0 && (i === 0 || /[\s;]/.test(body[i - 1]));
-      if (!atStart) continue;
-      labelRe.lastIndex = i;
-      const m = labelRe.exec(body);
-      if (!m) continue;
-      if (current) current.body = body.slice(start, i);
-      const isDefault = /^default/.test(m[0]);
-      current = { test: isDefault ? null : m[1].trim(), body: '' };
-      arms.push(current);
-      i = labelRe.lastIndex - 1;
-      start = labelRe.lastIndex;
-    }
-    if (current) current.body = body.slice(start);
-    if (!arms.length) break;
-    // `else` last: Kotlin reads it as the catch-all arm, JS's position is moot
-    // without fallthrough.
-    const spelled = [...arms.filter((a) => a.test !== null), ...arms.filter((a) => a.test === null)].map((arm) => {
-      // `break` is Kotlin's implicit end of arm; `;` would be a Unit statement
-      // in a block that already is one.
-      const stmts = arm.body.split(';').map((s) => s.replace(/\bbreak\b/g, '').trim()).filter(Boolean);
-      const when = arm.test === null ? 'else' : ktExprTailLine(arm.test);
-      return `${when} -> { ${stmts.join('; ')} }`;
-    }).join(' ');
-    out = out.slice(0, at.index) + `when (${scrutinee}) { ${spelled} }` + out.slice(braceClose + 1);
-  }
-  return out;
-}
-
-/** `list.forEach((x) => { body })` is Kotlin's `list.forEach { x -> body }`.
- *  The call is found by its balanced close, so a body with its own braces (an
- *  if, a nested call) rewrites whole instead of leaving an orphaned `)`. */
-function rewriteMapCalls(code: string): string {
-  let out = code;
-  for (let guard = 0; guard < 32; guard++) {
-    const at = out.indexOf('.map(');
-    if (at < 0) break;
-    const open = at + '.map('.length - 1;
-    const close = matchParen(out, open);
-    if (close < 0) break;
-    const inner = out.slice(open + 1, close);
-    // A destructured param (`([k, v]) => ...` - JS brackets the names, unlike
-    // the object form) unpacks the entry first.
-    const dm = /^\s*\(\s*\[([^\]]*)\]\s*\)\s*=>\s*([\s\S]*)$/.exec(inner);
-    const m = dm
-      ? null
-      : (/^\s*\(\s*([A-Za-z_$][\w$]*)\s*(?:,\s*([A-Za-z_$][\w$]*)\s*)?\)\s*=>\s*([\s\S]*)$/.exec(inner)
-        ?? /^\s*([A-Za-z_$][\w$]*)\s*=>\s*([\s\S]*)$/.exec(inner));
-    if (dm) {
-      // The entry becomes a val + two reads; Kotlin's map lambda takes it whole.
-      const names = dm[1].split(',').map((x) => x.trim()).filter(Boolean);
-      const body = dm[2].trim();
-      // The unpacked vals are declarations, so the lambda needs a block body …
-      const one = (text: string): string => text.replace(/\s*\n\s*/g, ' ').trim();
-      const unpack = names.map((n) => `val ${n} = __e?.get("${n}")`).join('; ');
-      const bodyText = body.startsWith('{') ? body.slice(1, body.lastIndexOf('}')).trim() : body;
-      out = out.slice(0, at) + `.map { entry -> val __e = entry as? Map<*, *>; ${unpack}; ${one(bodyText)} }` + out.slice(close + 1);
-      continue;
-    }
-    if (!m) break;
-    const two = m.length === 4 && m[2];
-    const params = two ? `${m[1]}: Any?, ${m[2]}: Int` : `${m[1]}: Any?`;
-    const body = m[m.length - 1].trim();
-    const spelled = body.startsWith('{')
-      ? `{ ${m[1]}${two ? `, idx: Int` : ''} -> ${body.slice(1, body.lastIndexOf('}'))} }`
-      : `{ ${params} -> ${body} }`;
-    out = out.slice(0, at) + `.map ${spelled}` + out.slice(close + 1);
-  }
-  return out;
-}
-
-/** `const { id, name } = expr` is `val id = roseGet(expr, "id")` and the same
- *  for each name - the destructuring itself is not Kotlin. */
-
-function rewriteDestructuringReads(code: string): string {
-  let out = code;
-  for (let guard = 0; guard < 16; guard++) {
-    const m = /\b(?:const|let|var)\s*\{\s*([A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*)\s*\}\s*=\s*([^;\n]+);?/.exec(out);
-    if (!m) break;
-    const names = m[1].split(',').map((x) => x.trim()).filter(Boolean);
-    const src = m[2].trim();
-    const lines = names.map((n) => `var ${n} = roseGet(${src}, "${n}")`).join('; ');
-    out = out.replace(m[0], lines);
-  }
-  return out;
-}
-
-function rewriteForEachCalls(code: string): string {
-  let out = code;
-  for (let guard = 0; guard < 32; guard++) {
-    const at = out.indexOf('.forEach(');
-    if (at < 0) break;
-    const open = at + '.forEach('.length - 1;
-    const close = matchParen(out, open);
-    if (close < 0) break;
-    const inner = out.slice(open + 1, close);
-    const m = /^\s*\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*([\s\S]*)$/.exec(inner);
-    if (!m) break;
-    const body = m[2].trim();
-    const spelled = body.startsWith('{')
-      ? `{ ${m[1]} -> ${body.slice(1, body.lastIndexOf('}'))} }`
-      : `{ ${m[1]} -> ${body} }`;
-    out = out.slice(0, at) + `.forEach ${spelled}` + out.slice(close + 1);
-  }
-  return out;
-}
-
-function receiverStartAtDot(src: string, dot: number): number {
-  let i = dot - 1;
-  while (i >= 0 && /\s/.test(src[i])) i--;
-  let consumed = false;
-  while (i >= 0) {
-    const ch = src[i];
-    if (ch === ')' || ch === ']' || ch === '}') {
-      const open = ch === ')' ? '(' : ch === ']' ? '[' : '{';
-      let depth = 0;
-      for (; i >= 0; i--) {
-        if (src[i] === ch) depth++;
-        else if (src[i] === open) { depth--; if (!depth) { i--; consumed = true; break; } }
-      }
-      if (!consumed) return -1;
-      continue;
-    }
-    if (/[A-Za-z0-9_$.]/.test(ch)) { i--; consumed = true; continue; }
-    break;
-  }
-  return consumed ? i + 1 : -1;
-}
-
-function rewriteCollectionCalls(code: string): string {
-  let out = code;
-  const lambda = (inner: string): { params: string[]; body: string; tail: string } | null => {
-    const m = /^\s*\(?\s*([A-Za-z_$][\w$]*)\s*(?:,\s*([A-Za-z_$][\w$]*)\s*)?\)?\s*=>\s*([\s\S]*)$/.exec(inner);
-    if (!m) return null;
-    return { params: [m[1], m[2]].filter(Boolean), body: m[3], tail: '' };
-  };
-  const splitTop = (inner: string): string[] => {
-    const parts: string[] = [];
-    let depth = 0;
-    let quote = '';
-    let start = 0;
-    for (let i = 0; i <= inner.length; i++) {
-      const ch = inner[i];
-      if (quote) { if (ch === '\\') i++; else if (ch === quote) quote = ''; continue; }
-      if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
-      if (ch === '(' || ch === '[' || ch === '{') depth++;
-      else if (ch === ')' || ch === ']' || ch === '}') depth--;
-      if ((ch === ',' && depth === 0) || i === inner.length) { parts.push(inner.slice(start, i)); start = i + 1; }
-    }
-    return parts;
-  };
-  for (let guard = 0; guard < 48; guard++) {
-    const m = /\.(reduce|sort|find|slice|includes|padStart|join)\s*\(/.exec(out);
-    if (!m) break;
-    const at = m.index;
-    const open = at + m[0].length - 1;
-    const close = matchParen(out, open);
-    if (close < 0) break;
-    const parts = splitTop(out.slice(open + 1, close));
-    const recvAt = receiverStartAtDot(out, at);
-    const recv = recvAt < 0 ? '' : out.slice(recvAt, at);
-    let spelled: string | null = null;
-    if (m[1] === 'reduce') {
-      const fn = lambda(parts[0] ?? '');
-      if (fn) {
-        const seed = parts.length > 1 ? parts.slice(1).join(',').trim() : '';
-        spelled = seed ? `.fold(${seed}) { ${fn.params[0]}, ${fn.params[1] ?? 'it'} -> ${fn.body.trim()} }`
-                       : `.reduce { ${fn.params[0]}, ${fn.params[1] ?? 'it'} -> ${fn.body.trim()} }`;
-      }
-    } else if (m[1] === 'sort') {
-      const fn = lambda(parts[0] ?? '');
-      if (fn) spelled = `.sortedWith { ${fn.params[0]}, ${fn.params[1] ?? 'it'} -> ${fn.body.trim()} }`;
-    } else if (m[1] === 'find') {
-      const fn = lambda(parts[0] ?? '');
-      if (fn) spelled = `.firstOrNull { ${fn.params[0]} -> ${fn.body.trim()} }`;
-    } else if (m[1] === 'slice') {
-      const args = parts.map((x) => x.trim()).filter(Boolean);
-      spelled = args.length === 0 ? '.toList()' : args.length === 1 ? `.drop(${args[0]})` : `.subList(${args[0]}, ${args[1]}).toList()`;
-    } else if (m[1] === 'includes') {
-      const args = parts.map((x) => x.trim()).filter(Boolean);
-      if (args.length === 1) spelled = `.let { roseContains(it, ${args[0]}) }`;
-    } else if (m[1] === 'padStart') {
-      const args = parts.map((x) => x.trim()).filter(Boolean);
-      if (args.length >= 1) spelled = `.let { rosePadStart(it, ${args[0]}${args[1] ? `, ${args[1]}` : ''}) }`;
-    } else if (m[1] === 'join') {
-      const args = parts.map((x) => x.trim()).filter(Boolean);
-      if (args.length <= 1) spelled = `.let { roseJoin(it, ${args[0] || '","'}) }`;
-    }
-    if (!spelled || !recv) break;
-    out = out.slice(0, at) + spelled + out.slice(close + 1);
-  }
-  return out;
-}
 /** The ternary conversion at every bracket level: a `? :` inside a trailing
  *  lambda body is still a JS ternary, and the depth-0 scan cannot see it. */
 function ternaryDeep(src: string): string {
@@ -4827,28 +4437,6 @@ function rewriteFamilyWrites(body: string, stateNames: string[]): string {
   return out;
 }
 
-/** A JS template literal is Kotlin's interpolating string: backticks become
- *  quotes and a `$` that is not a slot is escaped, so a price or an id keeps
- *  its own dollar sign instead of failing to compile. */
-function ktTemplateStrings(code: string): string {
-  let out = '';
-  let i = 0;
-  while (i < code.length) {
-    if (code[i] !== '`') { out += code[i]; i++; continue; }
-    let j = i + 1;
-    let body = '';
-    while (j < code.length && code[j] !== '`') {
-      if (code[j] === '\\') { body += code[j] + (code[j + 1] ?? ''); j += 2; continue; }
-      body += code[j];
-      j++;
-    }
-    body = body.replace(/\$(?![{A-Za-z_])/g, '\\$').replace(/(?<!\\)"/g, '\\"');
-    out += '"' + body + '"';
-    i = j + 1;
-  }
-  return out;
-}
-
 /** R477: a handler body goes through the same keyword rename as an expression. */
 function translateBody(body: string, file: string, stateNames: string[], warnings: string[], bindNames: string[] = [], looseNames: string[] = [], stateTypes: Map<string, string> = new Map()): string {
   return ktArrays(ktRename(translateBodyRaw(body, file, stateNames, warnings, bindNames, looseNames, stateTypes)));
@@ -4926,13 +4514,6 @@ function translateBodyRaw(body: string, file: string, stateNames: string[], warn
   // A translation key is a plain string, the same spelling a template gets: the kit has no
   // dictionaries …
   body = body.replace(/\$t\s*\(\s*(['"])([^'"]*)\1[^)]*\)/g, '"$2"');
-  // A spread concat (`xs = [...a(), ...b()]`) is Kotlin's list `+`. One spread over a call
-  // is the append the pass above already spells …
-  body = body.replace(/\[\s*\.\.\.\s*([A-Za-z_$][\w$]*\(\))[\s\S]*?\.\.\.\s*([A-Za-z_$][\w$]*\(\))\s*\]/g, (_w, a: string, b: string) => `((${a} as List<Any?>) + (${b} as List<Any?>))`);
-  // `.map` and spread are refused only in the shapes the rewrites below cannot spell: the
-  // list-transform map and the destructuring read are real Kotlin …
-  body = rewriteMapCalls(body);
-  body = rewriteDestructuringReads(body);
   const webOnly: Array<[RegExp, string]> = [
     [/\bFormData\(/, 'FormData'],
     [/\bdocument\.|\bwindow\./, 'the DOM'],
@@ -4949,33 +4530,6 @@ function translateBodyRaw(body: string, file: string, stateNames: string[], warn
     }
   }
   let out = rewriteSetState(body.trim());
-  // A `switch` spans lines, so it is spelled before the per-line split too.
-  out = rewriteSwitchStatements(out);
-  // The multi-statement map lambdas are already Kotlin (rewriteMapCalls ran on the raw
-  // body): hold them behind a token through every per-line pass below - the collection …
-  const mapLambdas: string[] = [];
-  out = out.replace(/\.map \{ entry ->[\s\S]*?\}/g, (lambda: string) => {
-    mapLambdas.push(lambda.replace(/\s*\n\s*/g, ' '));
-    return `\u0003MAP${mapLambdas.length - 1}\u0003`;
-  });
-  // A JS `for (const x of list)` is Kotlin's `for (x in list)`.
-  out = out.replace(/\bfor\s*\(\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+of\s+([^)]+)\)/g, 'for ($1 in $2)');
-  out = rewriteForEachCalls(out);
-  out = rewriteCollectionCalls(out);
-  // An IIFE (`(() => 42)()`) is Kotlin's `run { 42 }`: esbuild stamps a
-  // pure-comment on it and the arrow syntax is not Kotlin.
-  out = out.replace(/\/\*[^*]*\*\/\s*\(\s*\(\s*\)\s*=>\s*\{?([\s\S]*?)\}?\s*\)\s*\(\s*\)/g, (_m, bodyText: string) => `run { ${bodyText.trim().replace(/;$/, '')} }`);
-  // Kotlin names the caught type: `catch (e)` is `catch (e: Throwable)`.
-  out = out.replace(/\bcatch\s*\(\s*([A-Za-z_$][\w$]*)\s*\)/g, 'catch ($1: Throwable)');
-  // `JSON.stringify` is the kit's text form; `Date.now()` is the clock, spelled
-  // the JVM way. Both sat in the file as JS until the compile gate caught them.
-  out = out.replace(/\bJSON\s*\.\s*stringify\s*\(/g, 'roseJsonText(');
-  out = out.replace(/\bDate\s*\.\s*now\s*\(\s*\)/g, 'System.currentTimeMillis()');
-  out = out.replace(/\bparseFloat\s*\(/g, 'roseNum(');
-  out = out.replace(/\bNumber\s*\(/g, 'roseNum(');
-  // `Object.keys(box)` lists a map's names: the kit helper takes whatever the
-  // field turns out to be.
-  out = out.replace(/\bObject\s*\.\s*keys\s*\(/g, 'roseKeys(');
   out = out.replace(/\bawait\s+/g, '');
   out = out.replace(/\$action\s*\(\s*(['"])([^'"]*)\1\s*\)/g, (_m, _q: string, name: string) => `${name}()`);
   out = out.replace(/\brefresh\s*\(\s*\)/g, '/* refresh: the data channel reloads on navigation */');
@@ -4990,26 +4544,6 @@ function translateBodyRaw(body: string, file: string, stateNames: string[], warn
   out = out.replace(/'((?:[^'\\]|\\.)*)'/g, '"$1"');
   const known = new Set(stateNames);
   out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\(\s*\)/g, (_whole, name: string) => (known.has(name) ? name : _whole));
-  // A page converts form text to a number: the kit's roseNum, spelled after the
-  // state call inlines so `parseInt(s(), 10)` sees `s`, not `s()`.
-  out = out.replace(/\bparseInt\s*\(\s*([^()]*?)\s*(?:,\s*[^()]*)?\)/g, (_m, arg: string) => `roseNum(${arg.trim()}).toInt()`);
-  // `delete state.key` writes a new map without the key: Kotlin has no delete.
-  out = out.replace(/\bdelete\s+([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*;?/g, (_m, obj: string, key: string) => `${obj} = roseDelete(${obj}, "${key}")`);
-  // R204: the JS string-method family, same spelling the template path gets.
-  out = rewriteStringMethods(out, (recv, method, args, boolPos) => {
-    const call = method === 'trim' ? `roseTrim(${recv})`
-      : method === 'trimStart' ? `roseTrimStart(${recv})`
-      : method === 'trimEnd' ? `roseTrimEnd(${recv})`
-      : method === 'toLowerCase' ? `roseLower(${recv})`
-      : method === 'toUpperCase' ? `roseUpper(${recv})`
-      : method === 'startsWith' ? `roseHasPrefix(${recv}, ${args[0] ?? '""'})`
-      : method === 'endsWith' ? `roseHasSuffix(${recv}, ${args[0] ?? '""'})`
-      : `roseContains(${recv}, ${args[0] ?? '""'})`;
-    if (!boolPos) return call;
-    return method === 'startsWith' || method === 'endsWith' || method === 'includes'
-      ? call
-      : `!${call}.isEmpty()`;
-  });
   // A function parameter or a $data field is Any?: a member read on it goes
   // through the kit's roseGet, which takes whatever the value turns out to be.
   out = coerceTypedAssignments(out, stateTypes);
@@ -5020,7 +4554,6 @@ function translateBodyRaw(body: string, file: string, stateNames: string[], warn
   // `{name() || 'x'}` is JS truthiness; Kotlin has no truthy String. A bare identifier
   // qualifies only when it is a state field AND the fallback is a string …
   out = rewriteOrFallback(out, (operand) => `${operand}.toString().isNotEmpty()`, (name) => known.has(name));
-  out = rewriteNullish(out, (left, right) => `${left} ?: ${right}`);
   for (const name of known) {
     const cap = name.charAt(0).toUpperCase() + name.slice(1);
     out = out.replace(new RegExp(`\\bset${cap}\\s*\\(`, 'g'), `${name} = `);
@@ -5029,46 +4562,17 @@ function translateBodyRaw(body: string, file: string, stateNames: string[], warn
   // `.trim()` works), a JS local is a Kotlin `var`, and `if (guest)` is JS truthiness …
   out = out.replace(/\$formRead\(\s*(['"])([^'"]*)\1\s*\)/g, (_m, _q: string, name: string) => name);
   out = out.replace(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/g, 'var $1 =');
-  const objLocals = new Set<string>();
-  for (let guard = 0; guard < 64; guard++) {
-    const m = /\bvar\s+([A-Za-z_$][\w$]*)\s*=\s*\{/.exec(out);
-    if (!m) break;
-    const open = m.index + m[0].length - 1;
-    const close = matchParen(out, open);
-    if (close < 0) break;
-    const map = typedMapLiteral('{' + out.slice(open + 1, close) + '}');
-    out = out.slice(0, m.index) + `var ${m[1]} = ${map}` + out.slice(close + 1);
-    objLocals.add(m[1]);
-  }
-  if (objLocals.size) {
-    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\s*=(?!=)\s*([^;\n]+)/g, (whole, obj: string, key: string, rhs: string) => (objLocals.has(obj) ? `${obj} = roseWith(${obj}, "${key}", ${rhs.trim()})` : whole));
-    out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\.\s*([A-Za-z_$][\w$]*)\b(?!\s*\()(?!\s*=)/g, (whole, obj: string, key: string) => (objLocals.has(obj) ? `roseGet(${obj}, "${key}")` : whole));
-  }
-  // `typeof x === "string"` — Kotlin has no operator, so the shape decides.
-  out = out.replace(/\btypeof\s+([A-Za-z_$][\w$.]*|\([^()]*\))\s*(===|==|!==|!=)\s*(['"])([^'"]*)\3/g,
-    (_m, value: string, op: string, _q: string, tag: string) => `roseTypeOf(${value}) ${op.startsWith('!') ? '!=' : '=='} "${tag}"`);
-  out = out.replace(/\btypeof\s+([A-Za-z_$][\w$.]*)/g, 'roseTypeOf($1)');
   out = rewriteStringTruth(out, (name) => `${name}.isNotEmpty()`);
   out = ternaryDeep(out);
   // R189: a handler body is a THIRD code path (after the template and the state
   // initializer), and the member-read rewrite was missing from it.
   const bindSet = new Set(bindNames);
   if (bindSet.size) out = rewriteMemberReads(out, (obj, key) => (bindSet.has(obj) ? `${obj}["${key}"]` : `${obj}.${key}`));
-  out = ktTemplateStrings(out);
   // Strip a trailing `)` left by an outer call and split into statements.
   const statements = out.split('\n').map((l) => l.trim()).filter(Boolean);
   if (!statements.length) return '\n        // rosetack: an empty handler.';
   // A Kotlin lambda cannot `return` - the function is the last expression.
-  let spelled = statements
-    .map((l) => (l.includes('\u0003MAP') ? '\n        ' + l : '\n        ' + ternaryDeep(ktExprTailLine(l)).replace(/^return\s+/, '')))
-    .join('')
-    .replace(/\u0003MAP(\d+)\u0003/g, (_w, i: string) => mapLambdas[Number(i)] ?? '');
-  // A bare `return;` is a guard, not a value: a labelled `run` gives the lambda
-  // a target to return from instead of the compile error Kotlin reports.
-  if (/^\s*return\s*;?\s*$/m.test(spelled)) {
-    spelled = '\n        run __rosetackGuard@ {' + spelled.replace(/^\s*return\s*;?\s*$/gm, '\n        return@__rosetackGuard') + '\n        }';
-  }
-  return spelled;
+  return statements.map((l) => '\n        ' + l.replace(/^return\s+/, '')).join('');
 }
 
 /** A component named after a Compose widget (a project's own `TextField.rose`)
@@ -5086,90 +4590,15 @@ function componentProps(script: string | null): Array<{ name: string; init: stri
     .map((m) => ({ name: m[1], init: m[2].trim() }));
 }
 
-/** The first jar matching `pattern` under `root`, at most `depth` levels deep. */
-function findJar(root: string, pattern: RegExp, depth = 7): string | null {
-  if (depth < 0) return null;
-  let entries: fs.Dirent[];
-  try { entries = fs.readdirSync(root, { withFileTypes: true }); } catch { return null; }
-  for (const entry of entries) {
-    const full = path.join(root, entry.name);
-    if (entry.isFile() && pattern.test(entry.name)) return full;
-    if (entry.isDirectory()) {
-      const hit = findJar(full, pattern, depth - 1);
-      if (hit) return hit;
-    }
-  }
-  return null;
-}
-
-/** The Kotlin compiler jars the syntax gate runs, from ROSETACK_KOTLIN_HOME or the
- *  gradle cache - null when this machine has no Kotlin compiler at all. */
-function kotlinGateJars(): { compiler: string; stdlib: string; trove: string | null } | null {
-  const caches = path.join(os.homedir(), '.gradle', 'caches', 'modules-2', 'files-2.1', 'org.jetbrains.kotlin');
-  const home = process.env.ROSETACK_KOTLIN_HOME;
-  const compiler = (home ? findJar(home, /^kotlin-compiler-embeddable.*\.jar$/) : null) ?? findJar(caches, /^kotlin-compiler-embeddable.*\.jar$/);
-  const stdlib = (home ? findJar(home, /^kotlin-stdlib-\d.*\.jar$/) : null) ?? findJar(caches, /^kotlin-stdlib-\d.*\.jar$/);
-  if (!compiler || !stdlib) return null;
-  const trove = findJar(path.join(os.homedir(), '.gradle', 'wrapper', 'dists'), /^trove4j.*\.jar$/);
-  return { compiler, stdlib, trove };
-}
-
-function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: Map<string, StyleModel>, media: Map<string, string>, fontMap: Map<string, string>, warnings: string[], globalCss: string, components: Array<{ name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }> = []): string {
+function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; script: string | null; style: string; slots: SlotUsage }, styles: Map<string, StyleModel>, media: Map<string, string>, fontMap: Map<string, string>, warnings: string[], globalCss: string): string {
   const declared = componentProps(comp.script);
   const props = declared.map((p) => p.name);
-  // The component's own script: esbuild strips the TS the page's compiler wrote…
-  let compCode = (comp.script ?? '').replace(/^\s*import\s+[^;]*?from\s*['"][^'"]*['"]\s*;?\s*$/gm, '');
-  try { compCode = transformSync(compCode, { loader: 'ts', format: 'esm', target: 'es2020' }).code; } catch { compCode = ''; }
-  // The component's exported async functions are server actions (see the twin
-  // branch below) - collected before esbuild strips the `export` keywords.
-  const compActionList = (() => { try { return extractExports(comp.script ?? '').actions.map((a) => a.name); } catch { return []; } })();
-  const compActions = new Set(compActionList);
-  // A literal-seeded $state is a real mutable field, keyed per instance: the
-  // composable takes the id its call site passes and the field lives under
-  // `<inst>:<name>`.
-  const compStates: Array<{ name: string; init: string }> = [];
-  for (const m of compCode.matchAll(/\b(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]*)?=\s*\$state\b(?:\s*<[^>]*>)?\s*\(/g)) {
-    const init = sliceBalanced(compCode, (m.index ?? 0) + m[0].length - 1).trim();
-    const isLiteral = /^(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?|true|false|null)$/.test(init);
-    const isPropSeed = props.includes(init) || /^listOf\b/.test(init);
-    if (isLiteral || isPropSeed) compStates.push({ name: m[1], init });
-  }
-  const compStateNames = compStates.map((s) => s.name);
-  const keyed = compStates.length > 0;
-  // Every top-level function becomes a local lambda on the emitted composable.
-  const fnDefs: string[] = [];
-  let compAsyncFns = false;
-  let compActionTwin = false;
-  for (const m of compCode.matchAll(/^(async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)\s*\{/gm)) {
-    const open = m.index + m[0].length - 1;
-    const close = matchParen(compCode, open);
-    if (close < 0) continue;
-    const params = m[3].split(',').map((x) => x.trim().replace(/:\s\S*$/, '').trim()).filter(Boolean);
-    const raw = compCode.slice(open + 1, close);
-    const name = m[2];
-    const sig = params.length ? `${params.map((x) => `${x}: Any?`).join(', ')} -> ` : '';
-    // An exported async function is a server action (innovation 18): its body is
-    // server-only code and its form reads have no client shape here.
-    if (m[1] && compActions.has(name)) {
-      const twin = `__roseAsync_${name}`;
-      const fields = collectForms(comp.nodes).flatMap((f) => f.fields);
-      const fieldArgs = fields.length ? `, mapOf(${fields.map((fl) => JSON.stringify(fl) + ' to ' + fl).join(', ')})` : '';
-      const apply = compStates.map((st) => `            patch[${JSON.stringify(st.name)}]?.let { ${st.name} = it }`).join('\n');
-      fnDefs.push(`    val ${twin}: suspend () -> Any? = {\n        val patch = roseAction(if (route.isEmpty()) "/" else route, ${JSON.stringify(name)}${fieldArgs})\n${apply ? apply + '\n' : ''}        patch\n    }`);
-      fnDefs.push(`    val ${name} = {scope.launch { ${twin}() }\n    }`);
-      compAsyncFns = true;
-      compActionTwin = true;
-      continue;
-    }
-    const body = translateBody(raw, comp.cls, [...props, ...compStateNames], warnings, [], [], new Map(declared.map((p) => [p.name, kotlinType(p.init)])));
-    fnDefs.push(`    val ${name} = {${sig}${body}\n    }`);
-  }
   const ctx: AndroidCtx = {
     warnings,
     file: comp.cls,
-    stateNames: new Set([...props, ...compStateNames]),
+    stateNames: new Set(props),
     mapBinds: new Set(),
-    components,
+    components: [],
     lines: [],
     depth: 1,
     styles,
@@ -5198,21 +4627,11 @@ function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; scr
     fontMap,
   };
   emitNodes(comp.nodes, ctx);
-  // A prop whose value seeds a mutable field (`let n = $state(start)`) keeps
-  // its data type - the callable check below must not re-type it.
-  const seedProps = new Set(compStates.filter((c) => props.includes(c.init)).map((c) => c.name));
-  // A prop the component CALLS is a callback, not data: typing it `Any?` made
-  // `onPick(title)` a compile error ("not enough information to infer") …
-  const callableProps = new Set(props.filter((p) => new RegExp(`\\b${escapeRe(p)}\\s*\\(`).test(compCode)));
   const defaults = new Map(declared.map((p) => [p.name, ktLiteral(p.init)]));
   // A prop's default says its type, the same way a state seed does: `= false` is a Boolean
   // and `= ''` a String …
-  const types = new Map(declared.map((p) => [p.name, callableProps.has(p.name) ? '((Any?) -> Unit)?' : kotlinType(p.init)]));
-  const paramList = props.map((p) => `${p}: ${seedProps.has(p) ? 'Any?' : (types.get(p) ?? 'Any?')} = ${defaults.get(p) ?? 'null'}`);
-  // The instance id rides first on a keyed component: every generated call site
-  // passes its own, and the default keeps a hand-written one composing.
-  if (keyed) paramList.unshift(`inst: String = "${comp.cls}"`);
-  const compLifeFields = compStates.map((s) => `    var ${s.name} by roseKeyedState<Any?>(inst + ${JSON.stringify(`:${s.name}`)}, ${typedLiteral(s.init)})`).join('\n');
+  const types = new Map(declared.map((p) => [p.name, kotlinType(p.init)]));
+  const paramList = props.map((p) => `${p}: ${types.get(p) ?? 'Any?'} = ${defaults.get(p) ?? 'null'}`);
   // Slots: the default slot is a composable lambda; a named slot takes the
   // scoped props map. Both default to empty.
   if (comp.slots.hasDefault) paramList.push('slotDefault: @Composable () -> Unit = {}');
@@ -5220,10 +4639,6 @@ function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; scr
   // Two-way props: the inputs that render a prop get an implicit change callback.
   const twoWay = inputBoundProps(comp.nodes, props);
   for (const p of twoWay) paramList.push(`${propChangeHandler(p)}: (${types.get(p) ?? 'Any?'}) -> Unit = {}`);
-  // The host page's route: a component-owned server action posts to it (the
-  // twin above). Every generated call site passes it; the default keeps
-  // hand-written call sites composing.
-  paramList.push('route: String = ""');
   const params = paramList.join(', ');
   const inlineDefs = ctx.inlineBodies.length ? '\n\n' + ctx.inlineBodies.join('\n\n') : '';
   const compBody = ctx.lines.join('\n');
@@ -5246,12 +4661,8 @@ function renderComponent(comp: { name: string; cls: string; nodes: IrNode[]; scr
   const compNativeImport = /\broseNative\s*\(/.test(inlineDefs)
     ? `import ${PKG}.kit.roseNative`
     : '';
-  const compKitImports = [
-    compStyleImports,
-    compNativeImport,
-    compActionTwin ? `import ${PKG}.kit.roseAction` : '',
-  ].filter(Boolean).join('\n');
-  let file = `@file:OptIn(ExperimentalLayoutApi::class)
+  const compKitImports = [compStyleImports, compNativeImport].filter(Boolean).join('\n');
+  return `@file:OptIn(ExperimentalLayoutApi::class)
 
 package ${PKG}.components
 
@@ -5275,25 +4686,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 ${compUseAudio ? 'import androidx.compose.material.icons.Icons\nimport androidx.compose.material.icons.filled.Pause\nimport androidx.compose.material.icons.filled.PlayArrow\n' : ''}${compUseFocusReq ? 'import androidx.compose.ui.focus.FocusRequester\nimport androidx.compose.ui.focus.focusRequester\n' : ''}import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-${compAsyncFns ? `import kotlinx.coroutines.launch\n` : ''}${compKitImports ? compKitImports + '\n' : ''}
+${compKitImports ? compKitImports + '\n' : ''}
 @Composable
 fun ${comp.cls}(${params}) {
 ${compHoverDecls}
-${compLifeFields}
-${compAsyncFns ? '    val scope = rememberCoroutineScope()' : ''}
-${fnDefs.join('\n\n') ? fnDefs.join('\n\n') + '\n' : ''}
     Column(modifier = Modifier.fillMaxWidth()) {
 ${compBody}
     }
 }
 ${inlineDefs}
 `;
-  // A callback prop is nullable: the guard is a null test and the call is a
-  // safe invoke, which is what `if (onPick) onPick(title)` means in JS.
-  for (const p of callableProps) {
-    file = file
-      .replace(new RegExp(`if\\s*\\(\\s*${escapeRe(p)}\\s*\\)`, 'g'), `if (${p} != null)`)
-      .replace(new RegExp(`(?<![\\w.?])${escapeRe(p)}\\s*\\(`, 'g'), `${p}?.invoke(`);
-  }
-  return file;
 }
