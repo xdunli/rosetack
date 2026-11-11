@@ -570,8 +570,10 @@ export function clientScriptTag(client: string | null, nonce = ''): string {
  * docAttrs). The streaming path flushes this string BEFORE the render, so
  * the browser gets the language metadata in the first byte.
  */
-export function shellOpen(styles: string = getStyles(), lang = 'en', dir = '', shell = true): string {
+export function shellOpen(styles: string = getStyles(), lang = 'en', dir = '', shell = true, viewport = ''): string {
   const styleTag = styles ? `\n  <style>${styles}</style>` : '';
+  // The scaffold demo CSS (body padding: 2rem, pink links, rh/rb/rn classes) is for bare
+  // pages with NO app stylesheet.
   const demoStyles = shell
     ? `\n  <style>${styleTag ? CORE_STYLES_MIN : STYLES_MIN}</style>`
     : '';
@@ -580,7 +582,7 @@ export function shellOpen(styles: string = getStyles(), lang = 'en', dir = '', s
 <html lang="${lang}"${dir ? ` dir="${dir}"` : ''}>
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="${viewport || 'width=device-width, initial-scale=1.0'}">
   <title>RoseTack</title>${demoStyles}${styleTag}
   ${FAVICON}
 </head>
@@ -588,7 +590,7 @@ export function shellOpen(styles: string = getStyles(), lang = 'en', dir = '', s
 }
 
 /** Build the document from an explicit client source (edge runtimes have no fs). */
-export function buildShell(ssrHtml: string, stateJson: string, client: string | null, head: string[] = [], styles: string = getStyles(), js = true, lang = 'en', dir = '', nonce = '', shell = true): string {
+export function buildShell(ssrHtml: string, stateJson: string, client: string | null, head: string[] = [], styles: string = getStyles(), js = true, lang = 'en', dir = '', nonce = '', shell = true, viewport = ''): string {
   const mergedHead = mergeHeadBlocks(head);
   const headStamped = nonce
     ? mergedHead.replace(/<script\b([^>]*)>/gi, (m, attrs: string) => (/\bnonce=/.test(attrs) ? m : `<script${attrs} nonce="${nonce}">`))
@@ -622,7 +624,7 @@ export function buildShell(ssrHtml: string, stateJson: string, client: string | 
 <html${htmlAttrs}>
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">${headTags}${iconTag}
+  <meta name="viewport" content="${viewport || 'width=device-width, initial-scale=1.0'}">${headTags}${iconTag}
   ${titleTag}${shellStyles}${styleTag}
 </head>
 <body${bodyAttrs}>
@@ -632,8 +634,8 @@ export function buildShell(ssrHtml: string, stateJson: string, client: string | 
 }
 
 /** Node entry: reads dist/client.js from disk (mtime-cached). */
-export function getHtmlShell(ssrHtml: string, stateJson: string, head: string[] = [], js = true, lang = 'en', dir = '', nonce = '', shell = true, routeKey: string | null = null): string {
+export function getHtmlShell(ssrHtml: string, stateJson: string, head: string[] = [], js = true, lang = 'en', dir = '', nonce = '', shell = true, routeKey: string | null = null, viewport = ''): string {
   // Sliced mode: routeKey names the route's own inline bundle (the server's
   // sliceKeyFor); null keeps the runtime-only core.
-  return buildShell(ssrHtml, stateJson, getClientSource(routeKey), head, getStyles(), js, lang, dir, nonce, shell);
+  return buildShell(ssrHtml, stateJson, getClientSource(routeKey), head, getStyles(), js, lang, dir, nonce, shell, viewport);
 }
