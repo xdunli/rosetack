@@ -1,0 +1,636 @@
+/**
+ * test-roseui.ts - the display-list engine's contract, end to end.
+ *
+ * These assertions are the point of the whole design: ONE authored scene must
+ * produce ONE byte-identical frame, and every platform shell must receive that
+ * same frame. If any target diverges, the UI is no longer unified.
+ */
+import * as assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import * as zlib from 'node:zlib';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import {
+  ROSE_MAGIC, ROSE_WIRE_VERSION, ROSE_HEADER_BYTES, ROSE_OP_BYTES,
+  NO_STRING, W, OP, roseTheme, lightTheme, darkTheme, harmonyTheme,
+  pack, mix, withAlpha, unpack,
+  WIDGET_NAMES, widgetName, walk,
+  galleryScene, galleryVariants,
+  showcaseScene, showcaseBreakpoints, SHOWCASE_CATEGORIES,
+  buildScene, sceneNodeCount, sceneDepth,
+  layoutScene, hitTest, unionBox,
+  paintScene, displayListStats,
+  encodeDisplayList, decodeDisplayList, decodeFrame, frameHash, frameBytes, opName,
+  diffWidgets, applyPatch, patchRatio,
+  renderSvg, svgHash, opCounts, measureText,
+  renderPng, renderPpm,
+  ROSETACK_TARGETS, emitShell, capabilitiesOf,
+  buildFrame, benchFrame,
+  type RoseViewport, type RoseDisplayList, type RoseShellOptions,
+  type RoseAdaptiveFrame,
+} from '../src/roseui/index.js';
+import { roseColumn, roseText } from '../src/roseui/widgets.js';
+import { buildTarget } from '../src/roseui/nativeBuild.js';
+import { roseBrowserEngine } from '../src/roseui/browser.js';
+
+let checks = 0;
+const narrowHashes = new Map<number, string>();
+const ok = (label: string, fn: () => void): void => {
+  fn();
+  checks++;
+  console.log(`ok - ${label}`);
+};
+
+const viewport: RoseViewport = { width: 1280, height: 800, density: 2 };
+const theme = roseTheme('light');
+
+// -------------------------------------------------------------- tokens/theme
+ok('three distinct themes share one scale system', () => {
+  const all = [lightTheme(), darkTheme(), harmonyTheme()];
+  assert.deepEqual(new Set(all.map((t) => t.name)).size, 3);
+  assert.ok(all.every((t) => t.space.length === 8 && t.radius.length === 7));
+  assert.ok(all.every((t) => t.minTouch >= 44));
+  const keys = Object.keys(all[0].palette).sort();
+  assert.ok(all.every((t) => JSON.stringify(Object.keys(t.palette).sort()) === JSON.stringify(keys)));
+  assert.equal(keys.length, 16);
+  assert.notDeepEqual(all[0].palette.surface, all[1].palette.surface);
+  assert.notDeepEqual(all[0].palette.brand, all[2].palette.brand);
+});
+
+ok('color helpers round-trip and clamp', () => {
+  assert.equal(pack(255, 0, 0, 1) >>> 0, 0xffff0000 >>> 0);
+  const c = pack(12, 34, 56, 0.5);
+  const u = unpack(c);
+  assert.equal(u.r, 12); assert.equal(u.g, 34); assert.equal(u.b, 56);
+  assert.ok(Math.abs(u.a - 0.5) < 0.01);
+  assert.equal(pack(u.r, u.g, u.b, u.a) >>> 0, c >>> 0);
+  assert.equal(mix(0xff000000, 0xff0000ff, 0) >>> 0, 0xff000000 >>> 0);
+  assert.equal(mix(0xff000000, 0xff0000ff, 1) >>> 0, 0xff0000ff >>> 0);
+  assert.equal((withAlpha(0xffffffff, 0) >>> 24) & 0xff, 0);
+});
+
+ok('widget registry covers the closed set exactly', () => {
+  const kinds = Object.values(W);
+  assert.equal(kinds.length, 28);
+  assert.equal(new Set(kinds).size, 28);
+  for (const k of kinds) assert.equal(typeof WIDGET_NAMES[k], 'string');
+  assert.equal(widgetName(W.Button), 'Button');
+  assert.equal(widgetName(9999), 'Unknown');
+});
+
+// ------------------------------------------------------------------- gallery
+const scene = galleryScene(theme);
+const variants = galleryVariants(theme);
+
+ok('gallery is a real, deep, immutable tree', () => {
+  assert.equal(scene.kind, W.Scaffold);
+  const count = walk(scene, () => {});
+  assert.ok(count > 40, `gallery too small: ${count}`);
+  assert.ok(Object.isFrozen(scene) && Object.isFrozen(scene.children));
+  assert.ok(Object.keys(variants).length >= 3);
+  for (const v of Object.values(variants)) assert.ok(walk(v, () => {}) > 10);
+  assert.notDeepEqual(variants.dashboard, variants.settings);
+});
+
+ok('text metrics are deterministic and platform-free', () => {
+  const a = measureText('Hello roseui', 16, 400);
+  const b = measureText('Hello roseui', 16, 400);
+  assert.deepEqual(a, b);
+  assert.ok(a.width > 0 && a.height > 0);
+  assert.equal(measureText('', 16, 400).width, 0);
+  assert.ok(measureText('WWWW', 16, 400).width > measureText('iiii', 16, 400).width);
+});
+
+// ----------------------------------------------------------------- pipeline
+const frame = buildFrame(scene, theme, viewport);
+
+ok('buildScene flattens into a consistent SoA tree', () => {
+  const s = frame.scene;
+  assert.equal(s.count, sceneNodeCount(s));
+  assert.ok(s.count > 40 && sceneDepth(s) >= 3);
+  assert.equal(s.parent[0], -1);
+  assert.equal(s.kind.length, s.count);
+  assert.equal(s.style.length, s.count);
+  for (let i = 0; i < s.count; i++) {
+    assert.ok(s.parent[i] < i || s.parent[i] === -1);
+    assert.ok(s.firstChild[i] === -1 || s.firstChild[i] > i);
+    assert.ok(s.nextSibling[i] === -1 || s.nextSibling[i] > i);
+    const st = s.style[i];
+    for (const [k, v] of Object.entries(st)) {
+      assert.ok(typeof v === 'number' && Number.isFinite(v), `style ${i}.${k} = ${v}`);
+    }
+    for (const idx of [st.textIdx, st.srcIdx, st.actionIdx]) {
+      assert.ok(idx === -1 || idx < s.strings.length);
+    }
+  }
+});
+
+ok('layout is a finite single pass with the viewport as root', () => {
+  const l = frame.layout;
+  assert.equal(l.count, frame.scene.count);
+  assert.equal(l.box.length, l.count * 4);
+  assert.equal(l.box[0], 0); assert.equal(l.box[1], 0);
+  assert.equal(l.box[2], viewport.width); assert.equal(l.box[3], viewport.height);
+  for (let i = 0; i < l.box.length; i++) assert.ok(Number.isFinite(l.box[i]), `box[${i}]`);
+  for (let i = 0; i < l.count; i++) {
+    assert.ok(l.box[i * 4 + 2] >= 0 && l.box[i * 4 + 3] >= 0);
+    assert.ok(Number.isFinite(l.contentW[i]) && Number.isFinite(l.contentH[i]));
+  }
+  assert.equal(hitTest(l, frame.scene, -100, -100), -1);
+  assert.deepEqual(Array.from(unionBox(l, new Uint32Array(0))), [0, 0, 0, 0]);
+});
+
+ok('paint emits valid ops in painter order', () => {
+  const d = frame.display;
+  // A pure layout container has no paint of its own, so ops < nodes is both
+  // legal and cheaper; what matters is a real, varied display list.
+  assert.ok(d.count > 30, `display list too small: ${d.count}`);
+  assert.ok(d.count < frame.scene.count * 12, `display list implausibly large: ${d.count}`);
+  assert.equal(d.rect.length, d.count * 4);
+  assert.equal(d.op.length, d.count);
+  const stats = displayListStats(d);
+  assert.equal(stats.ops, d.count);
+  assert.equal(Object.values(stats.byOp).reduce((a, b) => a + b, 0), d.count);
+  assert.ok((stats.byOp.Text ?? 0) > 0, 'no text ops were emitted');
+  assert.ok((stats.byOp.RoundedRect ?? 0) + (stats.byOp.Rect ?? 0) > 0, 'no fills were emitted');
+  assert.equal(Object.keys(opCounts(d)).length, Object.values(opCounts(d)).length);
+  for (let i = 0; i < d.count; i++) {
+    assert.ok(d.op[i] >= OP.Rect && d.op[i] <= OP.Border, `bad op ${d.op[i]}`);
+    assert.ok(d.node[i] < frame.scene.count, `bad node ${d.node[i]}`);
+    assert.ok(d.text[i] === NO_STRING || d.text[i] < d.strings.length);
+    assert.ok(Number.isFinite(d.rect[i * 4]));
+    assert.equal(typeof opName(d.op[i]), 'string');
+  }
+});
+
+// ---------------------------------------------------------------------- wire
+ok('wire header and op records match the frozen layout', () => {
+  const b = frame.bytes;
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  assert.equal(dv.getUint32(0, true) >>> 0, ROSE_MAGIC >>> 0);
+  assert.equal(dv.getUint16(4, true), ROSE_WIRE_VERSION);
+  assert.equal(dv.getFloat32(8, true), viewport.width);
+  assert.equal(dv.getFloat32(12, true), viewport.height);
+  assert.equal(dv.getUint32(16, true), frame.display.count);
+  assert.equal(frameBytes(frame.display), b.length);
+  assert.ok(b.length >= ROSE_HEADER_BYTES + frame.display.count * ROSE_OP_BYTES);
+  assert.equal(frame.hash, frameHash(b));
+  assert.equal(createHash('sha256').update(b).digest('hex'), frame.hash);
+});
+
+ok('wire round-trips every field, byte for byte', () => {
+  const b = encodeDisplayList(frame.display);
+  const d = decodeFrame(b);
+  assert.equal(d.count, frame.display.count);
+  assert.equal(d.width, frame.display.width);
+  assert.equal(d.height, frame.display.height);
+  assert.equal(d.hash, frame.hash);
+  assert.deepEqual(Array.from(d.op), Array.from(frame.display.op));
+  assert.deepEqual(Array.from(d.node), Array.from(frame.display.node));
+  assert.deepEqual(Array.from(d.rect), Array.from(frame.display.rect));
+  assert.deepEqual(Array.from(d.color), Array.from(frame.display.color));
+  assert.deepEqual(Array.from(d.param0), Array.from(frame.display.param0));
+  assert.deepEqual(Array.from(d.param1), Array.from(frame.display.param1));
+  assert.deepEqual(Array.from(d.text), Array.from(frame.display.text));
+  assert.deepEqual(d.strings, frame.display.strings);
+  assert.deepEqual(Array.from(encodeDisplayList(d)), Array.from(b));
+});
+
+ok('determinism: same inputs always give the same bytes', () => {
+  const a = buildFrame(scene, theme, viewport);
+  const c = buildFrame(scene, theme, viewport);
+  assert.deepEqual(Array.from(a.bytes), Array.from(frame.bytes));
+  assert.deepEqual(Array.from(c.bytes), Array.from(a.bytes));
+  assert.equal(a.hash, c.hash);
+  const svgA = renderSvg(a.display, theme);
+  const svgB = renderSvg(c.display, theme);
+  assert.equal(svgA, svgB);
+  assert.equal(svgHash(svgA), svgHash(svgB));
+});
+
+ok('a different theme changes the frame, deterministically', () => {
+  const dark = buildFrame(scene, darkTheme(), viewport);
+  const dark2 = buildFrame(scene, darkTheme(), viewport);
+  assert.notEqual(dark.hash, frame.hash);
+  assert.equal(dark.hash, dark2.hash);
+  const harmony = buildFrame(scene, harmonyTheme(), viewport);
+  assert.notEqual(harmony.hash, dark.hash);
+  assert.notEqual(harmony.hash, frame.hash);
+});
+
+ok('malformed frames are refused loudly', () => {
+  const bad = Uint8Array.from(frame.bytes);
+  bad[0] = 0;
+  assert.throws(() => decodeDisplayList(bad), /magic|ROSE/i);
+  assert.throws(() => decodeDisplayList(frame.bytes.subarray(0, 20)), /short|length|bounds|header/i);
+  const badVer = Uint8Array.from(frame.bytes);
+  badVer[4] = 99;
+  assert.throws(() => decodeDisplayList(badVer), /version/i);
+});
+
+// ------------------------------------------------------------------- rendering
+ok('SVG is complete, escaped and deterministic', () => {
+  const svg = renderSvg(frame.display, theme);
+  assert.ok(svg.startsWith('<svg'));
+  assert.ok(svg.includes('</svg>'));
+  assert.ok(svg.includes('<text'));
+  assert.ok(svg.includes('xmlns'));
+  assert.equal(svgHash(svg).length, 64);
+  assert.ok(!svg.includes('NaN') && !svg.includes('Infinity'));
+});
+
+ok('PNG is a real, inflated image with the right dimensions', () => {
+  const png = renderPng(frame.display, theme);
+  assert.deepEqual(Array.from(png.subarray(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+  const dv = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  assert.equal(dv.getUint32(16, false), Math.ceil(frame.display.width));
+  assert.equal(dv.getUint32(20, false), Math.ceil(frame.display.height));
+  assert.equal(dv.getUint8(24), 8);   // bit depth
+  assert.equal(dv.getUint8(25), 6);   // RGBA
+  // collect IDAT and inflate it
+  let at = 8;
+  const idat: Buffer[] = [];
+  while (at < png.length) {
+    const len = dv.getUint32(at, false);
+    const type = String.fromCharCode(...png.subarray(at + 4, at + 8));
+    if (type === 'IDAT') idat.push(Buffer.from(png.subarray(at + 8, at + 8 + len)));
+    at += 12 + len;
+    if (type === 'IEND') break;
+  }
+  assert.ok(idat.length > 0);
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const w = Math.ceil(frame.display.width);
+  assert.equal(raw.length, (w * 4 + 1) * Math.ceil(frame.display.height));
+  assert.equal(raw[0], 0); // filter byte 0
+  const ppm = renderPpm(frame.display, theme);
+  assert.equal(Buffer.from(ppm.subarray(0, 2)).toString('ascii'), 'P6');
+});
+
+// ------------------------------------------------------------------------ diff
+ok('diff finds real changes and skips untouched nodes', () => {
+  const names = Object.keys(variants).sort();
+  const a = variants[names[0]];
+  const b = variants[names[names.length - 1]];
+  const same = diffWidgets(a, a);
+  assert.equal(same.dirty.length, 0);
+  assert.equal(same.unchanged, walk(a, () => {}));
+  assert.equal(same.structural, false);
+  const changed = diffWidgets(a, b, frame.layout);
+  assert.ok(changed.dirty.length > 0);
+  assert.ok(changed.unchanged > 0);
+  assert.ok(changed.added + changed.removed >= 0);
+  assert.equal(changed.dirtyRect.length, 4);
+  const report = applyPatch(changed, frame.layout);
+  assert.ok(report.repaintNodes <= report.fullRepaintNodes);
+  assert.ok(patchRatio(changed, walk(a, () => {})) >= 0);
+});
+
+// ---------------------------------------------------------------------- shells
+const shellOpts: Omit<RoseShellOptions, 'target'> = {
+  appId: 'dev.rosetack.gallery', appName: 'RoseTack', version: '0.1.0',
+  frame: frame.bytes, viewport,
+};
+
+const ALL_TARGETS = [
+  'android', 'ios', 'harmony', 'harmony-pc', 'desktop',
+  'mac', 'linux', 'win', 'weapp', 'alipay', 'qq', 'web', 'host',
+] as const;
+
+ok('every one-stop target is registered and emits real files', () => {
+  for (const t of ALL_TARGETS) assert.ok(ROSETACK_TARGETS.includes(t as never), `missing target ${t}`);
+  assert.equal(ROSETACK_TARGETS.length, ALL_TARGETS.length);
+  assert.ok(capabilitiesOf('harmony-pc').length > 0);
+  assert.ok(capabilitiesOf('mac').some((c) => c.includes('adaptive')));
+  assert.throws(() => emitShell('nope' as never, shellOpts), /unknown|unsupported|target/i);
+});
+
+const b64 = Buffer.from(frame.bytes).toString('base64');
+for (const target of ALL_TARGETS.filter((t) => t !== 'host')) {
+  ok(`${target} shell decodes the IDENTICAL frame`, () => {
+    const shell = emitShell(target, shellOpts);
+    const files = Object.entries(shell.files);
+    assert.ok(files.length >= 3, `${target} emitted only ${files.length} files`);
+    for (const [name, body] of files) {
+      assert.ok(name.length > 0 && !name.includes('..'), `bad path ${name}`);
+      assert.ok(typeof body === 'string' && body.length > 20, `${name} is empty`);
+      assert.ok(!body.includes('TODO') && !body.includes('placeholder implementation'));
+    }
+    assert.ok(shell.entry.length > 0);
+    assert.ok(shell.capabilities.length > 0);
+    // The frame itself must be present somewhere in the generated tree.
+    const joined = files.map(([, v]) => v).join('\n');
+    assert.ok(joined.includes(b64) || joined.includes('frame.bin'), `${target} has no frame`);
+  });
+}
+
+ok('HarmonyOS PC is a distinct PC-class target, not a rename', () => {
+  const phone = emitShell('harmony', shellOpts);
+  const pc = emitShell('harmony-pc', shellOpts);
+  const phoneMod = Object.entries(phone.files).find(([n]) => n.endsWith('module.json5'));
+  const pcMod = Object.entries(pc.files).find(([n]) => n.endsWith('module.json5'));
+  assert.ok(phoneMod && pcMod);
+  assert.notEqual(phoneMod[1], pcMod[1]);
+  assert.ok(pcMod[1].includes('2in1') || pcMod[1].includes('pc'));
+  const pcAll = Object.values(pc.files).join('\n').toLowerCase();
+  for (const feature of ['window', 'hover', 'key']) {
+    assert.ok(pcAll.includes(feature), `PC shell missing ${feature}`);
+  }
+  assert.ok(capabilitiesOf('harmony-pc').some((c) => c.includes('window')));
+});
+
+// ------------------------------------------------------------- showcase demo
+ok('showcase covers all 28 widgets, 5 states and 16 palette slots', () => {
+  const widths = showcaseBreakpoints();
+  assert.ok(widths.length >= 3);
+  assert.ok(SHOWCASE_CATEGORIES.length >= 6);
+  for (const w of widths) {
+    const root = showcaseScene(theme, w);
+    const scene2 = buildScene(root, theme);
+    const kinds = new Set(Array.from(scene2.kind));
+    assert.equal(kinds.size, 28, `width ${w} covers ${kinds.size} widget kinds`);
+    assert.ok(scene2.count > 150 && scene2.count < 500, `width ${w} has ${scene2.count} nodes`);
+    const layout = layoutScene(scene2, { width: w, height: 4000, density: 2 }, measureText);
+    for (const v of layout.box) assert.ok(Number.isFinite(v));
+    assert.ok(layout.contentH[0] > 1000, 'catalog has no scrollable content');
+    const dl = paintScene(scene2, layout, theme);
+    assert.ok(dl.count > 100);
+    // Adaptive: a narrower width really produces a different frame.
+    const bytes = encodeDisplayList(dl);
+    assert.ok(bytes.length > 1000);
+    narrowHashes.set(w, frameHash(bytes));
+  }
+  assert.equal(new Set(narrowHashes.values()).size, widths.length,
+    'every breakpoint must compile to a distinct frame');
+});
+
+ok('state and variant produce distinct pixels', () => {
+  const probe = (state: number, variant: number): number => {
+    const s = buildScene(showcaseScene(theme, 1280), theme);
+    // Same tree, one node's state/variant overridden: compare that node's ops.
+    const target = 5;
+    s.style[target].state = state;
+    s.style[target].variant = variant;
+    const l = layoutScene(s, { width: 1280, height: 3600, density: 2 }, measureText);
+    const d = paintScene(s, l, theme);
+    let acc = 0;
+    for (let i = 0; i < d.count; i++) if (d.node[i] === target) acc = (acc * 31 + d.color[i]) >>> 0;
+    return acc;
+  };
+  const base = probe(0, 0);
+  assert.notEqual(probe(4, 0), base, 'disabled state must change color');
+  assert.notEqual(probe(0, 2), base, 'danger variant must change color');
+  assert.notEqual(probe(3, 0), base, 'focus state must add a ring');
+});
+
+ok('adaptive frame sets are shipped to every shell', () => {
+  const frames: RoseAdaptiveFrame[] = showcaseBreakpoints().map((w) => {
+    const f = buildFrame(showcaseScene(theme, w), theme,
+      { width: w, height: 3600, density: 2 });
+    return { minWidth: w, width: w, height: 3600, frame: f.bytes };
+  });
+  for (const target of ['web', 'mac', 'linux', 'win', 'weapp', 'alipay', 'qq'] as const) {
+    const shell = emitShell(target, { ...shellOpts, frames });
+    const joined = Object.values(shell.files).join('\n');
+    for (const a of frames) {
+      const b = Buffer.from(a.frame).toString('base64');
+      assert.ok(joined.includes(b), `${target} missing adaptive frame at ${a.minWidth}px`);
+    }
+  }
+  const web = emitShell('web', { ...shellOpts, frames });
+  assert.ok(web.files['index.html'].includes('<title>RoseTack</title>'));
+  assert.ok(web.files['rosetack.js'].includes('ROSE_ADAPTIVE_FRAMES'));
+});
+
+ok('border props make light swatches visible', () => {
+  const s = buildScene(showcaseScene(theme, 1280), theme);
+  let bordered = 0;
+  for (let i = 0; i < s.count; i++) {
+    if (s.style[i].borderW > 0) bordered++;
+  }
+  assert.ok(bordered >= 16, `only ${bordered} bordered nodes; 16 palette swatches need outlines`);
+  const f = buildFrame(showcaseScene(theme, 1280), theme,
+    { width: 1280, height: 3600, density: 2 });
+  const borders = opCounts(f.display).Border ?? 0;
+  assert.ok(borders >= 16, `only ${borders} border ops`);
+});
+
+ok('chart caption reserves a band above the bars', () => {
+  const root = showcaseScene(theme, 1280);
+  const s = buildScene(root, theme);
+  const l = layoutScene(s, { width: 1280, height: 3600, density: 2 }, measureText);
+  const d = paintScene(s, l, theme);
+  for (let i = 0; i < s.count; i++) {
+    if (s.kind[i] !== W.Chart) continue;
+    const boxH = l.box[i * 4 + 3];
+    let textH = -1, minBarY = Infinity, barCount = 0;
+    for (let j = 0; j < d.count; j++) {
+      if (d.node[j] !== i) continue;
+      if (d.op[j] === OP.Text) textH = d.rect[j * 4 + 3];
+      if (d.op[j] === OP.Rect) { minBarY = Math.min(minBarY, d.rect[j * 4 + 1]); barCount++; }
+    }
+    assert.ok(barCount >= 2, 'chart drew no bars');
+    assert.ok(textH > 0 && textH < boxH * 0.35, `caption box ${textH} not a top band of ${boxH}`);
+    assert.ok(minBarY >= l.box[i * 4 + 1] + textH - 1, 'a bar overlaps the caption band');
+  }
+});
+
+ok('clip scopes are balanced and contain their own children', () => {
+  const s = buildScene(showcaseScene(theme, 1280), theme);
+  const l = layoutScene(s, { width: 1280, height: 3720, density: 2 }, measureText);
+  const d = paintScene(s, l, theme);
+  let depth = 0;
+  const openAt = new Map<number, number>();
+  for (let i = 0; i < d.count; i++) {
+    if (d.op[i] === OP.Clip) {
+      openAt.set(i, depth);
+      depth++;
+    } else if (d.op[i] === OP.Restore) {
+      depth--;
+      assert.ok(depth >= 0, 'a Restore ran before its Clip');
+    }
+  }
+  assert.equal(depth, 0, 'unbalanced clip scopes');
+  // A clipped node's own text must be painted INSIDE its scope, so the clip
+  // actually bounds it.
+  for (let i = 0; i < s.count; i++) {
+    if (s.style[i].clip !== 1) continue;
+    const clipIdx = d.node.indexOf(i);
+    let clipPos = -1;
+    for (let k = 0; k < d.count; k++) if (d.op[k] === OP.Clip && d.node[k] === i) { clipPos = k; break; }
+    if (clipPos < 0) continue;
+    let restorePos = -1;
+    for (let k = clipPos + 1; k < d.count; k++)
+      if (d.op[k] === OP.Restore && d.node[k] === i) { restorePos = k; break; }
+    assert.ok(restorePos > clipPos, 'clip without a later restore');
+    if (s.style[i].textIdx >= 0) {
+      let textPos = -1;
+      for (let k = clipPos + 1; k < restorePos; k++)
+        if (d.op[k] === OP.Text && d.node[k] === i) { textPos = k; break; }
+      assert.ok(textPos > 0, 'clipped node painted its text outside the scope');
+    }
+  }
+});
+
+ok('the showcase exercises all eleven opcodes', () => {
+  const s = buildScene(showcaseScene(theme, 1280), theme);
+  const l = layoutScene(s, { width: 1280, height: 3720, density: 2 }, measureText);
+  const d = paintScene(s, l, theme);
+  const seen = new Set<number>();
+  for (let i = 0; i < d.count; i++) seen.add(d.op[i]);
+  for (const code of Object.values(OP)) {
+    assert.ok(seen.has(code), `opcode ${code} (${opName(code)}) never emitted`);
+  }
+});
+
+ok('grid derives cell width from its container, so it reflows', () => {
+  const widths = [390, 768, 1280, 1920];
+  const cellWidths: number[] = [];
+  for (const w of widths) {
+    const s = buildScene(showcaseScene(theme, w), theme);
+    const l = layoutScene(s, { width: w, height: 4000, density: 2 }, measureText);
+    let found = 0;
+    for (let i = 0; i < s.count; i++) {
+      if (s.kind[i] !== W.Grid) continue;
+      found++;
+      const cells: number[] = [];
+      for (let c = s.firstChild[i]; c !== -1; c = s.nextSibling[c]) {
+        cells.push(l.box[c * 4 + 2]);
+        // A grid cell must sit inside the grid's own box.
+        assert.ok(l.box[c * 4] >= l.box[i * 4] - 0.5);
+        assert.ok(l.box[c * 4] + l.box[c * 4 + 2] <= l.box[i * 4] + l.box[i * 4 + 2] + 0.5,
+          'grid cell overflows its container');
+      }
+      assert.ok(cells.length >= 2, 'grid has no cells');
+      // Cells share the row evenly (a grid, not a flow).
+      for (const cw of cells) assert.ok(Math.abs(cw - cells[0]!) < 0.01, 'grid cells differ in width');
+      cellWidths.push(cells[0]!);
+    }
+    assert.ok(found > 0, `no grid node at width ${w}`);
+  }
+  // Different container widths must produce different cell widths.
+  assert.ok(new Set(cellWidths).size > 1, 'grid cells never changed width');
+});
+
+ok('scroll and interaction roundtrips are byte-exact', () => {
+  // Scroll away and back restores the top frame; toggle/untoggle restores it too. A stale
+  // interaction value or a lost scroll offset would break one of these.
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(showcaseScene(theme, 1280))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  const enc = (h: number) => Buffer.from(e.relayout(1280, h)).toString('base64');
+  const top = enc(800);
+  e.setScroll(800); e.relayout(1280, 800);
+  const scrolled = enc(800);
+  assert.notEqual(scrolled, top, 'scroll must repaint');
+  e.setScroll(0); e.relayout(1280, 800);
+  assert.equal(enc(800), top, 'scroll back did not restore the top frame');
+  // The toggle assertions need the switch on screen: relayout the full
+  // catalog height first (a culled control repaints nothing).
+  const fullTop = enc(4200);
+  e.toggle('inputs.on.toggle'); e.relayout(1280, 4200);
+  const flipped = enc(4200);
+  assert.notEqual(flipped, fullTop, 'toggle must repaint');
+  e.toggle('inputs.on.toggle'); e.relayout(1280, 4200);
+  assert.equal(enc(4200), fullTop, 'toggle roundtrip did not restore the frame');
+  // And the 800-window frame is unaffected by the culled toggles.
+  assert.equal(enc(800), top, 'culled interaction leaked into the window frame');
+});
+
+ok('the host measurer overrides the built-in fallback', () => {
+  // A JSC host (the mac shell) has no canvas: it injects ROSE_MEASURE. Auto-sized text (no
+  // authored width/height) sizes from the measurer …
+  const g = globalThis as Record<string, unknown>;
+  const tall = (text: string, fontSize: number, fontWeight: number) => {
+    const base = measureText(text, fontSize, fontWeight);
+    return { width: base.width, height: base.height * 4 };
+  };
+  g.ROSE_MEASURE = tall;
+  const root = roseColumn({ key: 'r', dir: 'column' },
+    roseText({ key: 't', text: 'auto sized', font: 'body' }));
+  const e = roseBrowserEngine({
+    trees: [{ minWidth: 390, tree: root }],
+    theme: JSON.parse(JSON.stringify(theme)),
+    density: 1,
+  });
+  e.init();
+  e.relayout(393, 40);
+  const withHost = e.contentHeight;
+  delete g.ROSE_MEASURE;
+  const e2 = roseBrowserEngine({
+    trees: [{ minWidth: 390, tree: root }],
+    theme: JSON.parse(JSON.stringify(theme)),
+    density: 1,
+  });
+  e2.init();
+  e2.relayout(393, 40);
+  assert.ok(withHost > e2.contentHeight,
+    'host measurer must change the layout (with=' + withHost + ' without=' + e2.contentHeight + ')');
+});
+
+
+ok('scrolled frames decode with a valid string table', () => {
+  // The Android shell froze at the top because scrolled frames silently failed
+  // RoseTackFrame.decode.
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(showcaseScene(theme, 540))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(540, 1069);
+  e.setScroll(858);
+  const frame = e.relayout(540, 1069);
+  const dv = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const HEADER = 32, OP = 40;
+  assert.equal(dv.getInt32(0, true), 0x524f5345, 'magic');
+  const opCount = dv.getUint32(16, true);
+  const strCount = dv.getUint32(20, true);
+  assert.ok(HEADER + opCount * OP <= frame.length, 'op table in bounds');
+  let p = HEADER + opCount * OP;
+  let decoded = 0;
+  for (let s2 = 0; s2 < strCount; s2++) {
+    if (p + 4 > frame.length) throw new Error('truncated string length');
+    const len = dv.getInt32(p, true);
+    p += 4;
+    if (len < 0 || len > frame.length - p) throw new Error('truncated string');
+    new TextDecoder().decode(frame.subarray(p, p + len));
+    p += len;
+    decoded++;
+  }
+  assert.equal(decoded, strCount, 'string table parses');
+});
+
+ok('native build reports a real web artifact and skips absent SDKs', () => {  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'roseui-build-'));
+  try {
+    const webDir = path.join(out, 'web');
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.writeFileSync(path.join(webDir, 'index.html'), '<!doctype html>');
+    fs.writeFileSync(path.join(webDir, 'frame.bin.embed.js'), 'export const ROSE_FRAME_B64="";');
+    const web = buildTarget('web', out, 'RoseTack');
+    assert.equal(web.status, 'built');
+    assert.ok(web.artifact.endsWith('index.html'));
+    const missing = buildTarget('ios', out, 'RoseTack');
+    assert.equal(missing.status, 'skipped');
+    const noTree = buildTarget('linux', path.join(out, 'none'), 'RoseTack');
+    assert.equal(noTree.status, 'skipped');
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});
+
+// ------------------------------------------------------------------ benchmark
+ok('benchmark measures a real pipeline and reports a repaint saving', () => {
+  const b = benchFrame(scene, theme, viewport, 12);
+  assert.equal(b.iterations, 12);
+  assert.ok(b.framesPerSecond > 0 && Number.isFinite(b.msPerFrame));
+  assert.ok(b.nodes > 40 && b.ops > 40 && b.bytes > 1000);
+  assert.ok(b.fullRepaintNodes >= b.repaintNodes);
+  assert.ok(b.savedPercent >= 0 && b.savedPercent <= 100);
+  console.log(`    ${b.framesPerSecond} frames/s, ${b.msPerFrame} ms/frame, ${b.nodes} nodes, ${b.ops} ops, ${b.bytes} bytes, ${b.savedPercent}% repaint saved`);
+});
+
+console.log(`\nAll roseui checks passed - ${checks} assertions.`);

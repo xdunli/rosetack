@@ -1,0 +1,647 @@
+/**
+ * roseui browser engine - the web shell's layout engine.
+ *
+ * The browser runs the SAME pipeline as every native shell:
+ * buildScene -> layoutScene -> paintScene -> encodeDisplayList. Nothing here
+ * reimplements layout or paint; the browser only owns the two things a shell
+ * owns - the viewport and the text metrics.
+ *
+ * No node builtins: the wire codec (encode) and the metric table (host.ts)
+ * are browser-safe, and hashing (node:crypto) lives in hash.ts, which this
+ * module never imports - a browser frame carries no sha256.
+ *
+ * The scene is built ONCE (the authored tree and the theme are fixed) and
+ * reused for every relayout, so a resize costs one layout + one paint + one
+ * encode and no tree rebuild. The output is byte-deterministic for a given
+ * (tree, theme, width, height).
+ */
+import { W } from './contract.js';
+import type {
+  RoseLayout, RoseProps, RoseScene, RoseStyle, RoseTheme, RoseTypeScale, RoseViewport, RoseWidget,
+  TextMeasurer, WidgetKind,
+} from './contract.js';
+import { buildScene } from './scene.js';
+import { layoutScene } from './layout.js';
+import { paintScene } from './paint.js';
+import { encodeDisplayList } from './wire.js';
+import { measureText as hostMeasureText } from './host.js';
+import { roseTheme } from './theme.js';
+
+/* --------------------------------------------------------------- serialized */
+
+/** The JSON widget tree the shell injects (plain data, no builder objects). */
+export interface RoseSerializedWidget {
+  readonly kind: number;
+  readonly props?: Readonly<Record<string, unknown>> | null;
+  readonly children?: readonly RoseSerializedWidget[] | null;
+}
+
+/** The JSON theme the shell injects (the RoseTheme shape, untyped). */
+export type RoseSerializedTheme = Readonly<Record<string, unknown>>;
+
+export interface RoseBrowserEngineOptions {
+  /** Serialized widget tree. Defaults to `globalThis.ROSE_SCENE`. */
+  readonly tree?: RoseSerializedWidget | string;
+  /**
+   * One tree per width breakpoint. A resize picks the nearest breakpoint at
+   * or below the window width (the structural change, e.g. column count) and
+   * then lays THAT tree out at the exact width, so everything between
+   * breakpoints genuinely reflows.
+   */
+  readonly trees?: readonly { readonly minWidth: number; readonly tree: RoseSerializedWidget | string }[];
+  /** Serialized theme. Defaults to `globalThis.ROSE_THEME`. */
+  readonly theme?: RoseSerializedTheme | string;
+  /** Injectable text measurer (the shell may pass a canvas-backed one). */
+  readonly measure?: TextMeasurer;
+  /** Font family for the built-in canvas measurer; defaults to the theme's. */
+  readonly fontFamily?: string;
+  /** Viewport density (logical pixels are unaffected; kept for the shells). */
+  readonly density?: number;
+}
+
+export interface RoseBrowserEngine {
+  /** (Re)build the scene from the tree + theme. Reads the globals by default. */
+  init(): void;
+  /** Layout + paint + encode at this viewport size; returns the ROSE FRAME. */
+  relayout(width: number, height: number): Uint8Array;
+  /** Byte length of the last encoded frame. */
+  readonly frameBytes: number;
+  /** Logical width of the last encoded frame. */
+  readonly frameWidth: number;
+  /** Logical height of the last encoded frame. */
+  readonly frameHeight: number;
+  /** Op count of the last encoded frame. */
+  readonly opCount: number;
+  /** Natural content height at the last relayout width (>= frame height). */
+  readonly contentHeight: number;
+  /** The clamped document offset the engine actually rendered at. Hosts
+   *  accumulate deltas against THIS value, never their own guess. */
+  readonly currentScrollY: number;
+  /** Mark the node with this action id as pressed; null clears it. The next
+   *  relayout repaints it in the pressed colors - one style write, no rebuild. */
+  setPressed(action: string | null): void;
+  /** Flip a Switch by action id. Returns the new value or null. */
+  toggle(action: string): number | null;
+  /** Set a Tabs' active index by action id. */
+  select(action: string, index: number): void;
+  /** Set a Slider's value by action id as a ratio 0..1 of its max. */
+  setValue(action: string, ratio: number): void;
+  /** Replace an Input's text by action id. The next relayout re-measures and
+   *  repaints the field with the new string. */
+  setText(action: string, text: string): void;
+  /** The current text of the node with this action id (authored or set via
+   *  setText). Empty when the node is absent or not an Input. */
+  nodeText(action: string): string;
+  /** Scroll the document: the next relayout paints only the window at this
+   *  offset, culled against the viewport height. */
+  setScroll(offset: number): void;
+  /** Locate a node's layout box by action id, or null. Lets the shell turn a
+   *  pointer position into a control-relative ratio without re-decoding. */
+  nodeRect(action: string): { x: number; y: number; w: number; h: number } | null;
+  /** Deepest visible interactive node whose box contains the point; returns
+   *  its action id and layout box, or null. The shells' hit-test entry. */
+  hitTest(x: number, y: number): { action: string; kind: number; x: number; y: number; w: number; h: number } | null;
+  /** Node count of the scene. */
+  readonly nodeCount: number;
+  /** Swap the theme and rebuild the scene (the next relayout uses it). */
+  setTheme(theme: RoseSerializedTheme | string): void;
+}
+
+/* ------------------------------------------------------------------ helpers */
+
+const VALID_KINDS = new Set<number>(Object.values(W));
+
+const num = (value: unknown, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+
+const numList = (value: unknown, fallback: readonly number[]): number[] => {
+  if (!Array.isArray(value)) return fallback.slice();
+  const out: number[] = new Array(value.length);
+  for (let i = 0; i < value.length; i++) out[i] = num(value[i], 0);
+  return out;
+};
+
+const asObject = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' ? value as Record<string, unknown> : {};
+
+/** Read a global the shell injects (window.ROSE_SCENE, window.ROSE_THEME). */
+function readGlobal(name: string): unknown {
+  const g = globalThis as unknown as Record<string, unknown>;
+  if (g[name] !== undefined) return g[name];
+  const w = g.window as Record<string, unknown> | undefined;
+  return w?.[name];
+}
+
+function asTree(value: unknown): RoseSerializedWidget {
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value) as RoseSerializedWidget;
+    } catch (err) {
+      throw new Error(`roseui browser engine: the injected scene is not valid JSON (${(err as Error).message})`);
+    }
+  }
+  return value as RoseSerializedWidget;
+}
+
+/* --------------------------------------------------------------- rehydrate */
+
+interface MutableNode {
+  kind: WidgetKind;
+  props: RoseProps;
+  children: MutableNode[];
+}
+
+function mutableNode(src: RoseSerializedWidget): MutableNode {
+  if (!src || typeof src !== 'object')
+    throw new Error('roseui browser engine: a widget node is not an object');
+  const kind = src.kind;
+  if (typeof kind !== 'number' || !VALID_KINDS.has(kind))
+    throw new Error(`roseui browser engine: unknown widget kind ${String(kind)}`);
+  const props: RoseProps = {};
+  const raw = asObject(src.props);
+  for (const key of Object.keys(raw)) {
+    if (key === '__proto__') continue;
+    const value = raw[key];
+    // Only JSON primitives reach a style; everything else is dropped, so a
+    // hostile payload cannot smuggle objects into the scene.
+    if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
+      props[key] = value;
+  }
+  return { kind: kind as WidgetKind, props, children: [] };
+}
+
+/**
+ * Rebuild real widget objects from the serialized `{kind, props, children}`
+ * tree, so buildScene sees exactly what the `rose*()` builders produce.
+ * Iterative: an explicit stack, so a deep authored tree cannot blow the
+ * JavaScript call stack.
+ */
+export function rehydrateWidget(root: RoseSerializedWidget): RoseWidget {
+  const rootNode = mutableNode(root);
+  const stack: Array<{ node: MutableNode; src: RoseSerializedWidget }> = [
+    { node: rootNode, src: root },
+  ];
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    const kids = Array.isArray(frame.src.children) ? frame.src.children : [];
+    for (const child of kids) {
+      const node = mutableNode(child);
+      frame.node.children.push(node);
+      stack.push({ node, src: child });
+    }
+  }
+  return rootNode as unknown as RoseWidget;
+}
+
+/* -------------------------------------------------------------------- theme */
+
+/** Rebuild a RoseTheme from the serialized JSON, filling every gap from the
+ *  built-in light theme. Wrong types never reach a style: a bad number
+ *  becomes the theme's own value. */
+export function normalizeTheme(input: RoseSerializedTheme | string): RoseTheme {
+  const raw = typeof input === 'string' ? asObject(parseJson(input, 'theme')) : asObject(input);
+  const base = roseTheme('light');
+  const name = raw.name === 'dark' || raw.name === 'harmony' ? raw.name : 'light';
+  const paletteRaw = asObject(raw.palette);
+  const palette = { ...base.palette };
+  for (const key of Object.keys(base.palette) as (keyof typeof palette)[]) {
+    const value = paletteRaw[key];
+    if (typeof value === 'number' && Number.isFinite(value)) palette[key] = value >>> 0;
+  }
+  const typeRaw = asObject(raw.type);
+  const type = {} as RoseTypeScale;
+  for (const key of Object.keys(base.type) as (keyof RoseTypeScale)[]) {
+    const level = asObject(typeRaw[key]);
+    const b = base.type[key];
+    type[key] = {
+      size: num(level.size, b.size),
+      weight: num(level.weight, b.weight),
+      lineHeight: num(level.lineHeight, b.lineHeight),
+      tracking: num(level.tracking, b.tracking),
+    };
+  }
+  const elevationRaw = Array.isArray(raw.elevation) ? raw.elevation : base.elevation;
+  const elevation = elevationRaw.map((e) => {
+    const level = asObject(e);
+    const b = base.elevation[0];
+    return {
+      blur: num(level.blur, b.blur),
+      y: num(level.y, b.y),
+      alpha: num(level.alpha, b.alpha),
+    };
+  });
+  const motionRaw = asObject(raw.motion);
+  const motionBase = base.motion;
+  const ease = numList(motionRaw.ease, motionBase.ease);
+  const spring = numList(motionRaw.spring, motionBase.spring);
+  return {
+    name,
+    palette,
+    space: numList(raw.space, base.space),
+    radius: numList(raw.radius, base.radius),
+    type,
+    elevation,
+    motion: {
+      fast: num(motionRaw.fast, motionBase.fast),
+      normal: num(motionRaw.normal, motionBase.normal),
+      slow: num(motionRaw.slow, motionBase.slow),
+      ease: [ease[0] ?? 0, ease[1] ?? 0, ease[2] ?? 0, ease[3] ?? 1] as typeof motionBase.ease,
+      spring: [spring[0] ?? 0, spring[1] ?? 0, spring[2] ?? 0, spring[3] ?? 1] as typeof motionBase.spring,
+    },
+    fontFamily: typeof raw.fontFamily === 'string' ? raw.fontFamily : base.fontFamily,
+    minTouch: num(raw.minTouch, base.minTouch),
+  };
+}
+
+function parseJson(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`roseui browser engine: the injected ${what} is not valid JSON (${(err as Error).message})`);
+  }
+}
+
+/* ---------------------------------------------------------------- measurer */
+
+/**
+ * A measurer backed by the real font metrics of the browser, through
+ * CanvasRenderingContext2D.measureText. Returns null when there is no
+ * canvas (a worker, a server, a test), so the caller can fall back.
+ */
+export function roseCanvasMeasurer(fontFamily?: string): TextMeasurer | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const family = fontFamily && fontFamily.trim().length > 0 ? fontFamily : 'sans-serif';
+  return (text: string, fontSize: number, fontWeight: number) => {
+    const fs = Number.isFinite(fontSize) ? fontSize : 0;
+    const weight = Number.isFinite(fontWeight)
+      ? Math.max(100, Math.min(900, fontWeight)) : 400;
+    // Same line splitting as the host metric table: CRLF -> LF, then split.
+    const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+    let width = 0;
+    if (fs > 0) {
+      ctx.font = `${weight} ${fs}px ${family}`;
+      for (const line of lines) {
+        const w = ctx.measureText(line).width;
+        if (w > width) width = w;
+      }
+    }
+    // Same line box as the host metric table (fs * 1.25 per line), so a
+    // browser frame and a native frame agree on the text box height.
+    return { width, height: fs * 1.25 * lines.length };
+  };
+}
+
+/* ------------------------------------------------------------------ engine */
+
+class BrowserEngine implements RoseBrowserEngine {
+  private readonly opts: RoseBrowserEngineOptions;
+  private readonly density: number;
+  private readonly trees: readonly { readonly minWidth: number; readonly tree: RoseWidget }[];
+  private tree: RoseWidget | null = null;
+  private activeMinWidth = -1;
+  private theme: RoseTheme | null = null;
+  private scene: RoseScene | null = null;
+  private measure: TextMeasurer | null = null;
+  private bytes = 0;
+  private width = 0;
+  private height = 0;
+  private ops = 0;
+  private content = 0;
+  private pressedAction: string | null = null;
+  private pristineState: (number | undefined)[] = [];
+  /** Interaction values keyed by action id, applied to every relayout:
+   *  switches { on: 0|1 }, tabs { index }. Survives structural tree swaps. */
+  private switches = new Map<string, number>();
+  private tabSelections = new Map<string, number>();
+  /** Slider values keyed by action id, stored as ratios 0..1 (value = ratio*max). */
+  private sliders = new Map<string, number>();
+  /** Input text keyed by action id; applied by mutating the widget tree. */
+  private inputs = new Map<string, string>();
+  /** True when text changes have not been rebuilt into the scene yet. */
+  private setTextDirty = false;
+  private scrollY = 0;
+  /** The action id whose text changes, kept alongside the map for the walk. */
+  private inputActions: string[] = [];
+  private lastLayout: RoseLayout | null = null;
+
+  constructor(opts: RoseBrowserEngineOptions = {}) {
+    this.opts = opts;
+    this.density = num(opts.density, 1);
+    this.trees = Array.isArray(opts.trees) && opts.trees.length > 0
+      ? opts.trees.map((t) => ({
+        minWidth: num(t.minWidth, 0),
+        tree: rehydrateWidget(asTree(t.tree as never)),
+      }))
+      : [];
+  }
+
+  init(): void {
+    if (this.trees.length > 0) {
+      // Breakpoint mode: the tree swaps at structural breakpoints; widths in
+      // between relayout the same tree continuously.
+      this.theme = normalizeTheme(
+        (this.opts.theme ?? readGlobal('ROSE_THEME')) as RoseSerializedTheme | string);
+      this.measure = null;
+      this.selectTree(Number.NaN);
+      return;
+    }
+    const treeInput = this.opts.tree ?? readGlobal('ROSE_SCENE');
+    const themeInput = this.opts.theme ?? readGlobal('ROSE_THEME');
+    if (treeInput === undefined || treeInput === null)
+      throw new Error('roseui browser engine: no scene - inject window.ROSE_SCENE (the JSON widget tree) or pass options.tree');
+    if (themeInput === undefined || themeInput === null)
+      throw new Error('roseui browser engine: no theme - inject window.ROSE_THEME (the JSON theme) or pass options.theme');
+    this.tree = rehydrateWidget(asTree(treeInput));
+    this.theme = normalizeTheme(themeInput as RoseSerializedTheme | string);
+    this.scene = buildScene(this.tree, this.theme);
+    this.measure = this.resolveMeasure(this.theme);
+    this.bytes = 0;
+    this.width = 0;
+    this.height = 0;
+    this.ops = 0;
+  }
+
+  /** Measurer precedence: host-injected opts.measure > the host-native
+   *  ROSE_MEASURE global (JSC hosts without a canvas) > the canvas
+   *  measurer > the fixed em table. */
+  private resolveMeasure(theme: RoseTheme): TextMeasurer {
+    if (this.opts.measure) return this.opts.measure;
+    const g = globalThis as { ROSE_MEASURE?: TextMeasurer };
+    if (typeof g.ROSE_MEASURE === 'function') return g.ROSE_MEASURE;
+    return roseCanvasMeasurer(this.opts.fontFamily ?? theme.fontFamily)
+      ?? hostMeasureText;
+  }
+
+  setTheme(theme: RoseSerializedTheme | string): void {
+    this.theme = normalizeTheme(theme);
+    if (this.tree) {
+      this.scene = buildScene(this.tree, this.theme);
+      this.bytes = 0;
+      this.width = 0;
+      this.height = 0;
+      this.ops = 0;
+      this.pressedAction = null;
+      this.pristineState = [];
+      this.switches.clear();
+      this.tabSelections.clear();
+      this.sliders.clear();
+      this.inputs.clear();
+    }
+  }
+
+  /** Pick the breakpoint tree for this width; rebuild the scene on change. */
+  private selectTree(width: number): void {
+    let chosen = this.trees[0]!;
+    for (const t of this.trees) {
+      if (t.minWidth <= width && t.minWidth >= chosen.minWidth) chosen = t;
+    }
+    if (chosen.minWidth !== this.activeMinWidth || !this.scene) {
+      this.tree = chosen.tree;
+      this.activeMinWidth = chosen.minWidth;
+      this.scene = buildScene(this.tree!, this.theme!);
+      this.measure = this.resolveMeasure(this.theme!);
+      // A structural swap resets the pressed mark (momentary state), but
+      // switch/tab VALUES survive: they are the user's data, not a gesture.
+      this.pressedAction = null;
+      this.pristineState = [];
+    }
+  }
+
+  /**
+   * Interaction state, Flutter's setState in miniature: mark the node whose
+   * action id matches as pressed (or clear it), then relayout repaints it in
+   * the pressed colors. No tree rebuild - a state change is one style write.
+   */
+  setPressed(action: string | null): void {
+    this.pressedAction = action;
+    this.applyPressed();
+  }
+
+  /** Flip a Switch (active 0<->1) whose action id matches. Returns the new
+   *  value, or null when no such switch exists. */
+  toggle(action: string): number | null {
+    const current = this.switches.get(action);
+    const scene = this.scene;
+    let next: number;
+    if (current === undefined) {
+      // Read the authored value from the live scene once, then flip it.
+      const st = scene ? this.findStyle(scene, action) : null;
+      if (!st) return null;
+      next = st.active === 1 ? 0 : 1;
+    } else {
+      next = current === 1 ? 0 : 1;
+    }
+    this.switches.set(action, next);
+    return next;
+  }
+
+  /** Set a Tabs' active index (style.value) by action id. */
+  select(action: string, index: number): void {
+    if (!Number.isFinite(index) || index < 0) return;
+    this.tabSelections.set(action, Math.trunc(index));
+  }
+
+  private findStyle(scene: RoseScene, action: string): RoseStyle | null {
+    for (let i = 0; i < scene.count; i++) {
+      const st = scene.style[i];
+      if (st.actionIdx >= 0 && scene.strings[st.actionIdx] === action) return st;
+    }
+    return null;
+  }
+
+  /** Set a Slider's value by action id as a ratio 0..1 of its max. */
+  setValue(action: string, ratio: number): void {
+    if (!Number.isFinite(ratio)) return;
+    this.sliders.set(action, Math.max(0, Math.min(1, ratio)));
+  }
+
+  /** Locate a node's layout box by action id, or null. */
+  nodeRect(action: string): { x: number; y: number; w: number; h: number } | null {
+    const scene = this.scene;
+    if (!scene || !this.lastLayout) return null;
+    for (let i = 0; i < scene.count; i++) {
+      const st = scene.style[i];
+      if (st.actionIdx < 0 || scene.strings[st.actionIdx] !== action) continue;
+      const o = i * 4;
+      return { x: this.lastLayout.box[o], y: this.lastLayout.box[o + 1],
+        w: this.lastLayout.box[o + 2], h: this.lastLayout.box[o + 3] };
+    }
+    return null;
+  }
+
+  /** Deepest visible interactive node containing the point (the shells'
+   *  hit-test). Scene indices are preorder, so a reverse scan hits the
+   *  topmost node first - the same rule the frame hit-tests use. */
+  hitTest(x: number, y: number): { action: string; kind: number; x: number; y: number; w: number; h: number } | null {
+    const scene = this.scene;
+    const layout = this.lastLayout;
+    if (!scene || !layout) return null;
+    for (let i = layout.count - 1; i >= 0; i--) {
+      if (layout.visible[i] === 0) continue;
+      const st = scene.style[i];
+      if (st.actionIdx < 0) continue;
+      const o = i * 4;
+      const bx = layout.box[o], by = layout.box[o + 1];
+      const bw = layout.box[o + 2], bh = layout.box[o + 3];
+      if (x >= bx && x < bx + bw && y >= by && y < by + bh) {
+        return { action: scene.strings[st.actionIdx], kind: scene.kind[i], x: bx, y: by, w: bw, h: bh };
+      }
+    }
+    return null;
+  }
+
+  /** Replace an Input's text by action id. Mutates the widget tree (the
+   *  rehydrated nodes are plain objects) and marks the scene stale; the next
+   *  relayout rebuilds it - one linear buildScene pass, cheaper than any
+   *  layout. */
+  setText(action: string, text: string): void {
+    const value = String(text ?? '');
+    this.inputs.set(action, value);
+    if (!this.setTextDirty) this.inputActions = [action];
+    else this.inputActions.push(action);
+    this.setTextDirty = true;
+  }
+
+  /** Document scroll offset; clamped against the last known content height
+   *  and viewport so the window never leaves the document. */
+  setScroll(offset: number): void {
+    if (!Number.isFinite(offset)) return;
+    const max = Math.max(0, Math.ceil(this.content - this.height));
+    this.scrollY = Math.max(0, Math.min(offset, max));
+  }
+
+  /** The current text of the node with this action id (authored, or whatever
+   *  setText last wrote). Empty when absent or not an Input. */
+  nodeText(action: string): string {
+    const scene = this.scene;
+    if (!scene) return '';
+    for (let i = 0; i < scene.count; i++) {
+      const st = scene.style[i];
+      if (scene.kind[i] !== W.Input || st.actionIdx < 0) continue;
+      if (scene.strings[st.actionIdx] !== action) continue;
+      return st.textIdx >= 0 ? scene.strings[st.textIdx] : '';
+    }
+    return '';
+  }
+
+  /** Walk the tree and write the stored texts onto the matching nodes. */
+  private applyTextInputs(): void {
+    if (!this.setTextDirty || this.inputActions.length === 0) return;
+    const wanted = new Set(this.inputActions);
+    this.inputActions = [];
+    const stack: Array<{ node: { kind: number; props: Record<string, unknown>; children: unknown[] } | null }> = [];
+    if (this.tree) stack.push({ node: this.tree as never });
+    while (stack.length > 0) {
+      const frame = stack.pop()!;
+      const node = frame.node;
+      if (!node || typeof node !== 'object') continue;
+      const props = node.props as Record<string, unknown>;
+      const action = typeof props.action === 'string' ? props.action : '';
+      if (action !== '' && wanted.has(action) && node.kind === W.Input) {
+        props.text = this.inputs.get(action) ?? '';
+        wanted.delete(action);
+      }
+      const kids = Array.isArray(node.children) ? node.children : [];
+      for (const child of kids) stack.push({ node: child as never });
+      if (wanted.size === 0) break;
+    }
+    // Rebuild the scene from the mutated tree (other interaction values are
+    // re-applied to the fresh scene on this same relayout).
+    if (this.tree) this.scene = buildScene(this.tree, this.theme!);
+    this.setTextDirty = false;
+  }
+
+  /** Write the stored switch/tab values into the live scene. */
+  private applyInteraction(): void {
+    const scene = this.scene;
+    if (!scene) return;
+    if (this.switches.size === 0 && this.tabSelections.size === 0 && this.sliders.size === 0) return;
+    for (let i = 0; i < scene.count; i++) {
+      const st = scene.style[i];
+      if (st.actionIdx < 0) continue;
+      const action = scene.strings[st.actionIdx];
+      if (scene.kind[i] === W.Switch && this.switches.has(action))
+        st.active = (this.switches.get(action) === 1 ? 1 : 0) as 0 | 1;
+      if (scene.kind[i] === W.Tabs && this.tabSelections.has(action)) {
+        st.value = this.tabSelections.get(action)!;
+        // Recolor the tab children so the selected band matches the buttons:
+        // the selected child reads brand/onBrand, the rest read muted.
+        const palette = this.theme!.palette;
+        const idx = st.value;
+        let child = scene.firstChild[i];
+        let pos = 0;
+        while (child !== -1 && child < scene.count) {
+          const cs = scene.style[child];
+          const on = pos === idx;
+          cs.bg = on ? palette.brand : palette.surfaceAlt;
+          cs.fg = on ? palette.onBrand : palette.onSurface;
+          child = scene.nextSibling[child];
+          pos++;
+        }
+      }
+      if (scene.kind[i] === W.Slider && this.sliders.has(action))
+        st.value = this.sliders.get(action)! * st.max;
+    }
+  }
+
+  private applyPressed(): void {
+    const scene = this.scene;
+    if (!scene) return;
+    // style.state is an ENUM (0 normal, 1 hover, 2 pressed, 3 focus, 4 disabled), not a
+    // bitmask.
+    for (let i = 0; i < scene.count; i++) {
+      const st = scene.style[i];
+      if (this.pristineState[i] === undefined) this.pristineState[i] = st.state;
+      const action = st.actionIdx >= 0 ? scene.strings[st.actionIdx] : '';
+      st.state = action !== '' && action === this.pressedAction ? 2 : (this.pristineState[i] ?? 0);
+    }
+  }
+
+  relayout(width: number, height: number): Uint8Array {
+    if (this.trees.length > 0) this.selectTree(width);
+    if (!this.scene || !this.theme || !this.measure) this.init();
+    this.applyTextInputs();
+    this.applyPressed();
+    this.applyInteraction();
+    const scene = this.scene!;
+    const theme = this.theme!;
+    const measure = this.measure!;
+    const viewport: RoseViewport = {
+      width: Math.max(0, num(width, 0)),
+      height: Math.max(0, num(height, 0)),
+      density: this.density,
+      scrollY: this.scrollY,
+    };
+    const layout = layoutScene(scene, viewport, measure);
+    const display = paintScene(scene, layout, theme);
+    const bytes = encodeDisplayList(display);
+    this.bytes = bytes.length;
+    this.width = display.width;
+    this.height = display.height;
+    this.ops = display.count;
+    // The scene's natural height (layout root's scrollable extent): what a
+    // catalog-sized canvas must be so nothing is cut off.
+    this.content = layout.count > 0 ? layout.contentH[0] : 0;
+    this.lastLayout = layout;
+    return bytes;
+  }
+
+  get frameBytes(): number { return this.bytes; }
+  get frameWidth(): number { return this.width; }
+  get frameHeight(): number { return this.height; }
+  get opCount(): number { return this.ops; }
+  /** Natural content height of the scene at the last relayout width. */
+  get contentHeight(): number { return this.content; }
+  /** The clamped offset actually rendered at. */
+  get currentScrollY(): number { return this.scrollY; }
+  get nodeCount(): number { return this.scene ? this.scene.count : 0; }
+}
+
+/** Build the browser engine. The scene + theme may arrive as options or as
+ *  the `ROSE_SCENE` / `ROSE_THEME` globals the shell injects. */
+export function roseBrowserEngine(options: RoseBrowserEngineOptions = {}): RoseBrowserEngine {
+  return new BrowserEngine(options);
+}
