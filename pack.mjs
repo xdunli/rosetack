@@ -29,6 +29,7 @@ const entries = [
   ['src/runtime/index.ts', `${OUT}/runtime.mjs`, false],
   ['src/compiler/index.ts', `${OUT}/compiler.mjs`, false],
   ['src/export/index.ts', `${OUT}/export.mjs`, false],
+  ['src/roseui/index.ts', `${OUT}/roseui.mjs`, false],
 ];
 
 for (const [entry, outfile, isBin] of entries) {

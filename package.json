@@ -26,6 +26,9 @@
     "test:go": "tsx src/cli/index.ts build example && node tests/test-go.mjs",
     "test:pack": "node tests/test-pack.mjs",
     "test:resilience": "tsx tests/test-resilience.ts",
+    "test:roseui": "tsx tests/test-roseui.ts",
+    "test:roseui:runtime": "node tests/test-roseui-runtime.mjs",
+    "roseui": "tsx src/cli/index.ts ui",
     "build:go": "node -e \"const fs=require('fs');if(!fs.existsSync('dist')){console.error('build:go: dist/ missing - run npm run build first');process.exit(1)}\" && go build -o rosetack-server ."
   },
   "bin": {
@@ -45,11 +48,18 @@
       "types": "./src/types/export.d.ts",
       "default": "./dist-cli/export.mjs"
     },
-    "./test": "./dist-cli/test.mjs"
+    "./test": "./dist-cli/test.mjs",
+    "./roseui": {
+      "types": "./src/types/roseui.d.ts",
+      "default": "./dist-cli/roseui.mjs"
+    }
   },
   "files": [
     "dist-cli",
+    "src/roseui",
+    "tools/roseui_preview.py",
     "src/FRAMEWORK_VERSION",
+    "src/types/roseui.d.ts",
     "src/types/rosetack.d.ts",
     "src/types/runtime.d.ts",
     "src/types/compiler.d.ts",
