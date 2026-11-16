@@ -781,6 +781,52 @@ assert(compsList.includes('one') && compsList.includes('two'), 'each row passes 
 assert(/row <!--[^>]*-->1/.test(compsList) && /row <!--[^>]*-->2/.test(compsList), 'the loop item resolves in the slot content and stays out of the prose');
 assert(!compsHome.includes('[object Promise]'), 'a component renders synchronously inside its parent (no Promise in the document)');
 
+// A nested {#each} reads the OUTER item: before the unique-scope fix the inner rename
+// reused __s/__i and shadowed the outer row …
+const nestDir = path.join(tmp, 'nestedeach');
+fs.mkdirSync(path.join(nestDir, 'src', 'pages'), { recursive: true });
+fs.writeFileSync(path.join(nestDir, 'src', 'pages', 'index.rose'), `
+<script>
+  const rows = [
+    { name: 'alpha', cells: [{ v: 'a1' }, { v: 'a2' }] },
+    { name: 'beta', cells: [{ v: 'b1' }] },
+  ];
+</script>
+{#each rows as row}
+  <div class="row">{row.name}</div>
+  {#each row.cells as cell}
+    <span class="cell" data-row={row.name}>{cell.v}</span>
+  {/each}
+{/each}
+`);
+const nestBuilt = await run(['build'], nestDir);
+assert(nestBuilt.code === 0, `a nested {#each} builds (stderr: ${nestBuilt.err.slice(0, 300)})`);
+const nestHome = fs.readFileSync(path.join(nestDir, 'dist', 'index.html'), 'utf8')
+  .replace(/<script[\s\S]*?<\/script>/g, '');
+assert(nestHome.includes('alpha') && nestHome.includes('beta'), 'the outer rows render');
+assert(nestHome.includes('a1') && nestHome.includes('b1'), 'the inner rows render');
+assert(nestHome.includes('data-row="alpha"') && nestHome.includes('data-row="beta"'),
+  'a nested row still sees the OUTER item (no __s shadowing)');
+assert(nestHome.includes('data-row="a1"') === false, 'the inner item never bleeds into the outer read');
+
+// A typed function parameter that shares a state name is a SHADOW, not a state read:
+// bindingNames used to take the type annotation as the binding name …
+const typedDir = path.join(tmp, 'typedparam');
+fs.mkdirSync(path.join(typedDir, 'src', 'pages'), { recursive: true });
+fs.writeFileSync(path.join(typedDir, 'src', 'pages', 'index.rose'), `
+<script>
+  let q = $state('typed');
+
+  function kind(q: string) { return q === 'typed'; }
+</script>
+<p>q is {q}</p>
+`);
+const typedBuilt = await run(['build'], typedDir);
+assert(typedBuilt.code === 0, `a typed parameter builds (stderr: ${typedBuilt.err.slice(0, 300)})`);
+const typedHome = fs.readFileSync(path.join(typedDir, 'dist', 'index.html'), 'utf8');
+assert(!/q\(\)\s*===/.test(typedHome), 'a typed function parameter is never callified');
+assert(typedHome.includes('typed'), 'the state still renders its value');
+
 const badBase = path.join(tmp, 'badcomps');
 const badCase = async (name, files, needle) => {
   const dir = path.join(badBase, name);
