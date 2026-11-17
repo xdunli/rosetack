@@ -370,7 +370,7 @@ function hitTest(px, py) {
   // text, so the local op scan below is a fallback for prebuilt frames.
   if (roseui && typeof roseui.hitTest === 'function') {
     const hit = roseui.hitTest(x, y);
-    if (hit) return { node: hit.node, action: hit.action, text: '', kind: hit.kind, tabsAction: hit.tabsAction, tabsCount: hit.tabsCount };
+    if (hit) return { node: hit.node, action: hit.action, text: '', kind: hit.kind, tabsAction: hit.tabsAction, tabsCount: hit.tabsCount, tabsIndex: hit.tabsIndex };
     return null;
   }
   for (let i = frame.ops.length - 1; i >= 0; i--) {
@@ -509,7 +509,12 @@ canvas.addEventListener('pointerdown', function (event) {
       // A Tabs child (the band button) is not the Tabs: select() needs the
       // PARENT action id, which the engine reports as tabsAction.
       const tabsAction = hit.tabsAction;
-      if (tabsAction) {
+      const tabsIndex = hit.tabsIndex;
+      if (tabsAction && tabsIndex != null && tabsIndex >= 0) {
+        // The engine reports the real child ordinal (widths/padding can differ).
+        roseui.select(tabsAction, tabsIndex);
+      } else if (tabsAction) {
+        // Older engine: estimate from the parent box.
         const rect = typeof roseui.nodeRect === 'function' ? roseui.nodeRect(tabsAction) : null;
         const count = hit.tabsCount ?? 3;
         const idx = rect && rect.w > 0
@@ -517,7 +522,7 @@ canvas.addEventListener('pointerdown', function (event) {
           : 0;
         roseui.select(tabsAction, idx);
       } else {
-        // A tab click selects the tab whose band contains the tap.
+        // A precompiled-frame tab click selects the band containing the tap.
         const idx = tabUnderPointer(hit, event.offsetX);
         if (idx >= 0) roseui.select(hit.action, idx);
       }

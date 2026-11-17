@@ -383,7 +383,7 @@ export function roseLiveHit(frame, px, py, scaleX, scaleY) {
   if (typeof globalThis.roseuiHitTest === 'function') {
     const live = globalThis.roseuiHitTest(px / scaleX, py / scaleY);
     if (live) {
-      return { node: live.node, action: live.action, text: '', kind: live.kind, tabsAction: live.tabsAction, tabsCount: live.tabsCount };
+      return { node: live.node, action: live.action, text: '', kind: live.kind, tabsAction: live.tabsAction, tabsCount: live.tabsCount, tabsIndex: live.tabsIndex };
     }
     return null;
   }
@@ -603,17 +603,24 @@ Page({
           // action, which the engine reports as tabsAction.
           const tabsAction = hit.tabsAction;
           if (!tabsAction) { return; }
-          let rect = null;
-          if (typeof globalThis.roseuiNodeRect === 'function') {
-            rect = globalThis.roseuiNodeRect(tabsAction);
+          const tabsIndex = hit.tabsIndex;
+          if (tabsIndex != null && tabsIndex >= 0) {
+            // The engine reports the real child ordinal (widths can differ).
+            globalThis.roseuiSelect(tabsAction, tabsIndex);
+          } else {
+            // Older engine: estimate from the parent box.
+            let rect = null;
+            if (typeof globalThis.roseuiNodeRect === 'function') {
+              rect = globalThis.roseuiNodeRect(tabsAction);
+            }
+            const bandCount = hit.tabsCount ?? 3;
+            let idx = 0;
+            if (rect && rect.w > 0) {
+              const relX = px / this.env.scaleX - rect.x;
+              idx = Math.max(0, Math.min(bandCount - 1, Math.floor(relX / (rect.w / bandCount))));
+            }
+            globalThis.roseuiSelect(tabsAction, idx);
           }
-          const bandCount = hit.tabsCount ?? 3;
-          let idx = 0;
-          if (rect && rect.w > 0) {
-            const relX = px / this.env.scaleX - rect.x;
-            idx = Math.max(0, Math.min(bandCount - 1, Math.floor(relX / (rect.w / bandCount))));
-          }
-          globalThis.roseuiSelect(tabsAction, idx);
         }
         this.applyWidth(this.currentWidth());
         return;

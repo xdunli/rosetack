@@ -240,10 +240,24 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
         break;
       }
       case W.Tabs: {
-        const tabs = Math.max(1, s.columns | 0);
-        const tw = w / tabs;
-        const active = Math.min(Math.max(s.value | 0, 0), tabs - 1);
-        emit(OP.Rect, i, x + active * tw, y + h - 3, tw, 3, palette.brand, 0, 0, NO_STRING);
+        // Underline the ACTIVE BAND's real box: authored bands can differ in
+        // width, and the parent box includes padding and gaps.
+        const active = Math.max(0, s.value | 0);
+        let band = -1;
+        let ordinal = 0;
+        for (let c = scene.firstChild[i]; c !== -1 && c < n; c = scene.nextSibling[c]) {
+          if (ordinal === active) { band = c; break; }
+          ordinal++;
+        }
+        if (band >= 0) {
+          const co = band * 4;
+          emit(OP.Rect, i, box[co]!, y + h - 3, box[co + 2]!, 3, palette.brand, 0, 0, NO_STRING);
+        } else {
+          const tabs = Math.max(1, s.columns | 0);
+          const tw = w / tabs;
+          const idx = Math.min(active, tabs - 1);
+          emit(OP.Rect, i, x + idx * tw, y + h - 3, tw, 3, palette.brand, 0, 0, NO_STRING);
+        }
         break;
       }
     }

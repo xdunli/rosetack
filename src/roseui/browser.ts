@@ -483,7 +483,7 @@ class BrowserEngine implements RoseBrowserEngine {
   /** Deepest visible interactive node containing the point (the shells'
    *  hit-test). Scene indices are preorder, so a reverse scan hits the
    *  topmost node first - the same rule the frame hit-tests use. */
-  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string; tabsCount?: number } | null {
+  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string; tabsCount?: number; tabsIndex?: number } | null {
     const scene = this.scene;
     const layout = this.lastLayout;
     if (!scene || !layout || layout.count === 0) return null;
@@ -492,27 +492,39 @@ class BrowserEngine implements RoseBrowserEngine {
       if (layout.visible[i] === 0) continue;
       const st = scene.style[i];
       if (st.actionIdx < 0) continue;
-      // Disabled (state 4) controls are painted but not interactive.
-      if (st.state === 4) continue;
       const o = i * 4;
       const bx = layout.box[o], by = layout.box[o + 1];
       const bw = layout.box[o + 2], bh = layout.box[o + 3];
-      if (x >= bx && x < bx + bw && y >= by && y < by + bh) {
-        // A Tabs child (a button) is not the Tabs: select() needs the PARENT
-        // action id, so report it alongside the child's own action.
-        let tabsAction: string | undefined;
-        let tabsCount: number | undefined;
-        for (let p = scene.parent[i]!; p >= 0; p = scene.parent[p]!) {
-          const ps = scene.style[p]!;
-          if (scene.kind[p] === W.Tabs && ps.actionIdx >= 0) {
-            tabsAction = scene.strings[ps.actionIdx];
-            tabsCount = Math.max(1, ps.columns | 0);
-            break;
+      if (!(x >= bx && x < bx + bw && y >= by && y < by + bh)) continue;
+      // Disabled (state 4) controls absorb the hit: never fall through to an
+      // actionable ancestor (a Tabs parent, a card) behind them.
+      if (st.state === 4) return null;
+      // A Tabs child (a button) is not the Tabs: select() needs the PARENT action id AND
+      // the child's real ordinal - bands can differ in width, padding and gap …
+      let tabsAction: string | undefined;
+      let tabsCount: number | undefined;
+      let tabsIndex: number | undefined;
+      for (let p = scene.parent[i]!; p >= 0; p = scene.parent[p]!) {
+        const ps = scene.style[p]!;
+        if (scene.kind[p] !== W.Tabs || ps.actionIdx < 0) continue;
+        tabsAction = scene.strings[ps.actionIdx];
+        tabsCount = Math.max(1, ps.columns | 0);
+        let band = i;
+        while (band >= 0 && scene.parent[band] !== p) band = scene.parent[band]!;
+        if (band >= 0) {
+          let ordinal = 0;
+          for (let c = scene.firstChild[p]; c !== -1 && c < scene.count; c = scene.nextSibling[c]) {
+            if (c === band) { tabsIndex = ordinal; break; }
+            ordinal++;
           }
         }
-        const hit = { node: i, action: scene.strings[st.actionIdx], kind: scene.kind[i], x: bx, y: by, w: bw, h: bh };
-        return tabsAction === undefined ? hit : { ...hit, tabsAction, tabsCount };
+        break;
       }
+      const hit = { node: i, action: scene.strings[st.actionIdx], kind: scene.kind[i], x: bx, y: by, w: bw, h: bh };
+      if (tabsAction === undefined) return hit;
+      return tabsIndex === undefined
+        ? { ...hit, tabsAction, tabsCount }
+        : { ...hit, tabsAction, tabsCount, tabsIndex };
     }
     return null;
   }

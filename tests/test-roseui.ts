@@ -30,7 +30,7 @@ import {
   type RoseViewport, type RoseDisplayList, type RoseShellOptions,
   type RoseAdaptiveFrame,
 } from '../src/roseui/index.js';
-import { roseColumn, roseInput, roseRow, roseSpacer, roseText } from '../src/roseui/widgets.js';
+import { roseButton, roseColumn, roseInput, roseRow, roseSpacer, roseTabs, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine } from '../src/roseui/browser.js';
 
@@ -245,8 +245,72 @@ ok('Tabs without columns derive bands from their children', () => {
     if (dl.node[i] !== idx || dl.op[i] !== OP.Rect || dl.rect[i * 4 + 3]! > 4) continue;
     indicator = dl.rect[i * 4 + 2]!;
   }
-  assert.ok(Math.abs(indicator - l.box[idx * 4 + 2]! / tabs.children!.length) < 1,
-    'painted band width does not follow the derived count');
+  const firstBand = sc.firstChild[idx];
+  assert.ok(firstBand >= 0, 'Tabs has no child bands');
+  assert.ok(Math.abs(indicator - l.box[firstBand * 4 + 2]!) < 1,
+    'painted band width does not follow the active child box');
+});
+
+ok('uneven Tabs bands hit their real ordinal and paint their own box', () => {
+  const band = (action: string, width: number, state?: string): ReturnType<typeof roseButton> =>
+    roseButton({ action, text: action, width, height: 36, state });
+  const tabs = (value: number): ReturnType<typeof roseTabs> => roseTabs({
+    action: 'tabs', width: 300, height: 48, gap: 10, pad: 5,
+    columns: 3, value,
+  }, band('one', 40), band('two', 100), band('three', 80));
+  const root = roseColumn({}, tabs(1));
+
+  const e = roseBrowserEngine({
+    tree: root,
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1280, 800);
+  const mid = e.nodeRect('two');
+  assert.ok(mid, 'probe: no second band');
+  const hit = e.hitTest(mid.x + mid.w / 2, mid.y + mid.h / 2);
+  assert.ok(hit, 'probe: second band did not hit');
+  assert.equal(hit.tabsAction, 'tabs', 'hit lost the parent Tabs action');
+  assert.equal(hit.tabsIndex, 1, 'hit guessed the band from the parent width');
+
+  const sc = buildScene(root, theme);
+  const l = layoutScene(sc, viewport, measureText);
+  const dl = paintScene(sc, l, theme);
+  let tabsNode = -1, secondBand = -1;
+  for (let i = 0; i < sc.count; i++) {
+    const a = sc.style[i].actionIdx;
+    if (a < 0) continue;
+    const id = sc.strings[a]!;
+    if (id === 'tabs') tabsNode = i;
+    if (id === 'two') secondBand = i;
+  }
+  assert.ok(tabsNode >= 0 && secondBand >= 0, 'probe: lost Tabs or band');
+  let underlineX = -1, underlineW = -1;
+  for (let i = 0; i < dl.count; i++) {
+    if (dl.node[i] === tabsNode && dl.op[i] === OP.Rect && dl.rect[i * 4 + 3]! <= 4) {
+      underlineX = dl.rect[i * 4]!;
+      underlineW = dl.rect[i * 4 + 2]!;
+    }
+  }
+  assert.ok(Math.abs(underlineX - l.box[secondBand * 4]!) < 1,
+    'underline x does not follow the active child box');
+  assert.ok(Math.abs(underlineW - l.box[secondBand * 4 + 2]!) < 1,
+    'underline width does not follow the active child box');
+
+  const blocked = roseBrowserEngine({
+    tree: roseColumn({}, roseTabs({
+      action: 'tabs', width: 300, height: 48, columns: 3, value: 0,
+    }, band('one', 40), band('two', 100, 'disabled'), band('three', 80))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  blocked.init();
+  blocked.relayout(1280, 800);
+  const disabledBox = blocked.nodeRect('two');
+  assert.ok(disabledBox, 'probe: disabled band missing');
+  assert.equal(blocked.hitTest(disabledBox.x + disabledBox.w / 2, disabledBox.y + disabledBox.h / 2), null,
+    'disabled band fell through to the parent Tabs');
 });
 
 ok('core and browser hit-tests agree that disabled is inert', () => {
@@ -675,6 +739,42 @@ ok('shells route widget types by kind, not action text', () => {
     path.join(process.cwd(), 'src', 'roseui', 'targets', 'android.ts'), 'utf8');
   assert.ok(!/pendingTapAction!!\.contains\("tabs"\)/.test(android),
     'android: tab drag still selects by the child action');
+});
+
+ok('every live shell selects Tabs by the real child ordinal', () => {
+  for (const name of ['web', 'mac', 'ios', 'android', 'harmony', 'harmony-pc', 'weapp', 'qq', 'alipay']) {
+    const src = Object.values(emitShell(name as never, {
+      ...shellOpts,
+      engineIife: 'globalThis.rosetackEngine = {};',
+      sceneTrees: [{ minWidth: 390, tree: showcaseScene(theme, 390) }],
+      theme,
+    }).files).join('\n');
+    assert.ok(/tabsIndex/.test(src), `${name}: live shell lost the real tab ordinal`);
+    assert.ok(/select\([^\n]*tabsIndex/i.test(src),
+      `${name}: live shell does not select by the real tab ordinal`);
+  }
+  const android = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'android.ts'), 'utf8');
+  assert.ok(!/private var pendingTabsCount: Float/.test(android),
+    'android: tabsCount is still a Float');
+});
+
+ok('Harmony reaches the engine only through a JSON bridge', () => {
+  for (const name of ['harmony', 'harmony-pc'] as const) {
+    const files = emitShell(name, {
+      ...shellOpts,
+      engineIife: 'globalThis.rosetackEngine = {};',
+      sceneTrees: [{ minWidth: 390, tree: showcaseScene(theme, 390) }],
+      theme,
+    }).files;
+    const host = Object.entries(files).find(([p]) => p.endsWith('RoseEngineHost.ets'))?.[1] ?? '';
+    assert.ok(host.includes('runJavaScript('), `${name}: host has no WebView bridge`);
+    assert.ok(host.includes('JSON.stringify('), `${name}: bridge answer is not JSON`);
+    const app = Object.entries(files).filter(([p]) => p.endsWith('.ets') && !p.includes('RoseEngineHost'))
+      .map(([, v]) => v).join('\n');
+    assert.ok(!/globalThis\.roseui(?:Select|Toggle|HitTest|NodeRect|Relayout)\(/.test(app),
+      `${name}: ArkTS calls WebView globals directly`);
+  }
 });
 
 ok('every shell honors the dark-theme frame flag', () => {

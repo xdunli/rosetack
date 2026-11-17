@@ -35,6 +35,8 @@ export struct RoseTackCanvas {
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
   private frame: RoseFrame = roseEmbeddedFrame();
+  /** Set by the page: canvas clicks reach the engine through the JSON bridge. */
+  onEngineTap: ((action: string, x: number, y: number) => void) | null = null;
 
   private onStateChange(): void {
     this.repaint();
@@ -69,6 +71,9 @@ export struct RoseTackCanvas {
         const hit = roseHit(this.frame, hx, hy);
         if (hit.found) {
           roseDispatchAction(hit.node, hit.action);
+          if (this.onEngineTap !== null) {
+            this.onEngineTap(hit.action, hx, hy);
+          }
         }
       })
   }
@@ -427,7 +432,37 @@ ${live ? `    // Live relayout: the host repaints the exact content area; the fr
     this.scaleY = contentH / this.frame.height;
     this.status = state.width + 'x' + state.height + ' dpr=' + state.dpr;
   }
-
+${live ? `
+  /** Canvas clicks reach the engine only through the JSON bridge. */
+  private onCanvasTap(action: string, x: number, y: number): void {
+    this.host.roseuiHitTest(x, y, (hit) => {
+      const done = () => { this.relayout(pcWindowController().current()); };
+      // A null hit means disabled or empty: never activate a control the
+      // engine refused.
+      if (hit === null) { done(); return; }
+      const tabsAction: string = hit.tabsAction !== undefined ? hit.tabsAction : '';
+      if (tabsAction.length > 0 && hit.tabsIndex !== undefined && hit.tabsIndex >= 0) {
+        this.host.roseuiSelect(tabsAction, hit.tabsIndex, done);
+        return;
+      }
+      if (tabsAction.length > 0) {
+        const bandCount: number = hit.tabsCount !== undefined && hit.tabsCount > 0
+          ? hit.tabsCount : 3;
+        this.host.roseuiNodeRect(tabsAction, (rect) => {
+          if (rect !== null && rect.w > 0) {
+            const idx = Math.max(0, Math.min(bandCount - 1,
+              Math.floor((x - rect.x) / (rect.w / bandCount))));
+            this.host.roseuiSelect(tabsAction, idx, done);
+          } else {
+            done();
+          }
+        });
+        return;
+      }
+      this.host.roseuiToggle(hit.action, done);
+    });
+  }
+` : ''}
   build() {
     Column() {
       Row() {
@@ -473,7 +508,10 @@ ${live ? `    // Live relayout: the host repaints the exact content area; the fr
             scaleY: this.scaleY,
             offsetX: 0,
             offsetY: 0,
-          })
+${live ? `            onEngineTap: (action: string, x: number, y: number) => {
+              this.onCanvasTap(action, x, y);
+            },
+` : ''}          })
         }
         .width('100%')
         .height('100%')
@@ -489,7 +527,10 @@ ${live ? `    // Live relayout: the host repaints the exact content area; the fr
       }
       .width('100%')
       .layoutWeight(1)
-    }
+${live ? `      // Hidden ArkWeb host: the JSON bridge lives here; the field above
+      // and this mounted component share the one controller.
+      RoseEngineHost()
+` : ''}    }
     .width('100%')
     .height('100%')
     .backgroundColor('#FFFFFFFF')
@@ -585,6 +626,11 @@ jobs:
           # The live engine host ships with the shell since 0.3.0.
           test -f entry/src/main/ets/rosetack/RoseEngineHost.ets
           grep -q 'roseInit()' entry/src/main/ets/rosetack/RoseEngineHost.ets
+          # Static bridge assertions: ArkTS clicks must cross via JSON only.
+          grep -q 'runJavaScript' entry/src/main/ets/rosetack/RoseEngineHost.ets
+          grep -q 'JSON.stringify' entry/src/main/ets/rosetack/RoseEngineHost.ets
+          grep -q 'onEngineTap' entry/src/main/ets/rosetack/RoseTackCanvas.ets
+          grep -q 'this.host.roseuiHitTest' entry/src/main/ets/pages/Index.ets
       # DevEco Studio / hvigor build steps for the PC (2in1) product:
       #   export DEVECO_HOME=/opt/deveco-studio
       #   export PATH=$DEVECO_HOME/tools/node/bin:$DEVECO_HOME/tools/hvigor/bin:$PATH

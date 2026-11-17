@@ -132,7 +132,8 @@ const LIVE_VIEW_FIELDS = String.raw`
     // The parent Tabs action when the tap landed on a tab band, plus the
     // logical x the band index is computed from.
     private var pendingTabsAction: String? = null
-    private var pendingTabsCount: Float = 3f
+    private var pendingTabsCount: Int = 3
+    private var pendingTabsIndex: Int = -1
     private var pendingTapX: Float = 0f
     // Scroll gesture state: finger travel accumulates into document offsets.
     private var lastY: Float = 0f
@@ -169,19 +170,24 @@ const LIVE_VIEW_FIELDS = String.raw`
         if (Math.abs(eventY - downY) >= 24f) return
         pendingTapAction = null
         val tabs = pendingTabsAction
+        val tabCount = pendingTabsCount
+        val tabIndex = pendingTabsIndex
+        val tapX = pendingTapX
         pendingTabsAction = null
+        pendingTabsIndex = -1
         upSeen = false
         if (tabs != null) {
             // A tab band is a child button: select() needs the PARENT Tabs.
             val host = engine
             if (host != null) {
-                host.nodeRect(tabs) { rect ->
-                    val base = rect ?: RoseRect(0f, 0f, 0f, 0f)
-                    val count = tabs?.let { pendingTabsCount } ?: 3
-                    val band = if (base.w > 0f) base.w / count else 0f
-                    val idx = if (band > 0f) ((pendingTapX - base.x) / band).toInt().coerceIn(0, count - 1) else 0
-                    host.select(tabs, idx) {
-                        relayoutLive()
+                if (tabIndex >= 0) {
+                    host.select(tabs, tabIndex) { relayoutLive() }
+                } else {
+                    host.nodeRect(tabs) { rect ->
+                        val base = rect ?: RoseRect(0f, 0f, 0f, 0f)
+                        val band = if (base.w > 0f) base.w / tabCount else 0f
+                        val idx = if (band > 0f) ((tapX - base.x) / band).toInt().coerceIn(0, tabCount - 1) else 0
+                        host.select(tabs, idx) { relayoutLive() }
                     }
                 }
             }
@@ -271,6 +277,7 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                 upSeen = false
                 pendingTapAction = null
                 pendingTabsAction = null
+                pendingTabsIndex = -1
                 gestureGen++
                 val gen = gestureGen
                 activeNode = hitTest(downX, downY)
@@ -291,7 +298,8 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                     val action = hit.action
                     pendingTapAction = action
                     pendingTabsAction = hit.tabsAction
-                    pendingTabsCount = hit.tabsCount.toFloat().coerceAtLeast(1f)
+                    pendingTabsCount = hit.tabsCount.toInt().coerceAtLeast(1)
+                    pendingTabsIndex = hit.tabsIndex
                     pendingTapX = downX
                     // W.Slider = 19; the action id is authored text, not a type tag.
                     if (hit.kind.toInt() == 19) {
@@ -313,11 +321,13 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                 }
             }
             MotionEvent.ACTION_MOVE -> {
+                // MotionEvent objects are recycled: capture the point before
+                // any asynchronous bridge call.
+                val mx = event.x / DENSITY
+                val my = event.y / DENSITY
                 val action = draggingSlider
                 val host = engine
                 if (action != null && host != null) {
-                    // MotionEvent objects are recycled: capture the point now.
-                    val mx = event.x / DENSITY
                     host.nodeRect(action) { rect ->
                         if (rect != null && rect.w > 0f) {
                             val ratio = ((mx - rect.x) / rect.w).coerceIn(0f, 1f)
@@ -328,15 +338,14 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                 } else if (host != null) {
                     // A tab drag keeps selecting the band under the finger
                     // (same semantics as the web pointerdown path).
-                    val tabDrag = draggingSlider == null && pendingTabsAction != null
+                    val tabAction = pendingTabsAction
+                    val tabDrag = draggingSlider == null && tabAction != null
                     if (tabDrag) {
-                        host.nodeRect(pendingTabsAction!!) { rect ->
-                            if (rect != null && rect.w > 0f) {
-                                val count = pendingTabsCount
-                                val bandWidth = rect.w / count
-                                val idx = ((event.x / DENSITY - rect.x) / bandWidth)
-                                    .toInt().coerceIn(0, count - 1)
-                                host.select(pendingTabsAction!!, idx)
+                        // Ask the engine which real band the finger is over;
+                        // widths/padding/gap make parent-width math wrong.
+                        host.hitTest(mx, my) { hit ->
+                            if (hit != null && hit.tabsAction == tabAction && hit.tabsIndex >= 0) {
+                                host.select(tabAction, hit.tabsIndex)
                                 relayoutLive()
                             }
                         }
@@ -344,7 +353,6 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                         // Scroll: finger travel translates 1:1 into a document
                         // offset; upward movement reads the content further
                         // down. Movement past the slop cancels the pending tap.
-                        val my = event.y / DENSITY
                         scrollAccum += lastY - my
                         lastY = my
                         if (Math.abs(scrollAccum) >= 8f) {
@@ -1354,7 +1362,8 @@ ${themeKt}
                 obj.getDouble("h").toFloat(),
                 if (obj.has("tabsAction")) obj.optString("tabsAction", null) else null,
                 if (obj.has("kind")) obj.getDouble("kind") else 0.0,
-                if (obj.has("tabsCount")) obj.getDouble("tabsCount") else 3.0
+                if (obj.has("tabsCount")) obj.getDouble("tabsCount") else 3.0,
+                if (obj.has("tabsIndex")) obj.optInt("tabsIndex", -1) else -1
             )
         } catch (e: JSONException) {
             null
@@ -1388,7 +1397,9 @@ data class RoseHit(
     /** Scene widget kind (19 = Slider). */
     val kind: Double = 0.0,
     /** Number of bands on the parent Tabs (from the authored columns). */
-    val tabsCount: Double = 3.0
+    val tabsCount: Double = 3.0,
+    /** Real 0-based ordinal of the hit band among the Tabs children. */
+    val tabsIndex: Int = -1
 )
 
 /** One engine nodeRect answer: the layout box in logical px. */

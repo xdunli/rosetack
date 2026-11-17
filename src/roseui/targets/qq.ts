@@ -402,7 +402,7 @@ function roseLiveHit(frame, px, py, scaleX, scaleY) {
   if (typeof globalThis.roseuiHitTest === 'function') {
     var live = globalThis.roseuiHitTest(px / scaleX, py / scaleY);
     if (live) {
-      return { node: live.node, action: live.action, text: '', kind: live.kind, tabsAction: live.tabsAction, tabsCount: live.tabsCount };
+      return { node: live.node, action: live.action, text: '', kind: live.kind, tabsAction: live.tabsAction, tabsCount: live.tabsCount, tabsIndex: live.tabsIndex };
     }
     return null;
   }
@@ -649,17 +649,24 @@ Page({
           // action, which the engine reports as tabsAction.
           var tabsAction = hit.tabsAction;
           if (!tabsAction) { return; }
-          var rect = null;
-          if (typeof globalThis.roseuiNodeRect === 'function') {
-            rect = globalThis.roseuiNodeRect(tabsAction);
+          var tabsIndex = hit.tabsIndex;
+          if (tabsIndex != null && tabsIndex >= 0) {
+            // The engine reports the real child ordinal (widths can differ).
+            globalThis.roseuiSelect(tabsAction, tabsIndex);
+          } else {
+            // Older engine: estimate from the parent box.
+            var rect = null;
+            if (typeof globalThis.roseuiNodeRect === 'function') {
+              rect = globalThis.roseuiNodeRect(tabsAction);
+            }
+            var bandCount = hit.tabsCount ?? 3;
+            var idx = 0;
+            if (rect && rect.w > 0) {
+              var relX = px / this.env.scaleX - rect.x;
+              idx = Math.max(0, Math.min(bandCount - 1, Math.floor(relX / (rect.w / bandCount))));
+            }
+            globalThis.roseuiSelect(tabsAction, idx);
           }
-          var bandCount = hit.tabsCount ?? 3;
-          var idx = 0;
-          if (rect && rect.w > 0) {
-            var relX = px / this.env.scaleX - rect.x;
-            idx = Math.max(0, Math.min(bandCount - 1, Math.floor(relX / (rect.w / bandCount))));
-          }
-          globalThis.roseuiSelect(tabsAction, idx);
         }
         this.applyWidth(this.currentWidth());
         return;
