@@ -507,6 +507,44 @@ ok('determinism: same inputs always give the same bytes', () => {
   assert.equal(svgHash(svgA), svgHash(svgB));
 });
 
+ok('authored opacity reaches the wire as per-op alpha', () => {
+  const tree = (rootProps: Record<string, unknown>, childProps: Record<string, unknown>) =>
+    roseColumn(rootProps, roseCard({}, roseText({ text: 'faded', ...childProps })));
+  const solid = buildFrame(tree({}, {}), theme, viewport);
+  const faded = buildFrame(tree({ opacity: 0.5 }, {}), theme, viewport);
+  // The bug this guards: opacity was resolved into the scene and then dropped,
+  // so a 50% tree and a fully opaque tree compiled to identical bytes.
+  assert.notEqual(faded.hash, solid.hash, 'authored opacity did not change the frame');
+
+  const alphaOf = (f: typeof solid, node: number): number[] => {
+    const out: number[] = [];
+    for (let i = 0; i < f.display.count; i++)
+      if (f.display.node[i] === node) out.push((f.display.color[i]! >>> 24) & 0xff);
+    return out;
+  };
+  // Every op of the faded subtree carries the fade, so a shell that honors the
+  // ARGB alpha byte paints it with no target-specific code.
+  for (const a of alphaOf(faded, 2)) assert.ok(a > 0 && a < 255, `text op not faded: ${a}`);
+  assert.ok(alphaOf(faded, 2).every((a) => a === 128), 'a half-opaque text must paint at alpha 128');
+  assert.ok(alphaOf(faded, 1).some((a) => a < 255), 'the card fill inside a faded subtree must fade too');
+  assert.ok(alphaOf(solid, 2).every((a) => a === 255), 'an opaque tree must not be faded');
+
+  // Nested opacity composes, the way a group opacity does.
+  const nested = buildFrame(tree({ opacity: 0.5 }, { opacity: 0.5 }), theme, viewport);
+  assert.ok(alphaOf(nested, 2).every((a) => a === 64), 'nested opacity must multiply, not replace');
+  // Zero is honoured rather than skipped: the ops stay for hit-testing and the
+  // diff, but nothing is drawn.
+  const none = buildFrame(tree({ opacity: 0 }, {}), theme, viewport);
+  assert.ok(alphaOf(none, 2).length > 0, 'a fully transparent node must still emit ops');
+  assert.ok(alphaOf(none, 2).every((a) => a === 0), 'a fully transparent node must draw nothing');
+
+  // Out-of-range input is clamped, not propagated into the wire.
+  const over = buildFrame(tree({ opacity: 7 }, {}), theme, viewport);
+  assert.equal(over.hash, solid.hash, 'opacity above 1 must clamp to opaque');
+  const under = buildFrame(tree({ opacity: -3 }, {}), theme, viewport);
+  assert.equal(under.hash, none.hash, 'opacity below 0 must clamp to transparent');
+});
+
 ok('a different theme changes the frame, deterministically', () => {
   const dark = buildFrame(scene, darkTheme(), viewport);
   const dark2 = buildFrame(scene, darkTheme(), viewport);
@@ -949,6 +987,28 @@ ok('every shell honors the dark-theme frame flag', () => {
   for (const [target, check] of Object.entries(darkChecks)) {
     const src = Object.values(emitShell(target as never, shellOpts).files).join('\n');
     assert.ok(src.includes(check!), `${target}: dark-theme flag is not consumed`);
+  }
+});
+
+ok('every shell painter honors the per-op alpha byte', () => {
+  // Opacity travels as the ARGB alpha byte of each op, so a shell only has to paint the
+  // color it was handed.
+  const alphaChecks: Partial<Record<(typeof ALL_TARGETS)[number], string>> = {
+    web: '(c >>> 24) & 255',
+    weapp: '(c >>> 24) & 255',
+    qq: '(c >>> 24) & 255',
+    alipay: '(c >>> 24) & 255',
+    harmony: '(c >>> 24) & 0xff',
+    'harmony-pc': '(c >>> 24) & 0xff',
+    desktop: '(c >>> 24) & 255',
+    mac: '(argb >> 24) & 0xff',
+    ios: '(argb >> 24) & 0xFF',
+    linux: '(color >> 24) & 0xff',
+  };
+  for (const [target, check] of Object.entries(alphaChecks)) {
+    const src = Object.values(emitShell(target as never, shellOpts).files).join('\n');
+    assert.ok(src.includes(check!),
+      `${target}: painter ignores the ARGB alpha byte, so authored opacity cannot fade`);
   }
 });
 

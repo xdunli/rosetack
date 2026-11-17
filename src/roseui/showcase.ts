@@ -297,7 +297,9 @@ function buttonItems(k: Kit): RoseWidget[] {
       state: st,
       color: variantColor(k, v),
       textColor: accent ? k.p.onBrand : k.p.onSurface,
-      opacity: st === 'disabled' ? 0.5 : st === 'pressed' ? 0.82 : st === 'hover' ? 0.9 : 1,
+      // The state machine already paints the visual difference between normal, hover,
+      // pressed, focus and disabled (tint, ring, alpha).
+      opacity: 1,
       elevation: st === 'focus' ? k.e(2) : k.e(0),
       radius: k.touch / 2,
       marginStart: i === 0 ? 0 : 0,

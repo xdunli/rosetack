@@ -23,6 +23,16 @@ const withAlpha = (c: number, a: number): number => {
   return (((Math.round(t * 255) & 0xff) << 24) | (c & 0x00ffffff)) >>> 0;
 };
 
+/** Scale a color's alpha by a 0..1 factor, keeping RGB exactly. This is how a
+ *  node's authored `opacity` reaches the wire: every op the node emits takes its
+ *  own alpha, so one shell-side painter draws the fade on every platform. */
+const scaleAlpha = (c: number, factor: number): number => {
+  if (factor >= 1) return c >>> 0;
+  const k = factor <= 0 ? 0 : factor;
+  const a = Math.round(((c >>> 24) & 0xff) * k) & 0xff;
+  return ((a << 24) | (c & 0x00ffffff)) >>> 0;
+};
+
 /** Mix two packed colors in RGB space; used only for hover/pressed tints. */
 const blend = (a: number, b: number, t: number): number => {
   const k = t < 0 ? 0 : t > 1 ? 1 : t;
@@ -88,6 +98,19 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
   // Scratch for the Gradient end-ARGB bit-cast, reused for every node.
   const gradBits = new Uint32Array(1);
   const gradView = new Float32Array(gradBits.buffer);
+
+  // Effective opacity per node: a container's authored opacity fades its whole subtree, the
+  // way a group opacity does everywhere else.
+  const fadeOf = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const own = styles[i].opacity;
+    const parent = scene.parent[i];
+    const inherited = i > 0 && parent >= 0 ? fadeOf[parent]! : 1;
+    fadeOf[i] = own >= 1 ? inherited : inherited * Math.max(0, own);
+  }
+  // The node currently being painted. Its effective opacity is folded into every color it
+  // emits by the sink below …
+  let activeFade = 1;
 
   // Single source of truth for one visible node's op sequence (painter order).
   // Node indices are preorder positions, so a linear scan is preorder.
@@ -278,7 +301,7 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
   // A clipped node contributes one extra Restore, emitted after its subtree.
   let cap = 0;
   const countSink: Emit = () => { cap++; };
-  for (let i = 0; i < n; i++) if (isVisible(i)) forEachOp(i, countSink);
+  for (let i = 0; i < n; i++) if (isVisible(i)) { activeFade = fadeOf[i]!; forEachOp(i, countSink); }
   for (let i = 0; i < n; i++) if (isVisible(i) && styles[i].clip === 1) cap++;
 
   const op = new Uint8Array(cap);
@@ -295,7 +318,7 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
     op[p] = o;
     node[p] = nd;
     rect[p * 4] = x; rect[p * 4 + 1] = y; rect[p * 4 + 2] = w; rect[p * 4 + 3] = h;
-    color[p] = c;
+    color[p] = activeFade >= 1 ? c : scaleAlpha(c, activeFade);
     param0[p] = q0;
     param1[p] = q1;
     text[p] = t;
@@ -319,6 +342,7 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
         if (subtreeEnd[pending[k]!]! < i) closeTop();
         else break;
       }
+      activeFade = fadeOf[i]!;
       forEachOp(i, writeSink);
       if (styles[i].clip === 1) {
         pending.push(i);
