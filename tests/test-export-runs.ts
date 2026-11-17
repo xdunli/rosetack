@@ -28,7 +28,15 @@ function assert(cond: boolean, what: string, detail = ''): void {
 }
 
 function pythonOk(): boolean {
-  try { execFileSync('python', ['-c', 'pass'], { stdio: 'pipe', timeout: 15000 }); return true; } catch { return false; }
+  // The exported Tk app imports tkinter at module load. A machine can have
+  // python on PATH yet lack tkinter (minimal CI images, some Windows builds);
+  // reporting FAIL for that blames the export for a missing stdlib module.
+  // Gate on both so the Python half skips cleanly in either case, the same
+  // way test-go skips without go and test-export skips without its toolchains.
+  try {
+    execFileSync('python', ['-c', 'import tkinter, tkinter.ttk'], { stdio: 'pipe', timeout: 15000 });
+    return true;
+  } catch { return false; }
 }
 
 const scratch = mkdtempSync(join(tmpdir(), 'rosetack-runs-'));
@@ -91,7 +99,7 @@ for (const b of bad) console.log(b);
 }
 
 if (!pythonOk()) {
-  console.log('skip - no `python` on PATH, so the exported Tk app cannot be started here');
+  console.log('skip - no `python` with `tkinter` on PATH, so the exported Tk app cannot be started here');
   console.log(`\n${checks} export-run checks passed; the Python half was skipped.`);
   rmSync(scratch, { recursive: true, force: true });
   process.exit(0);
