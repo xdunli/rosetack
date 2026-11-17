@@ -192,8 +192,12 @@ const LIVE_VIEW_FIELDS = String.raw`
                 }
             }
         } else {
-            engine?.toggle(tap)
-            relayoutLive()
+            val host = engine
+            if (host != null) {
+                host.toggle(tap) { relayoutLive() }
+            } else {
+                relayoutLive()
+            }
         }
         val node = hitTest(eventX, eventY)
         activeNode = node
@@ -233,7 +237,9 @@ const LIVE_VIEW_API = String.raw`
         val host = engine ?: return
         val pxW = if (width > 0) width else (VIEWPORT_W * DENSITY).toInt()
         val pxH = if (height > 0) height else (VIEWPORT_H * DENSITY).toInt()
-        if (relayoutInFlight) return
+        // A state write may finish while a frame is already in flight; queue
+        // one more frame instead of dropping the newer state.
+        if (relayoutInFlight) { relayoutPending = true; return }
         relayoutInFlight = true
         host.relayout((pxW / DENSITY).toInt(), (pxH / DENSITY).toInt()) { bytes ->
             relayoutInFlight = false
@@ -241,13 +247,21 @@ const LIVE_VIEW_API = String.raw`
             host.contentBounds { content, viewport ->
                 if (content > viewport) maxScroll = content - viewport
             }
+            if (relayoutPending) {
+                relayoutPending = false
+                relayoutLive()
+            }
         }
     }
 
     /** Scroll the live document; a passthrough to the engine, then relayout. */
     fun setScroll(offset: Float) {
-        engine?.setScroll(offset.toInt())
-        relayoutLive()
+        val host = engine
+        if (host != null) {
+            host.setScroll(offset.toInt()) { relayoutLive() }
+        } else {
+            relayoutLive()
+        }
     }
 `;
 
@@ -307,15 +321,16 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                         host.nodeRect(action) { rect ->
                             if (rect != null && rect.w > 0f) {
                                 val ratio = ((downX - rect.x) / rect.w).coerceIn(0f, 1f)
-                                host.setValue(action, ratio)
+                                host.setValue(action, ratio) {
+                                    host.setPressed(action) { relayoutLive() }
+                                }
+                            } else {
+                                host.setPressed(action) { relayoutLive() }
                             }
-                            host.setPressed(action)
-                            relayoutLive()
                         }
                         return@hitTest
                     }
-                    host.setPressed(action)
-                    relayoutLive()
+                    host.setPressed(action) { relayoutLive() }
                     // The gesture may have already ended: commit now.
                     if (upSeen) commitPendingTap(upX, upY)
                 }
@@ -331,8 +346,7 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                     host.nodeRect(action) { rect ->
                         if (rect != null && rect.w > 0f) {
                             val ratio = ((mx - rect.x) / rect.w).coerceIn(0f, 1f)
-                            host.setValue(action, ratio)
-                            relayoutLive()
+                            host.setValue(action, ratio) { relayoutLive() }
                         }
                     }
                 } else if (host != null) {
@@ -1248,10 +1262,10 @@ ${themeKt}
     /** Flip a Switch by action id; cb receives the new value (0.0/1.0) or null. */
     /** Scroll the live document (the view's scroll passthrough). The view
      *  calls relayout afterwards with its own pixel size. */
-    fun setScroll(offset: Int) {
+    fun setScroll(offset: Int, cb: (() -> Unit)? = null) {
         // evalStr wraps in String(...): ONE expression only. A second
         // statement here is a JS syntax error and silently no-ops.
-        evalStr("roseuiSetScroll(" + offset.toString() + ")") { _ -> }
+        evalStr("roseuiSetScroll(" + offset.toString() + ")") { _ -> cb?.invoke() }
     }
 
     /** The clamped offset the engine actually rendered at. The view must

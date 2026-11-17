@@ -780,6 +780,32 @@ ok('shells route widget types by kind, not action text', () => {
     'android: tab drag still selects by the child action');
 });
 
+ok('android live state writes are sequenced before repaint', () => {
+  const src = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'android.ts'), 'utf8');
+  assert.equal((src.match(/private var relayoutPending/g) || []).length, 1,
+    'android relayoutPending declared more than once');
+  assert.ok(src.includes('host.toggle(tap) { relayoutLive() }'),
+    'android toggle repaints before the engine writes the new state');
+  assert.ok(src.includes('host.setScroll(offset.toInt()) { relayoutLive() }'),
+    'android scroll repaints before the engine writes the new offset');
+  assert.ok(src.includes('host.setValue(action, ratio) { relayoutLive() }'),
+    'android slider repaints before the engine writes the new value');
+  assert.ok(src.includes('if (relayoutPending) {'),
+    'android drops relayouts requested during an in-flight frame');
+});
+
+ok('mini shells repaint after non-tab live interactions', () => {
+  for (const name of ['weapp', 'qq', 'alipay']) {
+    const src = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'roseui', 'targets', `${name}.ts`), 'utf8');
+    assert.ok(!src.includes('if (!tabsAction) { return; }'),
+      `${name}: non-tab toggle returns before repaint`);
+    assert.ok(src.includes('this.applyWidth(this.currentWidth());'),
+      `${name}: live interaction lost its repaint`);
+  }
+});
+
 ok('harmony pc fits width inside a scroll container', () => {
   const src = fs.readFileSync(
     path.join(process.cwd(), 'src', 'roseui', 'targets', 'harmony-pc.ts'), 'utf8');

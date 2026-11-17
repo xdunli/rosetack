@@ -598,11 +598,8 @@ Page({
     if (this.engine && typeof roseEngineStart === 'function') {
       if (typeof roseEngineRelayout === 'function') {
         if (typeof globalThis.roseuiToggle === 'function') globalThis.roseuiToggle(hit.action);
-        if (typeof globalThis.roseuiSelect === 'function') {
-          // A tab band is a child button: select() needs the PARENT Tabs
-          // action, which the engine reports as tabsAction.
-          const tabsAction = hit.tabsAction;
-          if (!tabsAction) { return; }
+        const tabsAction = hit.tabsAction;
+        if (tabsAction && typeof globalThis.roseuiSelect === 'function') {
           const tabsIndex = hit.tabsIndex;
           if (tabsIndex != null && tabsIndex >= 0) {
             // The engine reports the real child ordinal (widths can differ).
