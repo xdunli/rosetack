@@ -83,7 +83,7 @@ function decodeFrame(bytes) {
   }
   const width = view.getFloat32(8, true);
   const height = view.getFloat32(12, true);
-  if (!(width > 0) || !(height > 0)) {
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
     throw new Error('ROSE: invalid viewport');
   }
   const opCount = view.getUint32(16, true);

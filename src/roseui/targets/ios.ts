@@ -698,6 +698,9 @@ enum RoseTackFrame {
             let flags = try r.u16()
             let width = try r.f32()
             let height = try r.f32()
+            guard width.isFinite, width > 0, height.isFinite, height > 0 else {
+                throw RoseTackFrameError.bounds("invalid viewport")
+            }
             let opCount = Int(try r.u32())
             let stringCount = Int(try r.u32())
             try r.skip(8) // two reserved u32
@@ -709,6 +712,9 @@ enum RoseTackFrame {
             ops.reserveCapacity(opCount)
             for _ in 0..<opCount {
                 let opcode = try r.u8()
+                guard opcode >= 1 && opcode <= 11 else {
+                    throw RoseTackFrameError.bounds("unknown op " + String(opcode))
+                }
                 let opFlags = try r.u8()
                 try r.skip(2) // reserved u16
                 let node = try r.u32()
@@ -718,6 +724,9 @@ enum RoseTackFrame {
                 let param1Bits = try r.u32()
                 let param1 = CGFloat(Float32(bitPattern: param1Bits))
                 let textIndex = try r.u32()
+                guard textIndex == RoseTackFrame.noString || textIndex < UInt32(stringCount) else {
+                    throw RoseTackFrameError.bounds("string index out of bounds")
+                }
                 ops.append(FrameOp(
                     opcode: opcode, flags: opFlags, node: node,
                     x: x, y: y, w: ow, h: oh, color: color,
@@ -819,6 +828,12 @@ final class RoseTackView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         clipDepth = 0
         ctx.saveGState()
+        if (roseFrame.flags & 2) != 0 {
+            UIColor(red: 17/255, green: 19/255, blue: 24/255, alpha: 1).setFill()
+        } else {
+            UIColor.white.setFill()
+        }
+        ctx.fill(bounds)
         for op in roseFrame.ops {
             paint(ctx, op)
         }

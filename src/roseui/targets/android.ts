@@ -606,6 +606,9 @@ object RoseTackFrame {
         val flags = bb.getShort(6).toInt() and 0xFFFF
         val width = bb.getFloat(8)
         val height = bb.getFloat(12)
+        if (!width.isFinite() || width <= 0f || !height.isFinite() || height <= 0f) {
+            throw FrameFormatException("ROSE: invalid viewport")
+        }
         val opCount = bb.getInt(16).toLong() and 0xFFFFFFFFL
         val stringCount = bb.getInt(20).toLong() and 0xFFFFFFFFL
         // Bytes 24..31 are reserved and must be ignored.
@@ -623,6 +626,9 @@ object RoseTackFrame {
         while (i < opCount) {
             val base = HEADER_BYTES + i.toInt() * OP_BYTES
             val opcode = bb.get(base).toInt() and 0xFF
+            if (opcode < 1 || opcode > 11) {
+                throw FrameFormatException("ROSE: unknown op " + opcode)
+            }
             val opFlags = bb.get(base + 1).toInt() and 0xFF
             // base + 2: reserved u16
             val node = bb.getInt(base + 4).toLong() and 0xFFFFFFFFL
@@ -635,6 +641,9 @@ object RoseTackFrame {
             val param1Bits = bb.getInt(base + 32)
             val param1 = Float.fromBits(param1Bits)
             val textIndex = bb.getInt(base + 36).toLong() and 0xFFFFFFFFL
+            if (textIndex != NO_STRING && textIndex >= stringCount) {
+                throw FrameFormatException("ROSE: string index out of bounds")
+            }
             rawOps.add(
                 FrameOp(
                     opcode, opFlags, node, x, y, ow, oh, color,
@@ -733,6 +742,7 @@ ${live ? LIVE_VIEW_API : ''}    override fun onMeasure(widthMeasureSpec: Int, he
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        canvas.drawColor(if ((frame.flags and 2) != 0) Color.rgb(17, 19, 24) else Color.WHITE)
         canvas.save()
         canvas.scale(DENSITY, DENSITY)
         clipDepth = 0

@@ -149,9 +149,9 @@ export function diffWidgets(prev: RoseWidget, next: RoseWidget, layout?: RoseLay
 /**
  * A smart renderer clears only the union of dirty boxes and must re-run paint
  * for EVERY node whose box intersects that region (overlapping ops would
- * otherwise vanish), not just patch.dirty.length. A naive full repaint re-runs
- * paint for all layout.count nodes. Boxes are recomputed from layout so the
- * count is exact even when diffWidgets was called without a layout.
+ * otherwise vanish), not just patch.dirty.length. The layout must be the NEXT
+ * tree's layout, matching the indices in patch.dirty. Boxes are recomputed from
+ * layout so the count is exact even when diffWidgets was called without one.
  */
 export function applyPatch(
   patch: RosePatch,

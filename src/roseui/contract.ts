@@ -223,6 +223,9 @@ export interface RoseDisplayList {
   readonly param1: Float32Array;
   readonly text: Uint32Array;
   readonly strings: readonly string[];
+  /** Theme bits for the wire header: bit1 dark theme. The encoder ORs bit0
+   *  (string table present) from `strings.length`. */
+  readonly flags: number;
   readonly width: number;
   readonly height: number;
   /** sha256 of `encodeDisplayList(this)`, lowercase hex. Set by the node-side
@@ -323,10 +326,11 @@ export interface RosePatch {
  *   dl.hash so there is no circular dependency.
  *
  * diffWidgets(prev, next, layout?) - preorder alignment by key when both nodes
- *   carry one, else by position. dirty lists indices whose (kind, props, child
- *   count) changed, ascending; unchanged counts matched nodes; added/removed
- *   count unmatched ones; structural is true when any kind or child count
- *   changed. With layout, dirtyRect is the union of dirty boxes (4 floats).
+ *   carry one, else by position. dirty lists NEXT-tree preorder indices whose
+ *   (kind, props, child count) changed, ascending; unchanged counts matched
+ *   nodes; added/removed count unmatched ones; structural is true when any
+ *   kind or child count changed. When supplied, layout MUST be the NEXT tree's
+ *   layout so dirtyRect and applyPatch address the same indices.
  *
  * Shells embed opts.frame as a base64 constant and implement the FULL ROSE
  *   FRAME v1 decoder plus a painter for every opcode on the platform canvas.

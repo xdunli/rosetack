@@ -101,7 +101,7 @@ function T(k: Kit, key: string, label: string, font: Font, extra: RoseProps = {}
     text: label,
     font,
     width: fittedW(k, label, font, 32, k.innerW),
-    height: k.theme.type[font].lineHeight,
+    height: Math.max(k.theme.type[font].lineHeight, k.theme.type[font].size * 1.25),
     textColor: k.p.onSurface,
     ...extra,
   });
@@ -235,7 +235,8 @@ function paletteItems(k: Kit): RoseWidget[] {
   return SLOTS.map((slot) => {
     const id = `palette.${slot}`;
     return roseColumn(
-      { key: id, width: k.swatchW, height: 64, gap: k.s(1), dir: 'column', align: 'start' },
+      { key: id, width: k.swatchW, height: 41 + k.s(1) + 2 * k.theme.type.caption.lineHeight,
+        gap: k.s(1), dir: 'column', align: 'start' },
       roseCard({
         key: `${id}.chip`, width: k.swatchW, height: 40,
         pad: k.s(0), radius: k.r(2), elevation: k.e(0),
@@ -278,8 +279,8 @@ function buttonItems(k: Kit): RoseWidget[] {
       || v === 'warning' || v === 'info';
     // One horizontal capsule row: the five states sit side by side so a glance compares
     // them (the vertical stack needed 5 rows per card).
-    const narrow = k.panelW < 500;
-    const perLine = narrow ? 3 : 5;
+    const perLine = 3;
+    const rows = Math.ceil(STATES.length / perLine);
     const states: RoseWidget[] = STATES.map((st, i) => B(k, `${id}.${st}`, st, {
       // caption font keeps the 7-glyph 'disabled' inside a one-line
       // capsule at every breakpoint (label font needs ~8px more).
@@ -294,13 +295,14 @@ function buttonItems(k: Kit): RoseWidget[] {
       radius: k.touch / 2,
       marginStart: i === 0 ? 0 : 0,
     }));
+    const rowH = rows * (k.touch + k.px(2)) + (rows - 1) * k.s(2);
     const row = roseRow(
-      { key: `${id}.states`, width: k.panelInnerW, height: k.touch + 16,
+      { key: `${id}.states`, width: k.panelInnerW, height: rowH,
         gap: k.s(2), dir: 'row', align: 'center', justify: 'start',
-        pad: k.s(2), wrap: k.panelW < 700 },
+        pad: k.s(2), wrap: true },
       ...states,
     );
-    return panel(k, id, `${v} / 5 states`, k.panelW < 700 ? 150 : 128, row);
+    return panel(k, id, `${v} / 5 states`, rowH + k.touch + k.px(4), row);
   });
 }
 
@@ -593,7 +595,8 @@ export function showcaseScene(theme: RoseTheme, width: number): RoseWidget {
     section(k, 'typography', titles[0] ?? 'Typography', typographyItems(k), k.cols,
       k.panelW < 700 ? 60 : 110,
       k.panelW < 700 ? 'start' : 'end', k.panelW >= 700),
-    section(k, 'palette', titles[1] ?? 'Palette', paletteItems(k), k.swatchCols, 68),
+    section(k, 'palette', titles[1] ?? 'Palette', paletteItems(k), k.swatchCols,
+      41 + k.s(1) + 2 * k.theme.type.caption.lineHeight),
     section(k, 'buttons', titles[2] ?? 'Buttons', buttonItems(k), k.cols, 296),
     section(k, 'inputs', titles[3] ?? 'Inputs & selection', inputItems(k), k.cols, 88),
     section(k, 'data', titles[4] ?? 'Data display', dataItems(k), k.cols, 132),

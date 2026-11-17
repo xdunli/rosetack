@@ -287,8 +287,9 @@ function raster(dl: RoseDisplayList, theme: RoseTheme): Frame {
         break;
       }
       case OP.Line: {
-        const ex = x + w0;
-        const ey = y + h0;
+        // Wire/SVG use absolute end points; rect.w/h are NOT a delta.
+        const ex = w0;
+        const ey = h0;
         const sw = Math.max(1, p0);
         const half = sw / 2;
         const vx = ex - x;

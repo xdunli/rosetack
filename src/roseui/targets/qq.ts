@@ -25,16 +25,13 @@ function q(value: string): string {
   return JSON.stringify(value);
 }
 
-/** opts.frame is the minWidth 0 fallback; every opts.frames entry is a breakpoint. */
+/** With breakpoints, the narrowest authored frame is the fallback; `opts.frame`
+ *  is used alone only when no breakpoints were generated. */
 function framesLiteral(opts: RoseShellOptions): string {
-  const list: EmbeddedFrame[] = [
-    { minWidth: 0, b64: Buffer.from(opts.frame).toString('base64') },
-  ];
-  if (opts.frames) {
-    for (const f of opts.frames) {
-      list.push({ minWidth: f.minWidth, b64: Buffer.from(f.frame).toString('base64') });
-    }
-  }
+  const breakpoints = opts.frames ?? [];
+  const list: EmbeddedFrame[] = breakpoints.length > 0
+    ? breakpoints.map((f) => ({ minWidth: f.minWidth, b64: Buffer.from(f.frame).toString('base64') }))
+    : [{ minWidth: 0, b64: Buffer.from(opts.frame).toString('base64') }];
   list.sort((a, b) => a.minWidth - b.minWidth);
   return '[\n' + list
     .map((e) => `  { minWidth: ${String(e.minWidth)}, b64: '${e.b64}' }`)
@@ -139,7 +136,7 @@ function decodeFrame(bytes) {
   if ((flags & ~3) !== 0) { throw new Error('ROSE: undefined header flags'); }
   var width = f32le(b, 8);
   var height = f32le(b, 12);
-  if (!(width > 0) || !(height > 0)) { throw new Error('ROSE: invalid viewport'); }
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) { throw new Error('ROSE: invalid viewport'); }
   var opCount = u32le(b, 16);
   var stringCount = u32le(b, 20);
   if (u32le(b, 24) !== 0 || u32le(b, 28) !== 0) {

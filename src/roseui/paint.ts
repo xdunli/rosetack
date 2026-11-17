@@ -315,7 +315,9 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
   const height = n > 0 ? box[3] : 0;
   const draft: RoseDisplayList = {
     count: cap, op, node, rect, color, param0, param1, text,
-    strings: strings.concat(extra), width, height, hash: '',
+    strings: strings.concat(extra),
+    flags: theme.name === 'dark' ? 2 : 0,
+    width, height, hash: '',
   };
   // The hash is a build-time identity, not a rendering input: the browser
   // engine paints thousands of frames and never hashes one.

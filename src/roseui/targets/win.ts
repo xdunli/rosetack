@@ -75,13 +75,6 @@ function xml(value: string): string {
 }
 
 function embeddedFrames(opts: RoseShellOptions): EmbeddedFrame[] {
-  const base: EmbeddedFrame = {
-    minWidth: 0,
-    width: opts.viewport.width,
-    height: opts.viewport.height,
-    label: 'base',
-    base64: Buffer.from(opts.frame).toString('base64'),
-  };
   const extra = (opts.frames ?? []).map((frame, index) => ({
     minWidth: frame.minWidth,
     width: frame.width,
@@ -91,7 +84,13 @@ function embeddedFrames(opts: RoseShellOptions): EmbeddedFrame[] {
   })).sort((a, b) =>
     a.minWidth - b.minWidth || a.width - b.width || a.height - b.height ||
     (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-  return [base, ...extra];
+  return extra.length > 0 ? extra : [{
+    minWidth: 0,
+    width: opts.viewport.width,
+    height: opts.viewport.height,
+    label: 'base',
+    base64: Buffer.from(opts.frame).toString('base64'),
+  }];
 }
 
 function csproj(opts: RoseShellOptions): string {
@@ -207,7 +206,8 @@ public static class RoseFrameDecoder
             throw new InvalidDataException("ROSE: undefined header flags");
         float width = ReadSingleLE(reader);
         float height = ReadSingleLE(reader);
-        if (!(width > 0) || !(height > 0) || float.IsNaN(width) || float.IsNaN(height))
+        if (!(width > 0) || !(height > 0) || float.IsNaN(width) || float.IsNaN(height)
+            || float.IsInfinity(width) || float.IsInfinity(height))
             throw new InvalidDataException("ROSE: invalid viewport");
         uint opCount = ReadU32LE(reader);
         uint stringCount = ReadU32LE(reader);

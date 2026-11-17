@@ -362,7 +362,8 @@ export default class SecondaryAbility extends UIAbility {
 }
 `,
     'entry/src/main/ets/pages/Index.ets': String.raw`// roseui ROSE FRAME v1 PC entry. Logical viewport: ${width} x ${height} @ density ${density}
-import { PcWindowState, pcWindowController, roseKeyToAction } from '../pc/WindowController';
+${live ? `import { RoseEngineHost } from '../rosetack/RoseEngineHost';
+` : ''}import { PcWindowState, pcWindowController, roseKeyToAction } from '../pc/WindowController';
 import { RoseTackCanvas } from '../rosetack/RoseTackCanvas';
 import {
   RoseFrame, RoseActionSink, roseEmbeddedFrame, roseDecodeFrame, roseHoverNode,
@@ -391,7 +392,7 @@ struct Index {
   @State private status: string = 'ready';
   private frame: RoseFrame = roseEmbeddedFrame();
   private sink: RoseActionSink = new PcActionSink();
-
+${live ? '  private host: RoseEngineHost = new RoseEngineHost();\n' : ''}
   aboutToAppear(): void {
     roseSetActionSink(this.sink);
     pcWindowController().subscribe((state: PcWindowState) => {

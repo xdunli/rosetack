@@ -101,6 +101,7 @@ function opsJson(frame: RoseFrame, theme: RoseTheme): string {
   }
   return `${JSON.stringify({
     width: d.width, height: d.height,
+    flags: (d.strings.length > 0 ? 1 : 0) | (d.flags & 2),
     background: theme.palette.surface,
     strings: d.strings, ops,
   }, null, 2)}\n`;

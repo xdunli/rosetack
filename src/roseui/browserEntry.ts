@@ -24,6 +24,8 @@ export type {
 const SCENE_GLOBAL = 'ROSE_SCENE';
 /** The global the shell injects the theme into. */
 const THEME_GLOBAL = 'ROSE_THEME';
+/** One listener for the lifetime of the module, always bound to the latest engine. */
+let resizeRegistered = false;
 
 function requiredGlobal(name: string): unknown {
   const g = globalThis as unknown as Record<string, unknown>;
@@ -82,26 +84,34 @@ export function init(options: {
   const listen = g.addEventListener;
   if (typeof listen === 'function') {
     const onResize = (): void => {
+      const current = g.roseui as {
+        relayout(w: number, h: number): Uint8Array;
+        readonly opCount: number;
+      } | undefined;
+      if (!current) return;
       const w = globalThis as unknown as { innerWidth?: number; innerHeight?: number };
       const width = typeof w.innerWidth === 'number' ? w.innerWidth : 0;
       const height = typeof w.innerHeight === 'number' ? w.innerHeight : 0;
-      facade.relayout(width, height);
-      dispatchFrame(width, height, engine);
+      current.relayout(width, height);
+      dispatchFrame(width, height, current);
     };
-    (listen as (type: string, fn: () => void) => void).call(globalThis, 'resize', onResize);
+    if (!resizeRegistered) {
+      (listen as (type: string, fn: () => void) => void).call(globalThis, 'resize', onResize);
+      resizeRegistered = true;
+    }
   }
   return engine;
 }
 
 /** Announce a freshly painted frame to the shell. */
-function dispatchFrame(width: number, height: number, engine: RoseBrowserEngine): void {
+function dispatchFrame(width: number, height: number, frame: { readonly opCount: number }): void {
   const g = globalThis as unknown as { dispatchEvent?: (e: unknown) => boolean };
   if (typeof g.dispatchEvent !== 'function') return;
   const CustomEventCtor = (globalThis as unknown as { CustomEvent?: new (type: string, init: { detail: unknown }) => Event })
     .CustomEvent;
   if (!CustomEventCtor) return;
   g.dispatchEvent(new CustomEventCtor('roseframe', {
-    detail: { width, height, opCount: engine.opCount },
+    detail: { width, height, opCount: frame.opCount },
   }));
 }
 

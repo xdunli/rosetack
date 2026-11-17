@@ -222,7 +222,7 @@ export function roseDecodeFrame(bytes: Uint8Array): RoseFrame {
   }
   const width = r.f32();
   const height = r.f32();
-  if (!(width > 0) || !(height > 0)) {
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
     throw new Error('ROSE: invalid viewport');
   }
   const opCount = r.u32();
@@ -362,6 +362,8 @@ export function roseRoundPath(ctx: CanvasRenderingContext2D, x: number, y: numbe
 export function rosePaintOps(ctx: CanvasRenderingContext2D, frame: RoseFrame,
   sx: number, sy: number, ox: number, oy: number, hovered: number): void {
   ctx.clearRect(0, 0, ctx.width, ctx.height);
+  ctx.fillStyle = (frame.flags & 2) !== 0 ? '#111318' : '#ffffff';
+  ctx.fillRect(0, 0, ctx.width, ctx.height);
   ctx.save();
   let depth = 0;
   for (let i = 0; i < frame.ops.length; i++) {

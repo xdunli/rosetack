@@ -109,8 +109,9 @@ export function benchFrame(
   const variants = galleryVariants(theme);
   const names = Object.keys(variants).sort();
   const other = variants[names[names.length - 1]];
-  const patch = diffWidgets(widget, other, frame.layout);
-  const repaint = applyPatch(patch, frame.layout);
+  const otherFrame = buildFrame(other, theme, viewport);
+  const patch = diffWidgets(widget, other, otherFrame.layout);
+  const repaint = applyPatch(patch, otherFrame.layout);
   const started = process.hrtime.bigint();
   for (let i = 0; i < iterations; i++) {
     const scene = buildScene(widget, theme);

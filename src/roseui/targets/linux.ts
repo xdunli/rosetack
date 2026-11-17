@@ -50,12 +50,6 @@ function cargoVersion(value: string): string {
 }
 
 function embeddedFrames(opts: RoseShellOptions): EmbeddedFrame[] {
-  const base: EmbeddedFrame = {
-    minWidth: 0,
-    width: opts.viewport.width,
-    height: opts.viewport.height,
-    base64: Buffer.from(opts.frame).toString('base64'),
-  };
   const extra = (opts.frames ?? []).map((frame) => ({
     minWidth: frame.minWidth,
     width: frame.width,
@@ -64,7 +58,12 @@ function embeddedFrames(opts: RoseShellOptions): EmbeddedFrame[] {
   })).sort((a, b) =>
     a.minWidth - b.minWidth || a.width - b.width || a.height - b.height ||
     (a.base64 < b.base64 ? -1 : a.base64 > b.base64 ? 1 : 0));
-  return [base, ...extra];
+  return extra.length > 0 ? extra : [{
+    minWidth: 0,
+    width: opts.viewport.width,
+    height: opts.viewport.height,
+    base64: Buffer.from(opts.frame).toString('base64'),
+  }];
 }
 
 function cargoToml(opts: RoseShellOptions): string {
@@ -902,6 +901,7 @@ mod tests {
 }
 
 function mainRs(opts: RoseShellOptions, frames: readonly EmbeddedFrame[]): string {
+  const base = frames[0]!;
   const adaptive = frames.slice(1).map((frame) =>
     `    (${f64(frame.minWidth)}, ${f64(frame.width)}, ${f64(frame.height)}, ${rust(frame.base64)}),`).join('\n');
   return String.raw`mod frame;
@@ -924,7 +924,9 @@ const APP_NAME: &str = ${rust(opts.appName)};
 const APP_VERSION: &str = ${rust(opts.version)};
 const INITIAL_W: f64 = ${f64(opts.viewport.width)};
 const INITIAL_H: f64 = ${f64(opts.viewport.height)};
-const BASE_B64: &str = ${rust(frames[0].base64)};
+const BASE_W: f64 = ${f64(base.width)};
+const BASE_H: f64 = ${f64(base.height)};
+const BASE_B64: &str = ${rust(base.base64)};
 /// minWidth, frame width, frame height, embedded ROSE FRAME base64.
 const ADAPTIVE: &[(f64, f64, f64, &str)] = &[
 ${adaptive}
@@ -956,7 +958,7 @@ fn select_index(logical_width: f64) -> usize {
 
 fn frame_size(index: usize) -> (f64, f64) {
     if index == 0 {
-        (INITIAL_W, INITIAL_H)
+        (BASE_W, BASE_H)
     } else {
         let entry = &ADAPTIVE[index - 1];
         (entry.1, entry.2)

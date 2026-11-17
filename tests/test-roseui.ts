@@ -30,7 +30,7 @@ import {
   type RoseViewport, type RoseDisplayList, type RoseShellOptions,
   type RoseAdaptiveFrame,
 } from '../src/roseui/index.js';
-import { roseColumn, roseText } from '../src/roseui/widgets.js';
+import { roseColumn, roseInput, roseRow, roseSpacer, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine } from '../src/roseui/browser.js';
 
@@ -126,6 +126,24 @@ ok('buildScene flattens into a consistent SoA tree', () => {
   }
 });
 
+ok('hitTest rejects points outside the viewport', () => {
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(showcaseScene(theme, 1280))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1280, 800);
+  e.setScroll(800);
+  e.relayout(1280, 800);
+  const rect = e.nodeRect('buttons.brand.normal');
+  assert.ok(rect && rect.y < 0, 'probe: button is not partially above the viewport');
+  assert.equal(e.hitTest(rect.x + 2, -10), null, 'negative y hit a clipped node');
+  assert.equal(e.hitTest(1280, 100), null, 'x outside viewport hit a node');
+  const visible = e.hitTest(rect.x + 2, 5);
+  assert.equal(visible?.action, 'buttons.brand.normal', 'visible slice stopped being hittable');
+});
+
 ok('layout is a finite single pass with the viewport as root', () => {
   const l = frame.layout;
   assert.equal(l.count, frame.scene.count);
@@ -138,7 +156,32 @@ ok('layout is a finite single pass with the viewport as root', () => {
     assert.ok(Number.isFinite(l.contentW[i]) && Number.isFinite(l.contentH[i]));
   }
   assert.equal(hitTest(l, frame.scene, -100, -100), -1);
+  assert.equal(hitTest(l, frame.scene, viewport.width + 1, 10), -1);
+  assert.equal(hitTest(l, frame.scene, 10, viewport.height + 1), -1);
   assert.deepEqual(Array.from(unionBox(l, new Uint32Array(0))), [0, 0, 0, 0]);
+});
+
+ok('column cross axis uses intrinsic width, not intrinsic height', () => {
+  const label = 'Hello roseui world';
+  const text = () => roseText({ key: 't', text: label, font: 'body' });
+  const col = buildScene(roseColumn({ key: 'c', dir: 'column' }, text()) as never, theme);
+  const row = buildScene(roseRow({ key: 'r', dir: 'row' }, text()) as never, theme);
+  const cl = layoutScene(col, { width: 1000, height: 1000, density: 2 }, measureText);
+  const rl = layoutScene(row, { width: 1000, height: 1000, density: 2 }, measureText);
+  const cw = cl.box[6], rw = rl.box[6];
+  assert.ok(cw >= measureText(label, 16, 400).width, `column squeezed text to ${cw}`);
+  assert.ok(Math.abs(cw - rw) < 0.01, `column ${cw} != row ${rw}`);
+});
+
+ok('scroll offset does not shorten the document content height', () => {
+  const s = buildScene(showcaseScene(theme, 1280) as never, theme);
+  const vp = { width: 1280, height: 800, density: 2 };
+  const base = layoutScene(s, vp, measureText).contentH[0];
+  assert.ok(base > vp.height);
+  for (const scrollY of [200, 400, 1200]) {
+    const l = layoutScene(s, { ...vp, scrollY }, measureText);
+    assert.equal(l.contentH[0], base, `scrollY ${scrollY} changed content height`);
+  }
 });
 
 ok('paint emits valid ops in painter order', () => {
@@ -227,6 +270,50 @@ ok('malformed frames are refused loudly', () => {
   const badVer = Uint8Array.from(frame.bytes);
   badVer[4] = 99;
   assert.throws(() => decodeDisplayList(badVer), /version/i);
+
+  const badOp = Uint8Array.from(frame.bytes);
+  badOp[ROSE_HEADER_BYTES] = 0xff;
+  assert.throws(() => decodeDisplayList(badOp), /opcode|op /i);
+
+  const badText = Uint8Array.from(frame.bytes);
+  const textAt = ROSE_HEADER_BYTES + 36;
+  new DataView(badText.buffer).setUint32(textAt, frame.display.strings.length, true);
+  assert.throws(() => decodeDisplayList(badText), /string index|out of range/i);
+
+  const noString = Uint8Array.from(frame.bytes);
+  new DataView(noString.buffer).setUint32(textAt, NO_STRING, true);
+  assert.equal(decodeDisplayList(noString).text[0], NO_STRING);
+
+  const badFlags = Uint8Array.from(frame.bytes);
+  new DataView(badFlags.buffer).setUint16(6, 0xffff, true);
+  assert.throws(() => decodeDisplayList(badFlags), /header flags/i);
+
+  const badReserved = Uint8Array.from(frame.bytes);
+  new DataView(badReserved.buffer).setUint32(24, 7, true);
+  assert.throws(() => decodeDisplayList(badReserved), /reserved header/i);
+
+  const badOpReserved = Uint8Array.from(frame.bytes);
+  new DataView(badOpReserved.buffer).setUint16(ROSE_HEADER_BYTES + 2, 7, true);
+  assert.throws(() => decodeDisplayList(badOpReserved), /op reserved/i);
+
+  for (const badViewport of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const b = Uint8Array.from(frame.bytes);
+    new DataView(b.buffer).setFloat32(8, badViewport, true);
+    assert.throws(() => decodeDisplayList(b), /invalid viewport/i);
+  }
+
+  const badUtf8 = Uint8Array.from(frame.bytes);
+  const firstString = ROSE_HEADER_BYTES + frame.display.count * ROSE_OP_BYTES;
+  new DataView(badUtf8.buffer).setUint32(firstString, 1, true);
+  badUtf8[firstString + 4] = 0xff;
+  assert.throws(() => decodeDisplayList(badUtf8), /UTF-8/i);
+});
+
+ok('encode refuses display lists with truncated arrays', () => {
+  const dl = frame.display;
+  assert.throws(() => encodeDisplayList({ ...dl, count: dl.count + 1 }), /array has/i);
+  assert.throws(() => encodeDisplayList({ ...dl, rect: dl.rect.subarray(0, -1) }), /rect array/i);
+  assert.throws(() => encodeDisplayList({ ...dl, width: Number.POSITIVE_INFINITY }), /invalid viewport/i);
 });
 
 // ------------------------------------------------------------------- rendering
@@ -267,6 +354,36 @@ ok('PNG is a real, inflated image with the right dimensions', () => {
   assert.equal(Buffer.from(ppm.subarray(0, 2)).toString('ascii'), 'P6');
 });
 
+ok('PNG line geometry matches the SVG absolute end point', () => {
+  const dl = {
+    count: 1, op: new Uint8Array([OP.Line]), node: new Uint32Array([0]),
+    rect: new Float32Array([10, 10, 40, 10]), color: new Uint32Array([0xff000000]),
+    param0: new Float32Array([1]), param1: new Float32Array([0]),
+    text: new Uint32Array([NO_STRING]), strings: [], width: 64, height: 32, hash: '',
+  } as unknown as RoseDisplayList;
+  const svg = renderSvg(dl, theme);
+  assert.ok(svg.includes('x1="10" y1="10" x2="40" y2="10"'), 'SVG line lost its absolute end point');
+  const png = renderPng(dl, theme);
+  const dv = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  const idat: Buffer[] = [];
+  let at = 8;
+  while (at < png.length) {
+    const len = dv.getUint32(at, false);
+    const type = String.fromCharCode(...png.subarray(at + 4, at + 8));
+    if (type === 'IDAT') idat.push(Buffer.from(png.subarray(at + 8, at + 8 + len)));
+    at += 12 + len;
+    if (type === 'IEND') break;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  const w = 64, stride = w * 4 + 1;
+  let min = Infinity, max = -1;
+  for (let y = 0; y < 32; y++) for (let x = 0; x < w; x++) {
+    if (raw[y * stride + 1 + x * 4] < 128) { min = Math.min(min, x); max = Math.max(max, x); }
+  }
+  assert.ok(min >= 9 && min <= 11, `PNG line start drifted to x=${min}`);
+  assert.ok(max <= 40, `PNG line used rect.w as a delta (ends at ${max})`);
+});
+
 // ------------------------------------------------------------------------ diff
 ok('diff finds real changes and skips untouched nodes', () => {
   const names = Object.keys(variants).sort();
@@ -276,14 +393,49 @@ ok('diff finds real changes and skips untouched nodes', () => {
   assert.equal(same.dirty.length, 0);
   assert.equal(same.unchanged, walk(a, () => {}));
   assert.equal(same.structural, false);
-  const changed = diffWidgets(a, b, frame.layout);
+  const bScene = buildScene(b, theme);
+  const bLayout = layoutScene(bScene, viewport, measureText);
+  const changed = diffWidgets(a, b, bLayout);
   assert.ok(changed.dirty.length > 0);
   assert.ok(changed.unchanged > 0);
   assert.ok(changed.added + changed.removed >= 0);
   assert.equal(changed.dirtyRect.length, 4);
-  const report = applyPatch(changed, frame.layout);
+  const report = applyPatch(changed, bLayout);
   assert.ok(report.repaintNodes <= report.fullRepaintNodes);
   assert.ok(patchRatio(changed, walk(a, () => {})) >= 0);
+});
+
+ok('diff dirtyRect follows next-tree indices after sibling insertion', () => {
+  const prev = roseColumn({ key: 'root', dir: 'column' },
+    roseColumn({ key: 'A' }, roseText({ key: 'x', text: 'x', font: 'body' })),
+    roseColumn({ key: 'B' }, roseText({ key: 'y', text: 'y', font: 'body' })));
+  const next = roseColumn({ key: 'root', dir: 'column' },
+    roseColumn({ key: 'A' },
+      roseText({ key: 'n', text: 'n', font: 'body' }),
+      roseText({ key: 'x', text: 'x', font: 'body' })),
+    roseColumn({ key: 'B' }, roseText({ key: 'y', text: 'changed', font: 'body' })));
+  const scene = buildScene(next, theme);
+  const layout = layoutScene(scene, viewport, measureText);
+  const patch = diffWidgets(prev, next, layout);
+  let target = -1;
+  for (let i = 0; i < scene.count; i++) {
+    if (scene.strings[scene.style[i].textIdx] === 'changed') target = i;
+  }
+  assert.ok(target >= 0);
+  const box = layout.box.subarray(target * 4, target * 4 + 4);
+  const r = patch.dirtyRect;
+  assert.ok(box[0] >= r[0] - 0.5 && box[1] >= r[1] - 0.5 &&
+    box[0] + box[2] <= r[0] + r[2] + 0.5 && box[1] + box[3] <= r[1] + r[3] + 0.5,
+    'changed sibling sits outside dirtyRect');
+  let expected = 0;
+  for (let i = 0; i < layout.count; i++) {
+    const o = i * 4;
+    const x = layout.box[o]!, y = layout.box[o + 1]!;
+    const w = layout.box[o + 2]!, h = layout.box[o + 3]!;
+    if (w > 0 && h > 0 && x < r[0]! + r[2]! && x + w > r[0]! &&
+        y < r[1]! + r[3]! && y + h > r[1]!) expected++;
+  }
+  assert.equal(applyPatch(patch, layout).repaintNodes, expected);
 });
 
 // ---------------------------------------------------------------------- shells
@@ -303,6 +455,81 @@ ok('every one-stop target is registered and emits real files', () => {
   assert.ok(capabilitiesOf('harmony-pc').length > 0);
   assert.ok(capabilitiesOf('mac').some((c) => c.includes('adaptive')));
   assert.throws(() => emitShell('nope' as never, shellOpts), /unknown|unsupported|target/i);
+});
+
+ok('a dark theme sets the wire flag for shell backgrounds', () => {
+  const lightTree = roseColumn({ key: 'root', dir: 'column' },
+    roseText({ key: 't', text: 'Hello', font: 'body' }));
+  const dark = buildFrame(lightTree, darkTheme(), viewport);
+  const light = buildFrame(lightTree, theme, viewport);
+  const darkFlags = new DataView(dark.bytes.buffer, dark.bytes.byteOffset, dark.bytes.byteLength)
+    .getUint16(6, true);
+  const lightFlags = new DataView(light.bytes.buffer, light.bytes.byteOffset, light.bytes.byteLength)
+    .getUint16(6, true);
+  assert.equal(darkFlags & 2, 2, 'dark theme did not set wire bit1');
+  assert.equal(lightFlags & 2, 0, 'light theme set wire bit1');
+  assert.equal(decodeDisplayList(dark.bytes).flags & 2, 2, 'decoded frame lost dark flag');
+});
+
+ok('every shell honors the dark-theme frame flag', () => {
+  const darkChecks: Partial<Record<(typeof ALL_TARGETS)[number], string>> = {
+    web: 'frame.flags & 2',
+    weapp: 'frame.flags & 2',
+    qq: 'frame.flags & 2',
+    alipay: 'frame.flags & 2',
+    harmony: 'frame.flags & 2',
+    'harmony-pc': 'frame.flags & 2',
+    desktop: 'frame.flags & 2',
+    linux: 'frame.flags & 2',
+    mac: 'frame.flags & 2',
+    win: 'frame.Flags & 2',
+    ios: 'roseFrame.flags & 2',
+    android: 'frame.flags and 2',
+  };
+  for (const [target, check] of Object.entries(darkChecks)) {
+    const src = Object.values(emitShell(target as never, shellOpts).files).join('\n');
+    assert.ok(src.includes(check!), `${target}: dark-theme flag is not consumed`);
+  }
+});
+
+ok('every frame decoder rejects a non-finite viewport', () => {
+  const finiteChecks: Partial<Record<(typeof ALL_TARGETS)[number], string>> = {
+    web: 'Number.isFinite(width)',
+    weapp: 'Number.isFinite(width)',
+    qq: 'Number.isFinite(width)',
+    alipay: 'Number.isFinite(width)',
+    harmony: 'Number.isFinite(width)',
+    desktop: 'width.is_finite()',
+    linux: 'width.is_finite()',
+    mac: 'width.isFinite',
+    ios: 'width.isFinite',
+    win: 'float.IsInfinity(width)',
+    android: 'width.isFinite()',
+  };
+  for (const [target, check] of Object.entries(finiteChecks)) {
+    const src = Object.values(emitShell(target as never, shellOpts).files).join('\n');
+    assert.ok(src.includes(check!), `${target}: finite viewport check missing`);
+  }
+});
+
+ok('adaptive shells start at the narrowest authored breakpoint', () => {
+  const widths = [...showcaseBreakpoints()];
+  const frames = widths.map((minWidth) => ({
+    minWidth,
+    width: minWidth,
+    height: viewport.height,
+    frame: frame.bytes,
+  }));
+  const adaptiveOpts = { ...shellOpts, frames };
+  for (const target of ['weapp', 'qq', 'alipay', 'mac', 'linux', 'win'] as const) {
+    const src = Object.values(emitShell(target, adaptiveOpts).files).join('\n');
+    assert.ok(!src.includes('minWidth: 0'), `${target}: minWidth 0 base frame regressed`);
+    assert.ok(src.includes(String(widths[0])), `${target}: narrowest breakpoint missing`);
+  }
+  const linux = Object.values(emitShell('linux', adaptiveOpts).files).join('\n');
+  assert.ok(linux.includes(`const BASE_W: f64 = ${widths[0]}.0;`), 'linux base frame size is not the narrowest frame');
+  const web = Object.values(emitShell('web', adaptiveOpts).files).join('\n');
+  assert.ok(web.includes(`"minWidth":${widths[0]}`), 'web adaptive table lost the narrowest frame');
 });
 
 const b64 = Buffer.from(frame.bytes).toString('base64');
@@ -337,6 +564,28 @@ ok('HarmonyOS PC is a distinct PC-class target, not a rename', () => {
     assert.ok(pcAll.includes(feature), `PC shell missing ${feature}`);
   }
   assert.ok(capabilitiesOf('harmony-pc').some((c) => c.includes('window')));
+
+  const android = emitShell('android', shellOpts);
+  const androidSrc = Object.values(android.files).join('\n');
+  assert.ok(androidSrc.includes('opcode < 1 || opcode > 11'), 'Android decoder must reject unknown opcodes');
+  assert.ok(androidSrc.includes('ROSE: string index out of bounds'), 'Android decoder must reject invalid string indices');
+
+  const ios = emitShell('ios', shellOpts);
+  const iosSrc = Object.values(ios.files).join('\n');
+  assert.ok(iosSrc.includes('opcode >= 1 && opcode <= 11'), 'iOS decoder must reject unknown opcodes');
+  assert.ok(iosSrc.includes('string index out of bounds'), 'iOS decoder must reject invalid string indices');
+
+  const live = emitShell('harmony-pc', {
+    ...shellOpts,
+    engineIife: 'globalThis.rosetackEngine = {};',
+    sceneTrees: [{ minWidth: 390, tree: showcaseScene(theme, 390) }],
+    theme,
+  });
+  const index = live.files['entry/src/main/ets/pages/Index.ets'] ?? '';
+  assert.ok(live.files['entry/src/main/ets/rosetack/RoseEngineHost.ets'], 'live PC shell needs the engine host');
+  assert.ok(index.includes("import { RoseEngineHost } from '../rosetack/RoseEngineHost';"), 'live PC entry imports the engine host');
+  assert.ok(index.includes('private host: RoseEngineHost = new RoseEngineHost();'), 'live PC entry declares the engine host');
+  assert.ok(index.includes('this.host.relayout('), 'live PC entry uses the declared host');
 });
 
 // ------------------------------------------------------------- showcase demo
@@ -350,11 +599,45 @@ ok('showcase covers all 28 widgets, 5 states and 16 palette slots', () => {
     const kinds = new Set(Array.from(scene2.kind));
     assert.equal(kinds.size, 28, `width ${w} covers ${kinds.size} widget kinds`);
     assert.ok(scene2.count > 150 && scene2.count < 500, `width ${w} has ${scene2.count} nodes`);
+    const nodes: Array<{ key: string; text: string; font: string }> = [];
+    walk(root, (node) => nodes.push({
+      key: String(node.props.key ?? ''),
+      text: String(node.props.text ?? ''),
+      font: String(node.props.font ?? ''),
+    }));
     const layout = layoutScene(scene2, { width: w, height: 4000, density: 2 }, measureText);
     for (const v of layout.box) assert.ok(Number.isFinite(v));
     assert.ok(layout.contentH[0] > 1000, 'catalog has no scrollable content');
     const dl = paintScene(scene2, layout, theme);
     assert.ok(dl.count > 100);
+    // Button state capsules wrap to two rows inside their panel; every child
+    // must stay inside that row (the old one-row height clipped 16 of 40).
+    for (let i = 0; i < scene2.count; i++) {
+      if (scene2.kind[i] !== W.Button) continue;
+      const action = scene2.strings[scene2.style[i].actionIdx] ?? '';
+      if (!action.startsWith('buttons.')) continue;
+      const parent = scene2.parent[i];
+      assert.ok(parent >= 0);
+      const cb = layout.box.subarray(i * 4, i * 4 + 4);
+      const pb = layout.box.subarray(parent * 4, parent * 4 + 4);
+      assert.ok(cb[1] >= pb[1] - 0.5 && cb[1] + cb[3] <= pb[1] + pb[3] + 0.5,
+        `width ${w}: ${action} escapes its state row`);
+    }
+    for (let i = 0; i < scene2.count; i++) {
+      const node = nodes[i]!;
+      if (node.key.startsWith('palette.') && node.key.endsWith('.meta')) {
+        const parent = scene2.parent[i];
+        const cb = layout.box.subarray(i * 4, i * 4 + 4);
+        const pb = layout.box.subarray(parent * 4, parent * 4 + 4);
+        assert.ok(cb[1] + cb[3] <= pb[1] + pb[3] + 0.5,
+          `width ${w}: ${node.key} overflows its swatch`);
+      }
+      if (node.key === 'type.display' || node.key === 'type.headline') {
+        const size = theme.type[node.font as keyof typeof theme.type].size;
+        assert.ok(layout.box[i * 4 + 3] >= size * 1.25 - 0.01,
+          `width ${w}: ${node.key} box shorter than measured text`);
+      }
+    }
     // Adaptive: a narrower width really produces a different frame.
     const bytes = encodeDisplayList(dl);
     assert.ok(bytes.length > 1000);
@@ -540,6 +823,91 @@ ok('scroll and interaction roundtrips are byte-exact', () => {
   assert.equal(enc(800), top, 'culled interaction leaked into the window frame');
 });
 
+ok('typed input survives a structural breakpoint swap', () => {
+  const inputTree = (text: string) => roseColumn({ key: 'root', dir: 'column' },
+    roseInput({ key: 'name', action: 'name', text, font: 'body' }));
+  const e = roseBrowserEngine({
+    trees: [
+      { minWidth: 390, tree: JSON.parse(JSON.stringify(inputTree('authored'))) },
+      { minWidth: 768, tree: JSON.parse(JSON.stringify(inputTree('authored'))) },
+    ],
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(390, 800);
+  e.setText('name', 'typed value');
+  e.relayout(390, 800);
+  assert.equal(e.nodeText('name'), 'typed value');
+  e.relayout(768, 800);
+  assert.equal(e.nodeText('name'), 'typed value', 'breakpoint swap lost typed input');
+});
+
+ok('repeated init keeps breakpoint measurer alive', () => {
+  const tree = JSON.parse(JSON.stringify(roseColumn({ key: 'root', dir: 'column' },
+    roseText({ key: 't', text: 'hello', font: 'body' }))));
+  const e = roseBrowserEngine({
+    trees: [{ minWidth: 0, tree }],
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  const first = Buffer.from(e.relayout(390, 800)).toString('base64');
+  e.init();
+  const second = Buffer.from(e.relayout(390, 800)).toString('base64');
+  assert.equal(second, first, 'second init lost the measurer or changed the frame');
+});
+
+ok('pending input survives a theme swap', () => {
+  const tree = roseColumn({ key: 'root', dir: 'column' },
+    roseInput({ key: 'name', action: 'name', text: 'authored', font: 'body' }));
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(tree)),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(390, 800);
+  e.setText('name', 'typed value');
+  e.setTheme(JSON.parse(JSON.stringify(darkTheme())));
+  e.relayout(390, 800);
+  assert.equal(e.nodeText('name'), 'typed value', 'theme swap cleared pending input');
+});
+
+ok('theme swap re-resolves the canvas text measurer', () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevDoc = g.document;
+  g.document = {
+    createElement: () => ({
+      getContext: () => ({
+        set font(v: string) { this.fontValue = v; },
+        measureText(s: string) {
+          return { width: String(s).length * (String((this as { fontValue?: string }).fontValue).includes('Wide') ? 10 : 2) };
+        },
+      }),
+    }),
+  };
+  try {
+    const tree = JSON.parse(JSON.stringify(roseColumn({ key: 'root', dir: 'column' },
+      roseText({ key: 't', text: 'Hello', font: 'body' }))));
+    const base = JSON.parse(JSON.stringify(theme));
+    const wide = { ...base, fontFamily: 'FamilyWide' };
+    const narrow = { ...base, fontFamily: 'FamilyNarrow' };
+    const e = roseBrowserEngine({ tree: JSON.parse(JSON.stringify(tree)), theme: wide });
+    e.init();
+    e.relayout(300, 200);
+    e.setTheme(narrow);
+    const swapped = Buffer.from(e.relayout(300, 200)).toString('base64');
+    const fresh = roseBrowserEngine({ tree, theme: narrow });
+    fresh.init();
+    assert.equal(swapped, Buffer.from(fresh.relayout(300, 200)).toString('base64'),
+      'theme swap measured text with the old font family');
+  } finally {
+    if (prevDoc === undefined) delete g.document;
+    else g.document = prevDoc;
+  }
+});
+
 ok('the host measurer overrides the built-in fallback', () => {
   // A JSC host (the mac shell) has no canvas: it injects ROSE_MEASURE. Auto-sized text (no
   // authored width/height) sizes from the measurer …
@@ -604,6 +972,30 @@ ok('scrolled frames decode with a valid string table', () => {
   assert.equal(decoded, strCount, 'string table parses');
 });
 
+ok('a shorter breakpoint reclamps the scroll and repaints', () => {
+  const shortTree = () => roseColumn({ key: 'root', dir: 'column' },
+    roseText({ key: 'label', text: 'short', font: 'body' }));
+  const tallTree = () => roseColumn({ key: 'root', dir: 'column' },
+    roseText({ key: 'label', text: 'short', font: 'body' }),
+    roseSpacer({ key: 'gap', height: 1200 }));
+  const e = roseBrowserEngine({
+    trees: [
+      { minWidth: 0, tree: JSON.parse(JSON.stringify(shortTree())) },
+      { minWidth: 600, tree: JSON.parse(JSON.stringify(tallTree())) },
+    ],
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(800, 400);
+  e.setScroll(1000);
+  e.relayout(800, 400);
+  assert.ok(e.currentScrollY > 0, 'tall tree never scrolled');
+  e.relayout(300, 400);
+  assert.equal(e.currentScrollY, 0, 'short tree kept a stale scroll offset');
+  assert.ok(e.opCount > 0, 'reclamped frame is blank');
+});
+
 ok('native build reports a real web artifact and skips absent SDKs', () => {  const out = fs.mkdtempSync(path.join(os.tmpdir(), 'roseui-build-'));
   try {
     const webDir = path.join(out, 'web');
@@ -615,7 +1007,12 @@ ok('native build reports a real web artifact and skips absent SDKs', () => {  co
     assert.ok(web.artifact.endsWith('index.html'));
     const missing = buildTarget('ios', out, 'RoseTack');
     assert.equal(missing.status, 'skipped');
-    const noTree = buildTarget('linux', path.join(out, 'none'), 'RoseTack');
+    const desktop = emitShell('desktop', shellOpts);
+  const desktopSrc = Object.values(desktop.files).join('\n');
+  assert.ok(desktopSrc.includes('WebViewBuilder::new()'), 'desktop shell uses the old wry builder API');
+  assert.ok(desktopSrc.includes('.with_url(url.as_str()).build(&window)'), 'desktop shell must attach wry to the window');
+
+  const noTree = buildTarget('linux', path.join(out, 'none'), 'RoseTack');
     assert.equal(noTree.status, 'skipped');
   } finally {
     fs.rmSync(out, { recursive: true, force: true });

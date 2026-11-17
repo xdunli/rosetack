@@ -59,13 +59,6 @@ function xml(value: string): string {
 }
 
 function embeddedFrames(opts: RoseShellOptions): EmbeddedFrame[] {
-  const base: EmbeddedFrame = {
-    minWidth: 0,
-    width: opts.viewport.width,
-    height: opts.viewport.height,
-    label: 'base',
-    base64: Buffer.from(opts.frame).toString('base64'),
-  };
   const extra = (opts.frames ?? []).map((frame, index) => ({
     minWidth: frame.minWidth,
     width: frame.width,
@@ -75,7 +68,13 @@ function embeddedFrames(opts: RoseShellOptions): EmbeddedFrame[] {
   })).sort((a, b) =>
     a.minWidth - b.minWidth || a.width - b.width || a.height - b.height ||
     (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-  return [base, ...extra];
+  return extra.length > 0 ? extra : [{
+    minWidth: 0,
+    width: opts.viewport.width,
+    height: opts.viewport.height,
+    label: 'base',
+    base64: Buffer.from(opts.frame).toString('base64'),
+  }];
 }
 
 function packageSwift(): string {
@@ -207,7 +206,7 @@ func decodeRoseBytes(_ bytes: [UInt8]) throws -> RoseFrame {
     }
     let width = try reader.f32()
     let height = try reader.f32()
-    guard width > 0, height > 0 else {
+    guard width.isFinite, width > 0, height.isFinite, height > 0 else {
         throw RoseFrameError.message("ROSE: invalid viewport")
     }
     let opCount = try reader.u32()

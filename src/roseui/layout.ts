@@ -218,7 +218,11 @@ export function layoutScene(
       for (let j = from; j < to; j++) {
         const growExtra = perGrow * Math.max(0, f(styles[kids[j]].grow));
         sizes[j] += growExtra;
-        if (autoCross[j] === 1) crosses[j] = Math.min(crossInner, intrinsicH[kids[j]]);
+        // autoCross was seeded with the direction-correct intrinsic size above. Wrapping
+        // only changes line membership …
+        if (autoCross[j] === 1) {
+          crosses[j] = Math.min(crossInner, horizontal ? intrinsicH[kids[j]] : intrinsicW[kids[j]]);
+        }
       }
     }
     const lineHeights: number[] = [];
@@ -285,7 +289,9 @@ export function layoutScene(
       const insideViewport = bx + bw > 0 && by + bh > 0 && bx < vw && by < vh;
       visible[c] = selfVisible && insideClip && insideViewport && bw > 0 && bh > 0 ? 1 : 0;
       maxRight = Math.max(maxRight, bx + bw - innerX);
-      maxBottom = Math.max(maxBottom, by + bh - innerY);
+      // The box is in viewport space; the scrollable extent is in document
+      // space. Add the shift back or scrolling shortens the document itself.
+      maxBottom = Math.max(maxBottom, by + bh - innerY + scrollShift);
     }
 
     // Absolute children: x/y relative to the parent box, no flow space.
@@ -304,7 +310,7 @@ export function layoutScene(
         (bx < x + w && bx + bw > x && by < y + h && by + bh > y);
       visible[c] = selfVisible && insideClip && bw > 0 && bh > 0 ? 1 : 0;
       maxRight = Math.max(maxRight, bx + bw - innerX);
-      maxBottom = Math.max(maxBottom, by + bh - innerY);
+      maxBottom = Math.max(maxBottom, by + bh - innerY + scrollShift);
     }
 
     // Scrollable extent can exceed the viewport; that is what a scroll view
@@ -323,6 +329,9 @@ export function hitTest(
   x: number,
   y: number,
 ): number {
+  if (layout.count === 0) return -1;
+  const vp = 0;
+  if (!(x >= 0 && x < layout.box[vp + 2] && y >= 0 && y < layout.box[vp + 3])) return -1;
   for (let i = layout.count - 1; i >= 0; i--) {
     if (layout.visible[i] === 0 || (scene.flags[i] & 1) === 0) continue;
     const o = i * 4;

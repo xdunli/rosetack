@@ -33,6 +33,7 @@ const ok = (label, fn) => { fn(); checks++; console.log(`ok - ${label}`); };
 function assertDecoded(decoded, gt, label) {
   assert.equal(decoded.width, gt.width, `${label}: width`);
   assert.equal(decoded.height, gt.height, `${label}: height`);
+  assert.equal(decoded.flags, gt.flags, `${label}: flags`);
   assert.equal(decoded.ops.length, gt.opCount, `${label}: opCount`);
   assert.equal(decoded.strings.length, gt.stringCount, `${label}: stringCount`);
   assert.deepEqual(Array.from(decoded.strings), gt.strings, `${label}: strings`);
@@ -241,6 +242,30 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
       ok('web: live-relayout engine loads with breakpoint trees', () => {
         assert.equal(typeof ui.relayout, 'function', 'web: engine has no relayout');
         assert.ok(ui.nodeCount > 100, 'web: engine scene is empty');
+      });
+      ok('web: repeated init keeps one resize listener and live frame', () => {
+        const listeners = globalThis.__listeners.resize || [];
+        assert.equal(listeners.length, 1, 'web: duplicate init leaked a resize handler');
+        engineMod.init();
+        engineMod.init();
+        assert.equal(globalThis.__listeners.resize.length, 1, 'web: duplicate init added a handler');
+        const events = [];
+        const prevDispatch = globalThis.dispatchEvent;
+        const prevEvent = globalThis.CustomEvent;
+        globalThis.CustomEvent = globalThis.__evt;
+        globalThis.dispatchEvent = (e) => { events.push(e); return true; };
+        try {
+          globalThis.innerWidth = 1280;
+          globalThis.innerHeight = 800;
+          for (const h of globalThis.__listeners.resize) h();
+        } finally {
+          globalThis.dispatchEvent = prevDispatch;
+          globalThis.CustomEvent = prevEvent;
+        }
+        assert.equal(events.length, 1, 'web: one resize emitted more than one frame');
+        assert.equal(events[0].detail.opCount, globalThis.roseui.opCount,
+          'web: resize emitted a stale engine frame');
+        assert.ok(events[0].detail.opCount > 0, 'web: resize emitted an empty frame');
       });
       ok('web: engine lays out at the EXACT width, reflowing between breakpoints', () => {
         const frames = new Map();
@@ -683,6 +708,7 @@ async function main() {
     ok('ground truth: raw frame.bin header matches frame.ops.json', () => {
       assert.equal(dv.getUint32(0, true) >>> 0, MAGIC, 'header magic');
       assert.equal(dv.getUint16(4, true), 1, 'header version');
+      assert.equal(dv.getUint16(6, true), opsJson.flags, 'header flags vs ops.json');
       assert.equal(dv.getFloat32(8, true), opsJson.width, 'header width vs ops.json');
       assert.equal(dv.getFloat32(12, true), opsJson.height, 'header height vs ops.json');
       assert.equal(dv.getUint32(16, true), opsJson.ops.length, 'header opCount vs ops.json');
@@ -704,7 +730,7 @@ async function main() {
     const hist = {};
     for (const c of opCodes) hist[c] = (hist[c] || 0) + 1;
     const gt = {
-      width: opsJson.width, height: opsJson.height,
+      width: opsJson.width, height: opsJson.height, flags: opsJson.flags,
       opCount: opsJson.ops.length, stringCount: opsJson.strings.length,
       strings: opsJson.strings, opCodes, hist,
     };

@@ -118,7 +118,7 @@ pub fn decode(b: &[u8]) -> Result<Frame, String> {
     }
     let width = f32le(b, 8)?;
     let height = f32le(b, 12)?;
-    if !(width > 0.0) || !(height > 0.0) {
+    if !(width > 0.0) || !width.is_finite() || !(height > 0.0) || !height.is_finite() {
         return Err("ROSE: invalid viewport".to_string());
     }
     let op_count = u32le(b, 16)?;
@@ -519,7 +519,7 @@ fn main() -> wry::Result<()> {
         .build(&event_loop)
         .expect("create tao window");
     let url = data_url(&html);
-    let webview = WebViewBuilder::new(&window).with_url(url.as_str())?.build()?;
+    let webview = WebViewBuilder::new().with_url(url.as_str()).build(&window)?;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {

@@ -345,6 +345,9 @@ class BrowserEngine implements RoseBrowserEngine {
       this.theme = normalizeTheme(
         (this.opts.theme ?? readGlobal('ROSE_THEME')) as RoseSerializedTheme | string);
       this.measure = null;
+      // Force selectTree() to rebuild: a second init() must refresh both the
+      // scene and the measurer even when the active breakpoint did not change.
+      this.activeMinWidth = -1;
       this.selectTree(Number.NaN);
       return;
     }
@@ -377,18 +380,21 @@ class BrowserEngine implements RoseBrowserEngine {
 
   setTheme(theme: RoseSerializedTheme | string): void {
     this.theme = normalizeTheme(theme);
+    // The canvas measurer closes over the theme's font family. Re-resolve it
+    // so a theme switch cannot measure with the previous theme's font.
+    this.measure = this.resolveMeasure(this.theme);
     if (this.tree) {
       this.scene = buildScene(this.tree, this.theme);
       this.bytes = 0;
       this.width = 0;
       this.height = 0;
       this.ops = 0;
+      // A theme swap rebuilds the scene but is not a navigation: preserve user data, reset
+      // the momentary press, and replay stored inputs into the fresh scene.
       this.pressedAction = null;
       this.pristineState = [];
-      this.switches.clear();
-      this.tabSelections.clear();
-      this.sliders.clear();
-      this.inputs.clear();
+      this.inputActions = [...this.inputs.keys()];
+      this.setTextDirty = this.inputActions.length > 0;
     }
   }
 
@@ -403,10 +409,12 @@ class BrowserEngine implements RoseBrowserEngine {
       this.activeMinWidth = chosen.minWidth;
       this.scene = buildScene(this.tree!, this.theme!);
       this.measure = this.resolveMeasure(this.theme!);
-      // A structural swap resets the pressed mark (momentary state), but
-      // switch/tab VALUES survive: they are the user's data, not a gesture.
+      // A structural swap resets the pressed mark (momentary state), but switch/tab/input
+      // VALUES survive: they are the user's data, not a gesture.
       this.pressedAction = null;
       this.pristineState = [];
+      this.inputActions = [...this.inputs.keys()];
+      this.setTextDirty = this.inputActions.length > 0;
     }
   }
 
@@ -478,7 +486,8 @@ class BrowserEngine implements RoseBrowserEngine {
   hitTest(x: number, y: number): { action: string; kind: number; x: number; y: number; w: number; h: number } | null {
     const scene = this.scene;
     const layout = this.lastLayout;
-    if (!scene || !layout) return null;
+    if (!scene || !layout || layout.count === 0) return null;
+    if (!(x >= 0 && x < this.frameWidth && y >= 0 && y < this.frameHeight)) return null;
     for (let i = layout.count - 1; i >= 0; i--) {
       if (layout.visible[i] === 0) continue;
       const st = scene.style[i];
@@ -615,16 +624,26 @@ class BrowserEngine implements RoseBrowserEngine {
       density: this.density,
       scrollY: this.scrollY,
     };
-    const layout = layoutScene(scene, viewport, measure);
-    const display = paintScene(scene, layout, theme);
-    const bytes = encodeDisplayList(display);
+    let clampedViewport = viewport;
+    let layout = layoutScene(scene, viewport, measure);
+    let display = paintScene(scene, layout, theme);
+    let bytes = encodeDisplayList(display);
+    this.content = layout.count > 0 ? layout.contentH[0] : 0;
+    // A breakpoint swap can shrink the document under an existing scroll.
+    // Re-clamp and repaint once so a stale offset never leaves a blank window.
+    const maxScroll = Math.max(0, Math.ceil(this.content - viewport.height));
+    if (this.scrollY > maxScroll) {
+      this.scrollY = maxScroll;
+      clampedViewport = { ...viewport, scrollY: maxScroll };
+      layout = layoutScene(scene, clampedViewport, measure);
+      display = paintScene(scene, layout, theme);
+      bytes = encodeDisplayList(display);
+      this.content = layout.count > 0 ? layout.contentH[0] : 0;
+    }
     this.bytes = bytes.length;
     this.width = display.width;
     this.height = display.height;
     this.ops = display.count;
-    // The scene's natural height (layout root's scrollable extent): what a
-    // catalog-sized canvas must be so nothing is cut off.
-    this.content = layout.count > 0 ? layout.contentH[0] : 0;
     this.lastLayout = layout;
     return bytes;
   }
