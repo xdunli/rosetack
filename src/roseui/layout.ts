@@ -334,6 +334,9 @@ export function hitTest(
   if (!(x >= 0 && x < layout.box[vp + 2] && y >= 0 && y < layout.box[vp + 3])) return -1;
   for (let i = layout.count - 1; i >= 0; i--) {
     if (layout.visible[i] === 0 || (scene.flags[i] & 1) === 0) continue;
+    // Disabled (state 4) controls paint but never answer a hit, matching the
+    // browser engine's hitTest.
+    if (scene.style[i]!.state === 4) continue;
     const o = i * 4;
     const bx = layout.box[o], by = layout.box[o + 1];
     const bw = layout.box[o + 2], bh = layout.box[o + 3];

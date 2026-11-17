@@ -28,7 +28,11 @@ function rosetackJs(): string {
 // The engine (roseui-engine.js) lays the scene out in the browser, so a resize
 // RE-LAYS OUT at the new width instead of scaling a pre-baked frame.
 import { ROSE_FRAME_B64, ROSE_ADAPTIVE_FRAMES } from './frame.bin.embed.js';
-import * as roseui from './roseui-engine.js';
+import * as roseuiModule from './roseui-engine.js';
+// The module's default export is the LIVE engine instance (it autoruns once
+// the injected trees exist); the namespace only carries factory functions, so
+// binding it directly silently fell back to the static frames.
+const roseui = roseuiModule.default ?? globalThis.roseui ?? roseuiModule;
 
 const MAGIC = 0x524f5345;
 const HEADER = 32;
@@ -319,6 +323,7 @@ function resize() {
       scaleX = cssW / frame.width;
       scaleY = scaleX;
       paint();
+      placeFocusedField();
       return;
     }
   }
@@ -337,6 +342,7 @@ function resize() {
   scaleX = cssW / frame.width;
   scaleY = scaleX;
   paint();
+  placeFocusedField();
 }
 
 function applyCanvasSize() {
@@ -463,12 +469,23 @@ function focusField(action, initialText) {
   hiddenInput.value = initialText;
   hiddenInput.focus();
 }
+function placeFocusedField() {
+  if (!focusedField || !roseui || typeof roseui.nodeRect !== 'function') return;
+  const rect = roseui.nodeRect(focusedField);
+  if (!rect) return;
+  hiddenInput.style.left = Math.round(rect.x * scaleX) + 'px';
+  hiddenInput.style.top = Math.round(rect.y * scaleY) + 'px';
+  hiddenInput.style.width = Math.round(rect.w * scaleX) + 'px';
+  hiddenInput.style.height = Math.round(rect.h * scaleY) + 'px';
+}
 function blurField() {
   focusedField = null;
   hiddenInput.blur();
 }
 canvas.addEventListener('pointerdown', function (event) {
   const hit = hitTest(event.offsetX, event.offsetY);
+  // A tap on empty space (or a disabled node) must end text editing too.
+  if (focusedField && (!hit || hit.action !== focusedField)) blurField();
   dispatch(hit);
   // Live interaction: Switches flip, Tabs select, Sliders jump to the tap -
   // one style write + relayout each, Flutter's setState in miniature.
@@ -507,22 +524,15 @@ canvas.addEventListener('pointerdown', function (event) {
     }
     // A text field takes focus (the hidden input drives typing); the rest
     // get the momentary pressed tint.
-    if (focusedField && focusedField !== hit.action) blurField();
     // W.Input = 17: route by widget kind, not by a substring of the action.
     if (hit.kind === 17 && hit.action
         && typeof roseui.setText === 'function') {
-      const rect = typeof roseui.nodeRect === 'function' ? roseui.nodeRect(hit.action) : null;
       // Seed the hidden native input with what the engine already shows;
       // clearing it would make the first keystroke erase the field's value.
       const currentText = typeof roseui.nodeText === 'function'
         ? roseui.nodeText(hit.action) : '';
       focusField(hit.action, currentText);
-      if (rect) {
-        hiddenInput.style.left = Math.round(rect.x * scaleX) + 'px';
-        hiddenInput.style.top = Math.round(rect.y * scaleY) + 'px';
-        hiddenInput.style.width = Math.round(rect.w * scaleX) + 'px';
-        hiddenInput.style.height = Math.round(rect.h * scaleY) + 'px';
-      }
+      placeFocusedField();
       if (typeof roseui.setPressed === 'function') {
         roseui.setPressed(hit.action);
         resize();
@@ -566,10 +576,9 @@ canvas.addEventListener('pointermove', function (event) {
   }
 });
 canvas.addEventListener('touchstart', function (event) {
+  // Pointer Events already dispatch the press (and run the live interaction).
+  // Dispatching here too would report every touch tap twice.
   event.preventDefault();
-  const touch = event.changedTouches[0];
-  const rect = canvas.getBoundingClientRect();
-  dispatch(hitTest(touch.clientX - rect.left, touch.clientY - rect.top));
 }, { passive: false });
 window.addEventListener('keydown', function (event) {
   const hit = keyToAction(event);
@@ -590,7 +599,11 @@ window.addEventListener('wheel', function (event) {
   // end desyncs a local accumulator (users could not scroll back to top).
   scrollY0 = (typeof roseui.currentScrollY === 'function')
     ? roseui.currentScrollY() : scrollY0;
-  scrollY0 += event.deltaY;
+  // Wheel deltas are pixels only when deltaMode=0; other browsers report
+  // lines (1) or pages (2). Normalize or those devices barely scroll.
+  const unit = event.deltaMode === 1 ? 16
+    : event.deltaMode === 2 ? Math.max(1, cssH) : 1;
+  scrollY0 += event.deltaY * unit;
   roseui.setScroll(scrollY0);
   resize();
 }, { passive: false });

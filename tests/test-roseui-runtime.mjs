@@ -121,14 +121,12 @@ function verifyWeb(tmp, gt, breakpoints) {
   emb = emb.replace(/export const /g, 'globalThis.');
 
   let rz = fs.readFileSync(path.join(tmp, 'web', 'rosetack.js'), 'utf8');
-  const importLine = "import { ROSE_FRAME_B64, ROSE_ADAPTIVE_FRAMES } from './frame.bin.embed.js';\nimport * as roseui from './roseui-engine.js';";
-  if (!rz.includes(importLine)) {
-    const importLineNoEngine = "import { ROSE_FRAME_B64, ROSE_ADAPTIVE_FRAMES } from './frame.bin.embed.js';";
-    assert.ok(rz.includes(importLineNoEngine), 'web: rosetack.js import line changed');
-    rz = rz.replace(importLineNoEngine, '// (imports resolved by the runtime test harness)');
-  } else {
-    rz = rz.replace(importLine, '// (imports resolved by the runtime test harness)');
-  }
+  const embedImport = "import { ROSE_FRAME_B64, ROSE_ADAPTIVE_FRAMES } from './frame.bin.embed.js';";
+  assert.ok(rz.includes(embedImport), 'web: rosetack.js embed import changed');
+  rz = rz.replace(embedImport, '// (imports resolved by the runtime test harness)');
+  // The shell binds the engine module's default export; the harness injects
+  // its facade on the global instead, so drop both the import and the binding.
+  rz = rz.replace(/import \* as roseuiModule from '\.\/roseui-engine\.js';\n[\s\S]*?const roseui = roseuiModule\.default \?\? globalThis\.roseui \?\? roseuiModule;\n/, '');
 
   // Live relayout: the engine module may be present. When it is, its facade
   // must relayout at the EXACT window width (not scale a baked frame).
@@ -224,6 +222,50 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
         `web: click did not reach the engine with the action id (${seen.join(', ')})`);
     });
 
+    ok('web: wheel deltas are normalized across delta modes', () => {
+      const prev = sandbox.roseui;
+      const scrolls = [];
+      try {
+        sandbox.roseui = {
+          relayout: () => new Uint8Array(0),
+          currentScrollY: () => 0,
+          setScroll: (v) => { scrolls.push(v); },
+        };
+        for (const h of (handlers.wheel || [])) {
+          h({ deltaY: 3, deltaMode: 1, preventDefault() {} });
+          h({ deltaY: 1, deltaMode: 2, preventDefault() {} });
+        }
+      } finally {
+        sandbox.roseui = prev;
+      }
+      assert.ok(scrolls.includes(48), `web: line delta was not scaled (${scrolls})`);
+      assert.ok(scrolls.some((v) => v >= 800), `web: page delta was not scaled (${scrolls})`);
+    });
+
+    ok('web: a touch tap reports its action only once', () => {
+      const prev = sandbox.roseui;
+      let reported = 0;
+      const prevHandler = window.onRoseAction;
+      window.onRoseAction = () => { reported++; };
+      try {
+        sandbox.roseui = {
+          relayout: () => new Uint8Array(0),
+          hitTest: () => ({ node: 7, action: 'buttons.brand.normal', kind: 6, x: 0, y: 0, w: 10, h: 10 }),
+          nodeRect: () => null,
+          toggle: () => {}, select: () => {}, setValue: () => {},
+          setText: () => {}, setPressed: () => {},
+        };
+        for (const h of (canvasEvents.pointerdown || [])) h({ offsetX: 4, offsetY: 4 });
+        for (const h of (canvasEvents.touchstart || [])) {
+          h({ preventDefault() {}, changedTouches: [{ clientX: 4, clientY: 4 }] });
+        }
+        assert.equal(reported, 1, `web: touch tap reported ${reported} actions`);
+      } finally {
+        window.onRoseAction = prevHandler;
+        sandbox.roseui = prev;
+      }
+    });
+
     ok('web: fields and sliders route by widget kind, not action text', () => {
       const prev = sandbox.roseui;
       const seen = [];
@@ -302,6 +344,12 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
       ok('web: live-relayout engine loads with breakpoint trees', () => {
         assert.equal(typeof ui.relayout, 'function', 'web: engine has no relayout');
         assert.ok(ui.nodeCount > 100, 'web: engine scene is empty');
+        // The shell binds the module's DEFAULT export: the namespace alone
+        // has no relayout, which silently fell back to the static frames.
+        assert.equal(typeof engineMod.default, 'object',
+          'web: engine module has no default (live) export');
+        assert.equal(typeof engineMod.default.relayout, 'function',
+          'web: engine default export is not the live instance');
       });
       ok('web: focusing a field keeps its current text', () => {
         const prevFacade = sandbox.roseui;
@@ -321,6 +369,30 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
           hiddenInput.ev?.input();
           assert.equal(ui.nodeText('inputs.name.field'), current + '!',
             'web: typing replaced the field value instead of appending');
+          const beforeScroll = hiddenInput.style.top;
+          for (const h of (handlers.wheel || [])) h({ deltaY: 400, preventDefault() {} });
+          const moved = ui.nodeRect('inputs.name.field');
+          assert.ok(moved && hiddenInput.style.top !== beforeScroll,
+            'web: focused field did not follow the scroll');
+          assert.equal(hiddenInput.style.top, String(Math.round(moved.y)) + 'px',
+            'web: hidden input drifted from the painted field');
+
+          const blurBefore = calls.filter((c) => c === 'hiddenInput.blur').length;
+          const facade = sandbox.roseui;
+          sandbox.roseui = {
+            relayout: () => new Uint8Array(0),
+            hitTest: () => null,
+            nodeRect: () => null, nodeText: () => current,
+            toggle: () => {}, select: () => {}, setValue: () => {},
+            setText: () => {}, setPressed: () => {},
+          };
+          try {
+            for (const h of (canvasEvents.pointerdown || [])) h({ offsetX: 1, offsetY: 1 });
+          } finally {
+            sandbox.roseui = facade;
+          }
+          assert.ok(calls.filter((c) => c === 'hiddenInput.blur').length > blurBefore,
+            'web: tapping empty space did not end text editing');
         } finally {
           ui.setText('inputs.name.field', original);
           sandbox.roseui = prevFacade;

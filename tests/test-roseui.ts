@@ -249,6 +249,53 @@ ok('Tabs without columns derive bands from their children', () => {
     'painted band width does not follow the derived count');
 });
 
+ok('core and browser hit-tests agree that disabled is inert', () => {
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(showcaseScene(theme, 1280))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1280, 8000);
+  const tree = JSON.parse(JSON.stringify(showcaseScene(theme, 1280)));
+  const sc = buildScene(tree, theme);
+  const lay = layoutScene(sc, { width: 1280, height: 8000, density: 1 }, measureText);
+  let disabled = -1, enabled = -1;
+  for (let i = 0; i < sc.count; i++) {
+    const a = sc.style[i].actionIdx;
+    if (a < 0) continue;
+    const id = sc.strings[a]!;
+    if (id === 'buttons.brand.disabled') disabled = i;
+    if (id === 'buttons.brand.normal') enabled = i;
+  }
+  assert.ok(disabled >= 0 && enabled >= 0, 'probe: lost the button states');
+  const at = (i: number) => ({
+    x: lay.box[i * 4]! + lay.box[i * 4 + 2]! / 2,
+    y: lay.box[i * 4 + 1]! + lay.box[i * 4 + 3]! / 2,
+  });
+  const off = at(disabled), on = at(enabled);
+  assert.equal(hitTest(lay, sc, off.x, off.y), -1, 'core hit a disabled node');
+  assert.equal(e.hitTest(off.x, off.y), null, 'browser hit a disabled node');
+  assert.equal(hitTest(lay, sc, on.x, on.y), enabled, 'core lost an enabled node');
+  assert.equal(e.hitTest(on.x, on.y)?.action, 'buttons.brand.normal', 'browser lost an enabled node');
+});
+
+ok('gallery labels fit their painted boxes at every breakpoint', () => {
+  for (const w of [390, 768, 1280, 1920]) {
+    const sc = buildScene(galleryScene(theme), theme);
+    const l = layoutScene(sc, { width: w, height: 20000, density: 1 }, measureText);
+    const dl = paintScene(sc, l, theme);
+    for (let i = 0; i < dl.count; i++) {
+      if (dl.op[i] !== OP.Text) continue;
+      const label = dl.strings[dl.text[i]!];
+      if (!label) continue;
+      const width = measureText(label, dl.param0[i]!, dl.param1[i]!).width;
+      assert.ok(width <= dl.rect[i * 4 + 2]! + 0.5,
+        `gallery@${w}: "${label}" overflows its box (${width.toFixed(1)} > ${dl.rect[i * 4 + 2]!.toFixed(1)})`);
+    }
+  }
+});
+
 ok('layout is a finite single pass with the viewport as root', () => {
   const l = frame.layout;
   assert.equal(l.count, frame.scene.count);
@@ -689,6 +736,9 @@ ok('adaptive shells start at the narrowest authored breakpoint', () => {
   assert.ok(linux.includes(`const BASE_W: f64 = ${widths[0]}.0;`), 'linux base frame size is not the narrowest frame');
   const web = Object.values(emitShell('web', adaptiveOpts).files).join('\n');
   assert.ok(web.includes(`"minWidth":${widths[0]}`), 'web adaptive table lost the narrowest frame');
+  // The engine module's DEFAULT export is the live instance; the namespace
+  // only carries factories, so binding it directly disables live relayout.
+  assert.ok(web.includes('roseuiModule.default'), 'web shell does not bind the live engine');
 });
 
 const b64 = Buffer.from(frame.bytes).toString('base64');

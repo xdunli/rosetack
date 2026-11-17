@@ -891,7 +891,8 @@ function buildDashboard(k: Kit, prefix: string): RoseWidget {
             roseButton(actionable(prefix, 'footer.tip.button', {
               text: 'How it works',
               font: 'label',
-              width: k.buttonW,
+              // The label is wider than a default button's content box.
+              width: k.buttonW + k.px(2),
               height: k.buttonH,
               minHeight: k.buttonH,
               radius: k.r(2),
