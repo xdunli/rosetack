@@ -62,6 +62,7 @@ export function init(options: {
     init: (): void => engine.init(),
     relayout: (width: number, height: number): Uint8Array => engine.relayout(width, height),
     setPressed: (action: string | null): void => engine.setPressed(action),
+    setFocus: (action: string | null): void => engine.setFocus(action),
     toggle: (action: string): number | null => engine.toggle(action),
     select: (action: string, index: number): void => engine.select(action, index),
     setValue: (action: string, ratio: number): void => engine.setValue(action, ratio),

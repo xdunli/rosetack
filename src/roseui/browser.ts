@@ -84,6 +84,9 @@ export interface RoseBrowserEngine {
   toggle(action: string): number | null;
   /** Set a Tabs' active index by action id. */
   select(action: string, index: number): void;
+  /** Focus a text field by action id, or clear with null. Focus survives
+   *  theme swaps and breakpoint tree changes; only Input nodes can focus. */
+  setFocus(action: string | null): void;
   /** Set a Slider's value by action id as a ratio 0..1 of its max. */
   setValue(action: string, ratio: number): void;
   /** Replace an Input's text by action id. The next relayout re-measures and
@@ -311,6 +314,7 @@ class BrowserEngine implements RoseBrowserEngine {
   private ops = 0;
   private content = 0;
   private pressedAction: string | null = null;
+  private focusAction: string | null = null;
   private pristineState: (number | undefined)[] = [];
   /** Interaction values keyed by action id, applied to every relayout:
    *  switches { on: 0|1 }, tabs { index }. Survives structural tree swaps. */
@@ -482,6 +486,10 @@ class BrowserEngine implements RoseBrowserEngine {
     return null;
   }
 
+  /** Focus an Input by action id. Non-Input actions never paint focus. */
+  setFocus(action: string | null): void {
+    this.focusAction = typeof action === 'string' ? action : null;
+  }
   /** Set a Slider's value by action id as a ratio 0..1 of its max. */
   setValue(action: string, ratio: number): void {
     if (!Number.isFinite(ratio)) return;
@@ -672,7 +680,13 @@ class BrowserEngine implements RoseBrowserEngine {
       const st = scene.style[i];
       if (this.pristineState[i] === undefined) this.pristineState[i] = st.state;
       const action = st.actionIdx >= 0 ? scene.strings[st.actionIdx] : '';
-      st.state = action !== '' && action === this.pressedAction ? 2 : (this.pristineState[i] ?? 0);
+      const base = this.pristineState[i] ?? 0;
+      // Disabled wins; a momentary press wins over focus; focus only paints
+      // on Input nodes. All three survive scene rebuilds by action id.
+      if (base === 4) st.state = 4;
+      else if (action !== '' && action === this.pressedAction) st.state = 2;
+      else if (scene.kind[i] === W.Input && action !== '' && action === this.focusAction) st.state = 3;
+      else st.state = base;
     }
   }
 

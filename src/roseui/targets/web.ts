@@ -468,6 +468,7 @@ function focusField(action, initialText) {
   focusedField = action;
   hiddenInput.value = initialText;
   hiddenInput.focus();
+  if (roseui && typeof roseui.setFocus === 'function') roseui.setFocus(action);
 }
 function placeFocusedField() {
   if (!focusedField || !roseui || typeof roseui.nodeRect !== 'function') return;
@@ -481,6 +482,9 @@ function placeFocusedField() {
 function blurField() {
   focusedField = null;
   hiddenInput.blur();
+  if (roseui && typeof roseui.setFocus === 'function') roseui.setFocus(null);
+  if (roseui && typeof roseui.setPressed === 'function') roseui.setPressed(null);
+  resize();
 }
 canvas.addEventListener('pointerdown', function (event) {
   const hit = hitTest(event.offsetX, event.offsetY);

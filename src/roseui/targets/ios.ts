@@ -146,6 +146,16 @@ final class RoseEngine {
         }
     }
 
+    func setFocus(_ action: String?) {
+        let fn = context.objectForKeyedSubscript("roseuiSetFocus")
+        if fn == nil || !fn!.isObject { return }
+        if let value = action {
+            fn!.call(withArguments: [value])
+        } else {
+            fn!.call(withArguments: [NSNull()])
+        }
+    }
+
     /// Deepest visible interactive node containing the logical point.
     /// kind is the scene's widget kind (17 = Input), so the view can route
     /// a hit to the right interaction without hardcoding action names.
@@ -1077,6 +1087,10 @@ final class RoseTackView: UIView {
             return
         }
         let action = hitResult.action
+        if Int(hitResult.kind) != 17, let focused = focusedField {
+            focusedField = nil
+            engine.setFocus(nil)
+        }
         if Int(hitResult.kind) == 19, let rect = engine.nodeRect(action) {
             draggingSlider = action
             let ratio = max(0, min(1, (Double(p.x) - rect.minX) / max(1, rect.width)))
@@ -1094,6 +1108,7 @@ final class RoseTackView: UIView {
             }
             becomeFirstResponder()
             engine.setPressed(action)
+            engine.setFocus(action)
             relayoutLive()
             return
         }

@@ -732,6 +732,13 @@ export class RoseEngineBridge {
     this.call('roseuiSetText(' + q(action) + ',' + q(text) + ')', () => { onDone(); });
   }
 
+  roseuiSetFocus(action: string | null, onDone: () => void): void {
+    const expr = action === null
+      ? 'roseuiSetFocus(null)'
+      : 'roseuiSetFocus(' + q(action) + ')';
+    this.call(expr, () => { onDone(); });
+  }
+
   roseuiSetValue(action: string, ratio: number, onDone: () => void): void {
     this.call('roseuiSetValue(' + q(action) + ',' + ratio.toString() + ')', () => { onDone(); });
   }
@@ -792,6 +799,10 @@ export struct RoseEngineHost {
    *  function in the ArkWeb JS context through evalJs(). */
   roseuiSetText(action: string, text: string, onDone: () => void): void {
     ROSE_ENGINE.roseuiSetText(action, text, onDone);
+  }
+
+  roseuiSetFocus(action: string | null, onDone: () => void): void {
+    ROSE_ENGINE.roseuiSetFocus(action, onDone);
   }
 
   roseuiSetValue(action: string, ratio: number, onDone: () => void): void {
@@ -924,6 +935,7 @@ struct Index {
       this.host.roseuiNodeText(action, (text) => {
         this.fieldValue = text;
       });
+      this.host.roseuiSetFocus(action, () => { this.relayoutFrame(); });
     };
     // Taps run the engine semantics (the same state the web and native
     // shells write), then the relayout repaints through the frame callback.
@@ -934,7 +946,19 @@ struct Index {
         const done = () => { this.relayoutFrame(); };
         // A null hit means disabled or empty: never fall back to the op-scan
         // action, which would activate a control the engine refused.
-        if (hit === null) { done(); return; }
+        if (hit === null) {
+          if (this.fieldAction !== '') {
+            this.fieldAction = '';
+            this.host.roseuiSetFocus(null, done);
+          } else {
+            done();
+          }
+          return;
+        }
+        if (this.fieldAction !== '' && hit.kind !== 17) {
+          this.fieldAction = '';
+          this.host.roseuiSetFocus(null, () => {});
+        }
         const tabsAction: string = hit.tabsAction !== undefined ? hit.tabsAction : '';
         if (tabsAction.length > 0 && hit.tabsIndex !== undefined && hit.tabsIndex >= 0) {
           // The engine reports the REAL band ordinal; widths can differ.
@@ -964,6 +988,22 @@ struct Index {
   build() {
     Column() {
       RoseTackCanvas()
+      // Invisible native field: ArkUI owns the keyboard/IME, the engine owns
+      // the painted glyphs. It is mounted only while a field is focused.
+      if (this.fieldAction !== '') {
+        TextInput({ text: this.fieldValue })
+          .id('roseuiField')
+          .position({ x: this.fieldX, y: this.fieldY })
+          .width(this.fieldW)
+          .height(this.fieldH)
+          .defaultFocus(true)
+          .opacity(0)
+          .onChange((value: string) => { this.fieldOnChange(value); })
+          .onBlur(() => {
+            this.fieldAction = '';
+            this.host.roseuiSetFocus(null, () => { this.relayoutFrame(); });
+          })
+      }
       // Hidden ArkWeb host: the JSON bridge lives here; the field above and
       // this mounted component share the one controller.
       RoseEngineHost()

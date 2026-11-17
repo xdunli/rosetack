@@ -469,8 +469,13 @@ final class RoseView: NSView {
                 }
                 window?.makeFirstResponder(self)
                 engine.setPressed(action)
+                engine.setFocus(action)
                 relayoutLive()
                 return
+            }
+            if focusedField != nil {
+                focusedField = nil
+                engine.setFocus(nil)
             }
             if Int(hitResult.kind) == 19, let rect = engine.nodeRect(action) {
                 draggingSlider = action
@@ -1145,6 +1150,16 @@ final class RoseEngine {
 
     func setPressed(_ action: String?) {
         let fn = context.objectForKeyedSubscript("roseuiSetPressed")
+        if fn == nil || !fn!.isObject { return }
+        if let value = action {
+            fn!.call(withArguments: [value])
+        } else {
+            fn!.call(withArguments: [NSNull()])
+        }
+    }
+
+    func setFocus(_ action: String?) {
+        let fn = context.objectForKeyedSubscript("roseuiSetFocus")
         if fn == nil || !fn!.isObject { return }
         if let value = action {
             fn!.call(withArguments: [value])

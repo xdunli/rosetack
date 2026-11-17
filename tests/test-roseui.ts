@@ -780,6 +780,27 @@ ok('shells route widget types by kind, not action text', () => {
     'android: tab drag still selects by the child action');
 });
 
+ok('native engines route text focus through setFocus', () => {
+  const read = (name: string): string => fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', `${name}.ts`), 'utf8');
+  const harmony = read('targets/harmony');
+  assert.ok(harmony.includes('TextInput({ text: this.fieldValue })'),
+    'Harmony lost its keyboard-capturing field overlay');
+  assert.ok(harmony.includes('roseuiSetFocus('),
+    'Harmony field focus never reaches the engine');
+  assert.ok(read('browserIife').includes('globalThis.roseuiSetFocus'),
+    'IIFE bridge lost the native setFocus entry');
+  for (const name of ['targets/mac', 'targets/ios']) {
+    const src = read(name);
+    assert.ok(src.includes('func setFocus(_ action: String?)'),
+      `${name}: Swift engine has no setFocus bridge`);
+    assert.ok(src.includes('engine.setFocus(action)'),
+      `${name}: tapping an Input does not set engine focus`);
+    assert.ok(src.includes('engine.setFocus(nil)'),
+      `${name}: focusing another control does not clear engine focus`);
+  }
+});
+
 ok('native painters follow circle and shadow contracts', () => {
   const read = (name: string): string => fs.readFileSync(
     path.join(process.cwd(), 'src', 'roseui', 'targets', `${name}.ts`), 'utf8');
@@ -1021,6 +1042,50 @@ ok('showcase covers all 28 widgets, 5 states and 16 palette slots', () => {
   }
   assert.equal(new Set(narrowHashes.values()).size, widths.length,
     'every breakpoint must compile to a distinct frame');
+});
+
+ok('input focus survives theme swaps and breakpoint tree changes', () => {
+  const tree = (w: number): ReturnType<typeof roseColumn> => roseColumn({}, roseInput({
+    action: 'name', text: 'Avery', width: w, height: 36,
+  }));
+  const e = roseBrowserEngine({
+    trees: [
+      { minWidth: 0, tree: tree(200) },
+      { minWidth: 900, tree: tree(400) },
+    ],
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  const base = frameHash(e.relayout(1000, 800));
+  e.setFocus('name');
+  const focused = frameHash(e.relayout(1000, 800));
+  assert.notEqual(focused, base, 'focus did not paint a distinct Input state');
+
+  e.setTheme(JSON.parse(JSON.stringify(theme)));
+  assert.equal(frameHash(e.relayout(1000, 800)), focused,
+    'theme swap cleared the focused Input');
+
+  e.relayout(600, 800);
+  const fresh = roseBrowserEngine({
+    tree: tree(200),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  fresh.init();
+  fresh.setFocus('name');
+  assert.equal(frameHash(e.relayout(600, 800)), frameHash(fresh.relayout(600, 800)),
+    'breakpoint tree change cleared the focused Input');
+
+  e.setFocus(null);
+  const freshPlain = roseBrowserEngine({
+    tree: tree(200),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  freshPlain.init();
+  assert.equal(frameHash(e.relayout(600, 800)), frameHash(freshPlain.relayout(600, 800)),
+    'clearing focus did not restore the pristine Input');
 });
 
 ok('tab selection clamps across breakpoints', () => {

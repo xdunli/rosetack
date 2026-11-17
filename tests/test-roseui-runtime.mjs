@@ -354,6 +354,12 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
       ok('web: focusing a field keeps its current text', () => {
         const prevFacade = sandbox.roseui;
         const original = ui.nodeText('inputs.name.field');
+        const originalSetFocus = ui.setFocus;
+        const focusCalls = [];
+        ui.setFocus = (action) => {
+          focusCalls.push(action);
+          originalSetFocus.call(ui, action);
+        };
         sandbox.roseui = ui;
         try {
           ui.relayout(1280, 800);
@@ -365,6 +371,8 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
           const current = ui.nodeText('inputs.name.field');
           assert.ok(current.length > 0, 'web: probe field has no text');
           assert.equal(hiddenInput.value, current, 'web: focus cleared the field value');
+          assert.ok(focusCalls.includes('inputs.name.field'),
+            'web: field focus never reached the engine');
           hiddenInput.value += '!';
           hiddenInput.ev?.input();
           assert.equal(ui.nodeText('inputs.name.field'), current + '!',
@@ -385,6 +393,10 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
             nodeRect: () => null, nodeText: () => current,
             toggle: () => {}, select: () => {}, setValue: () => {},
             setText: () => {}, setPressed: () => {},
+            setFocus: (action) => {
+              focusCalls.push(action);
+              originalSetFocus.call(ui, action);
+            },
           };
           try {
             for (const h of (canvasEvents.pointerdown || [])) h({ offsetX: 1, offsetY: 1 });
@@ -393,7 +405,9 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
           }
           assert.ok(calls.filter((c) => c === 'hiddenInput.blur').length > blurBefore,
             'web: tapping empty space did not end text editing');
+          assert.ok(focusCalls.includes(null), 'web: blur never cleared engine focus');
         } finally {
+          ui.setFocus = originalSetFocus;
           ui.setText('inputs.name.field', original);
           sandbox.roseui = prevFacade;
           ui.setScroll(0);
