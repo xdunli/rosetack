@@ -129,6 +129,10 @@ const LIVE_VIEW_FIELDS = String.raw`
     // The action id a tap would commit on UP (null once movement passes the
     // slop, so a swipe never toggles the control it started on).
     private var pendingTapAction: String? = null
+    // The parent Tabs action when the tap landed on a tab band, plus the
+    // logical x the band index is computed from.
+    private var pendingTabsAction: String? = null
+    private var pendingTapX: Float = 0f
     // Scroll gesture state: finger travel accumulates into document offsets.
     private var lastY: Float = 0f
     private var scrollAccum: Float = 0f
@@ -163,11 +167,26 @@ const LIVE_VIEW_FIELDS = String.raw`
         if (!upSeen) return
         if (Math.abs(eventY - downY) >= 24f) return
         pendingTapAction = null
+        val tabs = pendingTabsAction
+        pendingTabsAction = null
         upSeen = false
-        if (!tap.contains("tabs")) {
+        if (tabs != null) {
+            // A tab band is a child button: select() needs the PARENT Tabs.
+            val host = engine
+            if (host != null) {
+                host.nodeRect(tabs) { rect ->
+                    val base = rect ?: RoseRect(0f, 0f, 0f, 0f)
+                    val band = if (base.w > 0f) base.w / 3f else 0f
+                    val idx = if (band > 0f) ((pendingTapX - base.x) / band).toInt().coerceIn(0, 2) else 0
+                    host.select(tabs, idx) {
+                        relayoutLive()
+                    }
+                }
+            }
+        } else {
             engine?.toggle(tap)
+            relayoutLive()
         }
-        relayoutLive()
         val node = hitTest(eventX, eventY)
         activeNode = node
         if (node != null) {
@@ -249,6 +268,7 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                 scrollAccum = 0f
                 upSeen = false
                 pendingTapAction = null
+                pendingTabsAction = null
                 gestureGen++
                 val gen = gestureGen
                 activeNode = hitTest(downX, downY)
@@ -268,6 +288,8 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                     if (gen != gestureGen) return@hitTest
                     val action = hit.action
                     pendingTapAction = action
+                    pendingTabsAction = hit.tabsAction
+                    pendingTapX = downX
                     if (action.contains("slider")) {
                         draggingSlider = action
                         host.nodeRect(action) { rect ->
@@ -1325,7 +1347,8 @@ ${themeKt}
                 obj.getDouble("x").toFloat(),
                 obj.getDouble("y").toFloat(),
                 obj.getDouble("w").toFloat(),
-                obj.getDouble("h").toFloat()
+                obj.getDouble("h").toFloat(),
+                if (obj.has("tabsAction")) obj.optString("tabsAction", null) else null
             )
         } catch (e: JSONException) {
             null
@@ -1353,7 +1376,9 @@ data class RoseHit(
     val x: Float,
     val y: Float,
     val w: Float,
-    val h: Float
+    val h: Float,
+    /** The parent Tabs action when the hit landed on a tab band. */
+    val tabsAction: String? = null
 )
 
 /** One engine nodeRect answer: the layout box in logical px. */

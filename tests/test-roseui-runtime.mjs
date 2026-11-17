@@ -67,12 +67,15 @@ function buildWebMock() {
     set(t, prop, val) { t[prop] = val; return true; },
   });
   const canvas = {
-    getContext: () => ctx, addEventListener: () => {}, dispatchEvent: () => true,
+    getContext: () => ctx,
+    addEventListener: (name, fn) => { (canvasEvents[name] ||= []).push(fn); },
+    dispatchEvent: () => true,
     style: {}, width: 0, height: 0, title: '',
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
   };
   const status = { textContent: '' };
   const handlers = {};
+  const canvasEvents = {};
   const window = {
     innerWidth: 1280, innerHeight: 900, devicePixelRatio: 2,
     addEventListener: (name, fn) => { (handlers[name] ||= []).push(fn); },
@@ -106,7 +109,7 @@ function buildWebMock() {
     crypto: { subtle: { digest: () => Promise.resolve(new ArrayBuffer(32)) } },
     __seenOps: {},
   };
-  return { sandbox, window, handlers, calls };
+  return { sandbox, window, handlers, calls, canvasEvents };
 }
 
 function verifyWeb(tmp, gt, breakpoints) {
@@ -177,7 +180,7 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
     'var roseui = globalThis.roseui || null;\n';
   const source = emb + '\n' + rz + probe;
 
-  const { sandbox, window, handlers, calls } = buildWebMock();
+  const { sandbox, window, handlers, calls, canvasEvents } = buildWebMock();
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox, { timeout: 10_000 });
 
@@ -192,6 +195,32 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
       assert.equal(sandbox.__bootError, null, `web: boot() threw: ${sandbox.__bootError}`);
       assert.equal(typeof window.roseFrame, 'function', 'web: window.roseFrame missing');
       assert.equal(typeof window.roseRepaint, 'function', 'web: window.roseRepaint missing');
+    });
+
+    ok('web: a live click reaches the engine with the authored action id', () => {
+      // The wire carries painted text, not action ids, so the shell must ask
+      // the engine for the hit; guessing from the op list yields "node:N".
+      const seen = [];
+      const prev = sandbox.roseui;
+      sandbox.roseui = {
+        relayout: () => new Uint8Array(0),
+        hitTest: () => ({ node: 7, action: 'buttons.brand.normal', kind: 6, x: 0, y: 0, w: 10, h: 10 }),
+        nodeRect: () => null,
+        toggle: (a) => { seen.push('toggle:' + a); },
+        select: () => {},
+        setValue: () => {},
+        setText: () => {},
+        setPressed: (a) => { seen.push('pressed:' + a); },
+      };
+      try {
+        for (const h of (canvasEvents.pointerdown || [])) {
+          h({ offsetX: 10, offsetY: 10 });
+        }
+      } finally {
+        sandbox.roseui = prev;
+      }
+      assert.ok(seen.includes('toggle:buttons.brand.normal'),
+        `web: click did not reach the engine with the action id (${seen.join(', ')})`);
     });
 
     ok('web: decodeFrame + runtime frame agree with the TS ground truth', () => {
@@ -283,6 +312,24 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
         assert.notEqual(frames.get(1280), frames.get(1920));
         assert.ok(ui.contentHeight > 1000, 'web: engine content height implausible');
       });
+      ok('web: a Tabs child hit reports the parent Tabs action', () => {
+        // A tab band is a child button: select() needs the PARENT Tabs action,
+        // or the tap never switches the tab.
+        ui.relayout(1280, 800);
+        ui.setScroll(1900);
+        ui.relayout(1280, 800);
+        const tabs = ui.nodeRect('inputs.tabs.bar');
+        assert.ok(tabs, 'web: no tabs node');
+        const band = ui.nodeRect('inputs.tabs.Two');
+        assert.ok(band, 'web: no second tab band');
+        const hit = ui.hitTest(band.x + 4, band.y + 4);
+        assert.ok(hit, 'web: tab band did not hit');
+        assert.equal(hit.tabsAction, 'inputs.tabs.bar', 'web: hit lost the parent Tabs action');
+        assert.notEqual(hit.action, hit.tabsAction, 'web: band and parent share an action id');
+        ui.setScroll(0);
+        ui.relayout(1280, 800);
+      });
+
       if (typeof ui.setPressed === 'function') {
         ok('web: setPressed repaints the pressed node and reverts exactly', () => {
           const base = Buffer.from(ui.relayout(1280, 800)).toString('base64');
@@ -409,6 +456,38 @@ function miniApi(target, style, tmp) {
   return sandbox.__api;
 }
 
+function miniLiveHit(target, tmp) {
+  const frameSrc = fs.readFileSync(path.join(tmp, target, 'utils', 'rose-frame.js'), 'utf8');
+  const paintSrc = fs.readFileSync(path.join(tmp, target, 'utils', 'rose-paint.js'), 'utf8');
+  const sandbox = { console, JSON, Math, module: { exports: {} }, exports: null };
+  sandbox.exports = sandbox.module.exports;
+  sandbox.globalThis = sandbox;
+  sandbox.globalThis.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(frameSrc, sandbox, { timeout: 10_000 });
+  sandbox.require = () => sandbox.module.exports;
+  vm.runInContext(paintSrc, sandbox, { timeout: 10_000 });
+  sandbox.roseuiHitTest = () => ({ node: 7, action: 'buttons.brand.normal', kind: 6, x: 1, y: 2, w: 3, h: 4 });
+  const api = sandbox.module.exports;
+  const live = api.roseLiveHit({ ops: [], strings: [] }, 10, 10, 1, 1);
+  return { live, api };
+}
+
+async function miniLiveHitEsm(target, tmp) {
+  // Alipay dialect: the paint module is ESM and imports the frame decoder.
+  // Rewrite both to data URLs so the pair imports as real modules here.
+  const framePath = path.join(tmp, target, 'utils', 'rose-frame.js');
+  const paintPath = path.join(tmp, target, 'utils', 'rose-paint.js');
+  const frameUrl = 'data:text/javascript;base64,' +
+    Buffer.from(fs.readFileSync(framePath, 'utf8')).toString('base64');
+  const paintSrc = fs.readFileSync(paintPath, 'utf8')
+    .replace(/from '([^']*)'/g, "from '" + frameUrl + "'");
+  const paintUrl = 'data:text/javascript;base64,' + Buffer.from(paintSrc).toString('base64');
+  globalThis.roseuiHitTest = () => ({ node: 7, action: 'buttons.brand.normal', kind: 6, x: 1, y: 2, w: 3, h: 4 });
+  const mod = await import(paintUrl);
+  return mod.roseLiveHit({ ops: [], strings: [] }, 10, 10, 1, 1);
+}
+
 async function verifyMini(target, style, tmp, gt, breakpoints, frameBin, primaryB64) {
   const api = miniApi(target, style, tmp);
   const label = `${target} (${style})`;
@@ -490,6 +569,36 @@ async function verifyMini(target, style, tmp, gt, breakpoints, frameBin, primary
         console.log(`SKIPPED ${target} live-relayout (start failed: ${error})`);
       }
     }
+  }
+
+  ok(`${target}: live hits use the engine's action ids`, () => {
+    const paintPath = path.join(tmp, target, 'utils', 'rose-paint.js');
+    const paintSrc = fs.readFileSync(paintPath, 'utf8');
+    assert.ok(paintSrc.includes('roseLiveHit'), `${label}: paint module has no live hit helper`);
+    assert.ok(paintSrc.includes('roseuiHitTest'), `${label}: live hit never asks the engine`);
+    // The wire carries painted text, not action ids: a local op scan can only
+    // guess "node:N". The live path must return the engine's action id.
+    assert.ok(paintSrc.includes('live.action'), `${label}: live hit drops the action id`);
+    assert.ok(paintSrc.includes('live.node'), `${label}: live hit drops the node id`);
+    assert.ok(paintSrc.includes('tabsAction'), `${label}: live hit drops the parent Tabs action`);
+    const pageSrc = fs.readFileSync(path.join(tmp, target, 'pages', 'index', 'index.js'), 'utf8');
+    assert.ok(pageSrc.includes('tabsAction'), `${label}: page never selects tabs by parent action`);
+    assert.ok(/roseuiSelect\(tabsAction/.test(pageSrc), `${label}: page selects tabs by the child action`);
+    if (style === 'cjs') {
+      const { live } = miniLiveHit(target, tmp);
+      assert.ok(live, `${label}: live hit returned nothing`);
+      assert.equal(live.action, 'buttons.brand.normal', `${label}: live hit action`);
+      assert.equal(live.node, 7, `${label}: live hit node`);
+    }
+  });
+
+  if (style !== 'cjs') {
+    const live = await miniLiveHitEsm(target, tmp);
+    ok(`${target}: ESM live hit returns the engine's action id`, () => {
+      assert.ok(live, `${label}: live hit returned nothing`);
+      assert.equal(live.action, 'buttons.brand.normal', `${label}: live hit action`);
+      assert.equal(live.node, 7, `${label}: live hit node`);
+    });
   }
 
   ok(`${target}: pickFrame() selects the right breakpoint for a range of widths`, () => {

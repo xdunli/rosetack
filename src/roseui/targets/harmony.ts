@@ -766,17 +766,29 @@ struct Index {
     // Taps run the engine semantics (the same state the web and native
     // shells write), then the relayout repaints through the frame callback.
     this.canvas.onEngineTap = (action: string, x: number, y: number) => {
-      if (typeof globalThis.roseuiToggle === 'function') {
-        globalThis.roseuiToggle(action);
+      // Ask the engine for the hit: only it knows the authored action id and
+      // the PARENT Tabs action a band belongs to (the frame carries painted
+      // text, not action ids, so the op scan can only guess "node:N").
+      let tabsAction: string | null = null;
+      let engineAction: string | null = null;
+      if (typeof globalThis.roseuiHitTest === 'function') {
+        const hit = globalThis.roseuiHitTest(x, y);
+        if (hit) {
+          engineAction = hit.action;
+          if (hit.tabsAction) { tabsAction = hit.tabsAction; }
+        }
       }
-      if (typeof globalThis.roseuiSelect === 'function') {
+      if (tabsAction !== null) {
         const bandCount = 3;
         const rect = (typeof globalThis.roseuiNodeRect === 'function')
-          ? globalThis.roseuiNodeRect(action) : null;
-        if (rect && rect.w > 0) {
-          const idx = Math.max(0, Math.floor((x - rect.x) / (rect.w / bandCount)));
-          globalThis.roseuiSelect(action, idx);
+          ? globalThis.roseuiNodeRect(tabsAction) : null;
+        if (rect && rect.w > 0 && typeof globalThis.roseuiSelect === 'function') {
+          const idx = Math.max(0, Math.min(bandCount - 1,
+            Math.floor((x - rect.x) / (rect.w / bandCount))));
+          globalThis.roseuiSelect(tabsAction, idx);
         }
+      } else if (typeof globalThis.roseuiToggle === 'function') {
+        globalThis.roseuiToggle(engineAction ?? action);
       }
       this.host.relayout(1280, 2200, (bytes: number[]) => {
         this.canvas.acceptFrame(bytes);

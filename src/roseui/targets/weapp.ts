@@ -382,10 +382,24 @@ function hitTest(frame, px, py, scaleX, scaleY) {
   return null;
 }
 
+/** Live hit: the engine knows authored action ids; the wire only carries
+ *  painted text, so the op scan above is a fallback for prebuilt frames. */
+function roseLiveHit(frame, px, py, scaleX, scaleY) {
+  if (typeof globalThis.roseuiHitTest === 'function') {
+    var live = globalThis.roseuiHitTest(px / scaleX, py / scaleY);
+    if (live) {
+      return { node: live.node, action: live.action, text: '', tabsAction: live.tabsAction };
+    }
+    return null;
+  }
+  return hitTest(frame, px, py, scaleX, scaleY);
+}
+
 module.exports = {
   roseColor: roseColor,
   paintFrame: paintFrame,
-  hitTest: hitTest
+  hitTest: hitTest,
+  roseLiveHit: roseLiveHit
 };
 `;
 }
@@ -561,7 +575,7 @@ Page({
     var touch = (e.touches && e.touches[0]) || {};
     var px = (touch.clientX || 0) - this.canvasRect.left;
     var py = (touch.clientY || 0) - this.canvasRect.top;
-    var hit = rosePaint.hitTest(this.frame, px, py, this.env.scaleX, this.env.scaleY);
+    var hit = rosePaint.roseLiveHit(this.frame, px, py, this.env.scaleX, this.env.scaleY);
     if (hit && hit.action.indexOf('slider') >= 0 && typeof globalThis.roseuiNodeRect === 'function') {
       var rect = globalThis.roseuiNodeRect(hit.action);
       if (rect && rect.w > 0) {
@@ -602,7 +616,7 @@ Page({
     var touch = (e.touches && e.touches[0]) || {};
     var px = (detail.x != null ? detail.x : (touch.clientX || 0)) - this.canvasRect.left;
     var py = (detail.y != null ? detail.y : (touch.clientY || 0)) - this.canvasRect.top;
-    var hit = rosePaint.hitTest(this.frame, px, py, this.env.scaleX, this.env.scaleY);
+    var hit = rosePaint.roseLiveHit(this.frame, px, py, this.env.scaleX, this.env.scaleY);
     if (!hit) { return; }
     // Live interaction: switches flip, tabs select - the same engine state
     // the web and native shells write. applyWidth relayouts with the new
@@ -611,19 +625,21 @@ Page({
       if (typeof roseEngineMod.relayout === 'function') {
         if (typeof globalThis.roseuiToggle === 'function') globalThis.roseuiToggle(hit.action);
         if (typeof globalThis.roseuiSelect === 'function') {
-          // A tab tap selects the band under the finger: the node box spans
-          // all bands, so the index falls out of the tap's relative x.
+          // A tab band is a child button: select() needs the PARENT Tabs
+          // action, which the engine reports as tabsAction.
+          var tabsAction = hit.tabsAction;
+          if (!tabsAction) { return; }
           var rect = null;
           if (typeof globalThis.roseuiNodeRect === 'function') {
-            rect = globalThis.roseuiNodeRect(hit.action);
+            rect = globalThis.roseuiNodeRect(tabsAction);
           }
           var bandCount = 3;
           var idx = 0;
           if (rect && rect.w > 0) {
             var relX = px / this.env.scaleX - rect.x;
-            idx = Math.max(0, Math.floor(relX / (rect.w / bandCount)));
+            idx = Math.max(0, Math.min(bandCount - 1, Math.floor(relX / (rect.w / bandCount))));
           }
-          globalThis.roseuiSelect(hit.action, idx);
+          globalThis.roseuiSelect(tabsAction, idx);
         }
         this.applyWidth(this.currentWidth());
         return;

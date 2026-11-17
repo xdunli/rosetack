@@ -360,6 +360,13 @@ function applyCanvasSize() {
 function hitTest(px, py) {
   const x = px / scaleX;
   const y = py / scaleY;
+  // The live engine knows authored action ids; the wire only carries painted
+  // text, so the local op scan below is a fallback for prebuilt frames.
+  if (roseui && typeof roseui.hitTest === 'function') {
+    const hit = roseui.hitTest(x, y);
+    if (hit) return { node: hit.node, action: hit.action, text: '', tabsAction: hit.tabsAction };
+    return null;
+  }
   for (let i = frame.ops.length - 1; i >= 0; i--) {
     const op = frame.ops[i];
     if (op.op === OP.Shadow || op.op === OP.Clip || op.op === OP.Restore) {
@@ -481,9 +488,20 @@ canvas.addEventListener('pointerdown', function (event) {
     }
     if (typeof roseui.toggle === 'function') roseui.toggle(hit.action);
     if (typeof roseui.select === 'function') {
-      // A tab click selects the tab whose band contains the tap.
-      const idx = tabUnderPointer(hit, event.offsetX);
-      if (idx >= 0) roseui.select(hit.action, idx);
+      // A Tabs child (the band button) is not the Tabs: select() needs the
+      // PARENT action id, which the engine reports as tabsAction.
+      const tabsAction = hit.tabsAction;
+      if (tabsAction) {
+        const rect = typeof roseui.nodeRect === 'function' ? roseui.nodeRect(tabsAction) : null;
+        const idx = rect && rect.w > 0
+          ? Math.max(0, Math.min(2, Math.floor((event.offsetX / scaleX - rect.x) / (rect.w / 3))))
+          : 0;
+        roseui.select(tabsAction, idx);
+      } else {
+        // A tab click selects the tab whose band contains the tap.
+        const idx = tabUnderPointer(hit, event.offsetX);
+        if (idx >= 0) roseui.select(hit.action, idx);
+      }
     }
     // A text field takes focus (the hidden input drives typing); the rest
     // get the momentary pressed tint.

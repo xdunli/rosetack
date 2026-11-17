@@ -313,9 +313,29 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
 
   const width = n > 0 ? box[2] : 0;   // root box = logical viewport
   const height = n > 0 ? box[3] : 0;
+  // The scene table also interns every widget key and action id; no op paints
+  // those. Drop unreferenced strings so every frame ships only drawn text.
+  const all = strings.concat(extra);
+  const remap = new Uint32Array(all.length).fill(NO_STRING);
+  let kept = 0;
+  for (let o = 0; o < cap; o++) {
+    const t = text[o]!;
+    if (t !== NO_STRING && t < all.length && remap[t] === NO_STRING) {
+      remap[t] = kept++;
+    }
+  }
+  const lean = new Array<string>(kept);
+  for (let i = 0; i < all.length; i++) {
+    const slot = remap[i]!;
+    if (slot !== NO_STRING) lean[slot] = all[i]!;
+  }
+  for (let o = 0; o < cap; o++) {
+    const t = text[o]!;
+    if (t !== NO_STRING && t < all.length) text[o] = remap[t]!;
+  }
   const draft: RoseDisplayList = {
     count: cap, op, node, rect, color, param0, param1, text,
-    strings: strings.concat(extra),
+    strings: lean,
     flags: theme.name === 'dark' ? 2 : 0,
     width, height, hash: '',
   };

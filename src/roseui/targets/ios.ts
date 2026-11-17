@@ -149,7 +149,7 @@ final class RoseEngine {
     /// Deepest visible interactive node containing the logical point.
     /// kind is the scene's widget kind (17 = Input), so the view can route
     /// a hit to the right interaction without hardcoding action names.
-    func hitTest(_ x: Double, _ y: Double) -> (action: String, kind: Double, x: Double, y: Double, w: Double, h: Double)? {
+    func hitTest(_ x: Double, _ y: Double) -> (action: String, kind: Double, x: Double, y: Double, w: Double, h: Double, tabsAction: String?)? {
         let fn = context.objectForKeyedSubscript("roseuiHitTest")
         if fn == nil || !fn!.isObject { return nil }
         let obj = fn!.call(withArguments: [x, y])
@@ -163,7 +163,10 @@ final class RoseEngine {
         if action == nil || kind == nil || hx == nil || hy == nil || hw == nil || hh == nil { return nil }
         let actionText = action!.toString()
         if actionText == nil { return nil }
-        return (actionText!, kind!.toDouble(), hx!.toDouble(), hy!.toDouble(), hw!.toDouble(), hh!.toDouble())
+        // A Tabs band is a child button: select() needs the PARENT Tabs action.
+        let tabs = obj!.objectForKeyedSubscript("tabsAction")
+        let tabsText = tabs == nil ? nil : tabs!.toString()
+        return (actionText!, kind!.toDouble(), hx!.toDouble(), hy!.toDouble(), hw!.toDouble(), hh!.toDouble(), tabsText)
     }
 
     /// Replace an Input's text by action id (the engine re-measures it).
@@ -1013,11 +1016,12 @@ final class RoseTackView: UIView {
     private var draggingSlider: String? = nil
 
     /// The hit under the touch point: action id, widget kind and node box.
-    private func hit(_ p: CGPoint) -> (action: String, kind: Double, rect: CGRect)? {
+    private func hit(_ p: CGPoint) -> (action: String, kind: Double, rect: CGRect, tabsAction: String?)? {
         guard let engine = engine else { return nil }
         guard let result = engine.hitTest(Double(p.x), Double(p.y)) else { return nil }
         return (result.action, result.kind, CGRect(x: result.x, y: result.y,
-                                                   width: result.w, height: result.h))
+                                                   width: result.w, height: result.h),
+                result.tabsAction)
     }
 
     // The focused text field's action id; typing feeds it through setText.
@@ -1092,12 +1096,12 @@ final class RoseTackView: UIView {
             relayoutLive()
             return
         }
-        if action.contains("tabs") {
-            // The tapped band index: bands paint one Rect per tab under this
-            // node; three is the catalog's authored count.
-            let bandWidth = max(1, hitResult.rect.width / 3)
-            let idx = max(0, Int((Double(p.x) - hitResult.rect.minX) / bandWidth))
-            engine.select(action, Double(idx))
+        if let tabsAction = hitResult.tabsAction {
+            // The tapped band index: the PARENT Tabs box spans all bands.
+            let tabsRect = engine.nodeRect(tabsAction) ?? hitResult.rect
+            let bandWidth = max(1, tabsRect.width / 3)
+            let idx = max(0, min(2, Int((Double(p.x) - tabsRect.minX) / bandWidth)))
+            engine.select(tabsAction, Double(idx))
         } else {
             engine.toggle(action)
         }

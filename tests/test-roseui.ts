@@ -144,6 +144,23 @@ ok('hitTest rejects points outside the viewport', () => {
   assert.equal(visible?.action, 'buttons.brand.normal', 'visible slice stopped being hittable');
 });
 
+ok('a disabled control paints but never hit-tests', () => {
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(showcaseScene(theme, 1280))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1280, 8000);
+  const disabled = e.nodeRect('buttons.brand.disabled');
+  const normal = e.nodeRect('buttons.brand.normal');
+  assert.ok(disabled && normal, 'probe: showcase lost its button states');
+  assert.equal(e.hitTest(disabled.x + disabled.w / 2, disabled.y + disabled.h / 2), null,
+    'disabled control answered a hit');
+  assert.equal(e.hitTest(normal.x + normal.w / 2, normal.y + normal.h / 2)?.action,
+    'buttons.brand.normal', 'enabled sibling stopped being hittable');
+});
+
 ok('layout is a finite single pass with the viewport as root', () => {
   const l = frame.layout;
   assert.equal(l.count, frame.scene.count);
@@ -287,6 +304,19 @@ ok('malformed frames are refused loudly', () => {
   const badFlags = Uint8Array.from(frame.bytes);
   new DataView(badFlags.buffer).setUint16(6, 0xffff, true);
   assert.throws(() => decodeDisplayList(badFlags), /header flags/i);
+
+  ok('every shipped string is painted by an op', () => {
+    const d = frame.display;
+    const used = new Set<number>();
+    for (let i = 0; i < d.count; i++) {
+      if (d.text[i] !== NO_STRING) used.add(d.text[i]!);
+    }
+    // The scene interns widget keys and action ids too; a frame must not ship
+    // strings no op draws (they were 73% of the table / 22% of the bytes).
+    assert.equal(used.size, d.strings.length,
+      'display list ships strings no op references');
+    for (const idx of used) assert.ok(idx < d.strings.length);
+  });
 
   const badReserved = Uint8Array.from(frame.bytes);
   new DataView(badReserved.buffer).setUint32(24, 7, true);
@@ -469,6 +499,32 @@ ok('a dark theme sets the wire flag for shell backgrounds', () => {
   assert.equal(darkFlags & 2, 2, 'dark theme did not set wire bit1');
   assert.equal(lightFlags & 2, 0, 'light theme set wire bit1');
   assert.equal(decodeDisplayList(dark.bytes).flags & 2, 2, 'decoded frame lost dark flag');
+});
+
+ok('native shells select tabs by the parent Tabs action', () => {
+  const mac = Object.values(emitShell('mac', shellOpts).files).join('\n');
+  assert.ok(mac.includes('tabsAction'), 'mac shell lost the parent Tabs action');
+  assert.ok(/select\(tabsAction/.test(mac), 'mac shell selects tabs by the child action');
+  const ios = Object.values(emitShell('ios', shellOpts).files).join('\n');
+  assert.ok(ios.includes('tabsAction'), 'iOS shell lost the parent Tabs action');
+  assert.ok(/select\(tabsAction/.test(ios), 'iOS shell selects tabs by the child action');
+  const android = Object.values(emitShell('android', {
+    ...shellOpts,
+    engineIife: 'globalThis.rosetackEngine = {};',
+    sceneTrees: [{ minWidth: 390, tree: showcaseScene(theme, 390) }],
+    theme,
+  }).files).join('\n');
+  assert.ok(android.includes('tabsAction'), 'Android shell lost the parent Tabs action');
+  assert.ok(/select\(tabs/.test(android), 'Android shell never selects a tab');
+
+  const harmony = Object.values(emitShell('harmony', {
+    ...shellOpts,
+    engineIife: 'globalThis.rosetackEngine = {};',
+    sceneTrees: [{ minWidth: 390, tree: showcaseScene(theme, 390) }],
+    theme,
+  }).files).join('\n');
+  assert.ok(harmony.includes('tabsAction'), 'HarmonyOS shell lost the parent Tabs action');
+  assert.ok(/roseuiSelect\(tabsAction/.test(harmony), 'HarmonyOS shell selects tabs by the child action');
 });
 
 ok('every shell honors the dark-theme frame flag', () => {
