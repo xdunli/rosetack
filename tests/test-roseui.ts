@@ -780,6 +780,44 @@ ok('shells route widget types by kind, not action text', () => {
     'android: tab drag still selects by the child action');
 });
 
+ok('harmony pc fits width inside a scroll container', () => {
+  const src = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'harmony-pc.ts'), 'utf8');
+  assert.ok(src.includes('Scroll()'), 'Harmony PC has no vertical scroll container');
+  assert.ok(src.includes('this.scaleY = this.scaleX'),
+    'Harmony PC still squashes the frame vertically');
+  assert.ok(src.includes('.height(this.canvasH)'),
+    'Harmony PC canvas does not reserve the document height');
+});
+
+ok('winui canvas fits width inside a scroll viewer', () => {
+  const src = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'win.ts'), 'utf8');
+  assert.ok(src.includes('VerticalScrollBarVisibility="Auto"'), 'WinUI has no vertical scroll viewer');
+  assert.ok(src.includes('protected override Size MeasureOverride'), 'WinUI canvas measures to window height');
+  assert.ok(src.includes('frame.Height * scale'), 'WinUI canvas does not reserve full document height');
+});
+
+ok('linux native renderer fits width and scrolls', () => {
+  const src = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'linux.ts'), 'utf8');
+  assert.ok(src.includes('scroll: f32'), 'linux render lost its scroll offset');
+  assert.ok(src.includes('let sy = width as f32 / frame.width.max(1.0)'),
+    'linux still scales height into the window');
+  assert.ok(!src.includes('let sy = height as f32 / frame.height.max(1.0)'),
+    'linux still squashes the whole frame vertically');
+  assert.ok(src.includes('MouseScrollDelta::LineDelta'), 'linux has no wheel scrolling');
+  assert.ok(src.includes('KeyCode::PageDown'), 'linux has no keyboard scrolling');
+});
+
+ok('desktop canvas fits width and scrolls instead of squashing the frame', () => {
+  const src = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'desktop.ts'), 'utf8');
+  assert.ok(src.includes('body { overflow-y: auto; }'), 'desktop document cannot scroll vertically');
+  assert.ok(src.includes('ROSE_H * (cssW / ROSE_W)'),
+    'desktop canvas still scales the full frame into the window height');
+});
+
 ok('native engines route text focus through setFocus', () => {
   const read = (name: string): string => fs.readFileSync(
     path.join(process.cwd(), 'src', 'roseui', `${name}.ts`), 'utf8');
@@ -813,6 +851,8 @@ ok('native painters follow circle and shadow contracts', () => {
     'iOS shadow still paints a doubled-offset rectangle');
   assert.ok(ios.includes('ctx.setShadow(offset: .zero, blur: 0, color: nil)'),
     'iOS shadow does not clear on Restore');
+  assert.ok(ios.includes('final class RoseImageCache'), 'iOS image loading was removed');
+  assert.ok(ios.includes('image.draw(in: r)'), 'iOS decodes images but never paints them');
 });
 
 ok('mac paints text from the ink top, not a phantom baseline', () => {

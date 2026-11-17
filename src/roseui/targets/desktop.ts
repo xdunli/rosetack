@@ -287,7 +287,8 @@ pub fn document(ops_js: &str) -> String {
 <meta charset="utf-8">
 <title>roseui desktop frame</title>
 <style>
-  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+  html, body { margin: 0; width: 100%; min-height: 100%; overflow-x: hidden; }
+  body { overflow-y: auto; }
   canvas { display: block; }
 </style>
 </head>
@@ -334,7 +335,10 @@ function roundPath(x, y, w, h, radius) {
   ctx.closePath();
 }
 function resize(w, h) {
-  cssW = Math.max(1, w); cssH = Math.max(1, h);
+  // Fit the authored WIDTH and scroll vertically. Scaling both axes to the
+  // window compressed a 3730px document into 900px and made every glyph tiny.
+  cssW = Math.max(1, w);
+  cssH = Math.max(1, ROSE_H * (cssW / ROSE_W));
   canvas.width = Math.round(cssW * dpr);
   canvas.height = Math.round(cssH * dpr);
   canvas.style.width = cssW + 'px';

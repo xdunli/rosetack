@@ -848,12 +848,16 @@ fn load_image(source: &str) -> Option<RasterImage> {
     Some(RasterImage { width, height, rgba: rgba.into_raw() })
 }
 
-pub fn render(frame: &Frame, width: u32, height: u32, dark: bool) -> Vec<u32> {
+pub fn render(frame: &Frame, width: u32, height: u32, dark: bool, scroll: f32) -> Vec<u32> {
     let mut fb = Framebuffer::new(width, height, dark);
-    let sx = width as f32 / frame.width.max(1.0);
-    let sy = height as f32 / frame.height.max(1.0);
+    // Fit the authored WIDTH and scroll vertically; scaling both axes into
+    // the window squashed the whole document into a few hundred pixels.
+    let sy = width as f32 / frame.width.max(1.0);
+    let sx = sy;
     for op in &frame.ops {
-        fb.paint_op(frame, op, sx, sy);
+        let mut shifted = op.clone();
+        shifted.y -= scroll;
+        fb.paint_op(frame, &shifted, sx, sy);
     }
     while !fb.clip_stack.is_empty() {
         fb.pop_clip();
@@ -912,7 +916,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -988,6 +992,7 @@ struct App {
     frames: Vec<frame::Frame>,
     active: usize,
     dark_override: Option<bool>,
+    scroll: f64,
 }
 
 impl App {
@@ -1001,7 +1006,18 @@ impl App {
             frames: decode_all(),
             active: select_index(INITIAL_W),
             dark_override: None,
+            scroll: 0.0,
         }
+    }
+
+    fn clamp_scroll(&mut self) {
+        let Some(window) = self.window.as_ref() else { return; };
+        let size = window.inner_size();
+        let frame = &self.frames[self.active];
+        let scale = size.width.max(1) as f64 / frame.width.max(1.0) as f64;
+        let visible = size.height.max(1) as f64 / scale.max(0.0001);
+        let max = (frame.height as f64 - visible).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, max);
     }
 
     fn refresh(&mut self) {
@@ -1056,12 +1072,14 @@ impl ApplicationHandler for App {
                 // softbuffer uses physical pixels; adaptive breakpoints are logical points.
                 let logical_width = size.width as f64 / self.scale_factor.max(0.01);
                 self.update_adaptive(logical_width);
+                self.clamp_scroll();
                 window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.scale_factor = scale_factor;
                 let logical_width = window.inner_size().width as f64 / self.scale_factor.max(0.01);
                 self.update_adaptive(logical_width);
+                self.clamp_scroll();
                 window.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -1075,12 +1093,40 @@ impl ApplicationHandler for App {
                         self.dark_override = Some(!current);
                         window.request_redraw();
                     }
+                    PhysicalKey::Code(KeyCode::PageDown) => {
+                        self.scroll += 400.0;
+                        self.clamp_scroll();
+                        window.request_redraw();
+                    }
+                    PhysicalKey::Code(KeyCode::PageUp) => {
+                        self.scroll -= 400.0;
+                        self.clamp_scroll();
+                        window.request_redraw();
+                    }
+                    PhysicalKey::Code(KeyCode::Home) => {
+                        self.scroll = 0.0;
+                        window.request_redraw();
+                    }
+                    PhysicalKey::Code(KeyCode::End) => {
+                        self.scroll = f64::MAX;
+                        self.clamp_scroll();
+                        window.request_redraw();
+                    }
                     key => {
                         if let Some(digit) = digit_from_key(key) {
                             println!("roseui action node={}", digit);
                         }
                     }
                 }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64 * 40.0,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f64,
+                };
+                self.scroll += dy;
+                self.clamp_scroll();
+                window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
                 let Some(surface) = self.surface.as_mut() else { return; };
@@ -1089,7 +1135,7 @@ impl ApplicationHandler for App {
                 let height = size.height.max(1);
                 let frame = self.frames[self.active].clone();
                 let dark = self.dark_override.unwrap_or((frame.flags & 2) != 0);
-                let pixels = paint::render(&frame, width, height, dark);
+                let pixels = paint::render(&frame, width, height, dark, self.scroll as f32);
                 surface.resize(
                     NonZeroU32::new(width).expect("nonzero width"),
                     NonZeroU32::new(height).expect("nonzero height"),

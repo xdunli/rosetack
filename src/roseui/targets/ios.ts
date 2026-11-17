@@ -785,6 +785,47 @@ enum RoseTackFrame {
 
   files['rosetackApp/RoseTackView.swift'] = String.raw`import UIKit
 
+final class RoseImageCache {
+    static let shared = RoseImageCache()
+    private var images: [String: UIImage] = [:]
+
+    func image(for source: String) -> UIImage? {
+        if let cached = images[source] { return cached }
+        guard let made = make(source) else { return nil }
+        images[source] = made
+        return made
+    }
+
+    private func make(_ source: String) -> UIImage? {
+        if source.hasPrefix("data:"), let comma = source.firstIndex(of: ",") {
+            let metadata = source[..<comma].lowercased()
+            if metadata.contains(";base64") {
+                let payload = String(source[source.index(after: comma)...])
+                if let data = Data(base64Encoded: payload, options: []),
+                   let image = UIImage(data: data) {
+                    return image
+                }
+            }
+        }
+        if let image = UIImage(named: source) { return image }
+        let name = (source as NSString).lastPathComponent
+        if let url = Bundle.main.url(forResource: name, withExtension: nil),
+           let image = UIImage(contentsOfFile: url.path) {
+            return image
+        }
+        if let url = URL(string: source), url.isFileURL,
+           let image = UIImage(contentsOfFile: url.path) {
+            return image
+        }
+        let path = (source as NSString).expandingTildeInPath
+        if FileManager.default.fileExists(atPath: path),
+           let image = UIImage(contentsOfFile: path) {
+            return image
+        }
+        return nil
+    }
+}
+
 /**
  * The single UIView that paints the decoded ROSE FRAME v1 with CoreGraphics.
  * Wire coordinates are logical points; density drives contentScaleFactor.
@@ -925,8 +966,15 @@ final class RoseTackView: UIView {
             ctx.addLine(to: CGPoint(x: op.w, y: op.h))
             ctx.strokePath()
         case ${OP.Image}:
-            // Image op: the wire ships only a source identifier, so paint a
-            // boxed cross marker with the identifier as a caption.
+            // The wire carries the source id; decode real pixels when the
+            // host can resolve it, and keep a labelled box as the fallback.
+            if let image = RoseImageCache.shared.image(for: op.text) {
+                ctx.saveGState()
+                ctx.clip(to: r)
+                image.draw(in: r)
+                ctx.restoreGState()
+                break
+            }
             ctx.setFillColor(UIColor(white: 0.91, alpha: 1.0).cgColor)
             ctx.fill(r)
             ctx.setStrokeColor(UIColor(white: 0.72, alpha: 1.0).cgColor)

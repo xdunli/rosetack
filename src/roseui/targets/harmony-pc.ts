@@ -393,6 +393,7 @@ struct Index {
   @State private menuHeight: number = 40;
   @State private scaleX: number = 1;
   @State private scaleY: number = 1;
+  @State private canvasH: number = 1;
   @State private hoveredNode: number = -1;
   @State private status: string = 'ready';
   private frame: RoseFrame = roseEmbeddedFrame();
@@ -421,6 +422,7 @@ ${live ? `    // Live relayout: the host repaints the exact content area; the fr
           this.frame = roseDecodeFrame(new Uint8Array(bytes));
           this.scaleX = 1;
           this.scaleY = 1;
+          this.canvasH = Math.max(1, contentH);
           this.status = state.width + 'x' + state.height + ' live';
         } catch (e) {
           // An unparseable answer keeps the last good frame.
@@ -428,8 +430,11 @@ ${live ? `    // Live relayout: the host repaints the exact content area; the fr
       });
       return;
     }
-` : ''}    this.scaleX = contentW / this.frame.width;
-    this.scaleY = contentH / this.frame.height;
+` : ''}    // Fit the authored width and reserve the real document height; the
+    // Scroll viewer below owns vertical panning.
+    this.scaleX = contentW / Math.max(1, this.frame.width);
+    this.scaleY = this.scaleX;
+    this.canvasH = Math.max(1, this.frame.height * this.scaleY);
     this.status = state.width + 'x' + state.height + ' dpr=' + state.dpr;
   }
 ${live ? `
@@ -501,29 +506,34 @@ ${live ? `
         .padding(16)
         .backgroundColor('#FFFAFAFC')
 
-        Stack() {
-          RoseTackCanvas({
-            hoveredNode: $hoveredNode,
-            scaleX: this.scaleX,
-            scaleY: this.scaleY,
-            offsetX: 0,
-            offsetY: 0,
-${live ? `            onEngineTap: (action: string, x: number, y: number) => {
-              this.onCanvasTap(action, x, y);
-            },
-` : ''}          })
+        Scroll() {
+          Stack() {
+            RoseTackCanvas({
+              hoveredNode: $hoveredNode,
+              scaleX: this.scaleX,
+              scaleY: this.scaleY,
+              offsetX: 0,
+              offsetY: 0,
+${live ? `              onEngineTap: (action: string, x: number, y: number) => {
+                this.onCanvasTap(action, x, y);
+              },
+` : ''}            })
+          }
+          .width('100%')
+          .height(this.canvasH)
+          .onHover((isHover: boolean) => {
+            if (!isHover) {
+              this.hoveredNode = -1;
+            }
+          })
+          .onMouse((event: MouseEvent) => {
+            this.hoveredNode = roseHoverNode(this.frame,
+              event.x / this.scaleX, event.y / this.scaleY);
+          })
         }
         .width('100%')
         .height('100%')
-        .onHover((isHover: boolean) => {
-          if (!isHover) {
-            this.hoveredNode = -1;
-          }
-        })
-        .onMouse((event: MouseEvent) => {
-          this.hoveredNode = roseHoverNode(this.frame,
-            event.x / this.scaleX, event.y / this.scaleY);
-        })
+        .scrollBar(BarState.Auto)
       }
       .width('100%')
       .layoutWeight(1)

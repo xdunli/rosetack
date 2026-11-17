@@ -737,7 +737,9 @@ function mainWindowXaml(opts: RoseShellOptions, width: number, height: number): 
         <MenuItem Header="Toggle _dark" InputGestureText="Ctrl+D" Click="OnToggleDark" />
       </MenuItem>
     </Menu>
-    <local:RoseSurface x:Name="Surface" />
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+      <local:RoseSurface x:Name="Surface" />
+    </ScrollViewer>
   </DockPanel>
 </Window>
 `;
@@ -828,6 +830,18 @@ public sealed class RoseSurface : FrameworkElement
         FocusVisualStyle = null;
     }
 
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        // Fit the authored width; let the ScrollViewer own the full document
+        // height. Painting at the window height squashed every glyph.
+        double width = double.IsInfinity(availableSize.Width)
+            ? MainWindow.InitialWidth
+            : Math.Max(1, availableSize.Width);
+        var frame = FrameCatalog.Get(_frameIndex);
+        double scale = width / Math.Max(1, frame.Width);
+        return new Size(width, Math.Max(1, frame.Height * scale));
+    }
+
     public void SelectFrame(double logicalWidth)
     {
         int next = FrameCatalog.SelectIndex(logicalWidth);
@@ -835,6 +849,7 @@ public sealed class RoseSurface : FrameworkElement
         {
             _frameIndex = next;
             Debug.WriteLine("roseui frame " + next + ": " + FrameCatalog.Description(next));
+            InvalidateMeasure();
         }
         InvalidateVisual();
     }
