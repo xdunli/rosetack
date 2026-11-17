@@ -63,6 +63,9 @@ export function init(options: {
     relayout: (width: number, height: number): Uint8Array => engine.relayout(width, height),
     setPressed: (action: string | null): void => engine.setPressed(action),
     setFocus: (action: string | null): void => engine.setFocus(action),
+    focusNext: (backwards?: boolean, wrap?: boolean): string | null =>
+      engine.focusNext(backwards, wrap),
+    nodeIndex: (action: string): number => engine.nodeIndex(action),
     toggle: (action: string): number | null => engine.toggle(action),
     select: (action: string, index: number): void => engine.select(action, index),
     setValue: (action: string, ratio: number): void => engine.setValue(action, ratio),
@@ -79,6 +82,9 @@ export function init(options: {
     get contentHeight() { return engine.contentHeight; },
     get currentScrollY() { return engine.currentScrollY; },
     get nodeCount() { return engine.nodeCount; },
+    // A method, not a getter: every native shell reaches these through a
+    // string-keyed bridge call, which cannot read a getter.
+    focusedAction: (): string | null => engine.focusedAction,
   };
   g.roseui = facade;
 

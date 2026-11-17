@@ -472,6 +472,56 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
         ui.relayout(1280, 800);
       });
 
+      ok('web: Tab moves the keyboard cursor and Enter activates it', () => {
+        // A canvas app with pointer-only input is a keyboard dead end: the
+        // shell must drive the engine's traversal, not just relay clicks.
+        const keydowns = handlers.keydown || [];
+        assert.ok(keydowns.length > 0, 'web: no keydown handler registered');
+        assert.equal(typeof ui.focusNext, 'function', 'web: engine has no focusNext');
+        // The live instance exposes the cursor as a getter, the facade as a
+        // function; the shell accepts both, so the probe does too.
+        const cursor = () => (typeof ui.focusedAction === 'function'
+          ? ui.focusedAction() : ui.focusedAction) ?? null;
+        // The shell binds whatever global the engine published; bind the live
+        // instance here so traversal runs against a real scene.
+        const prevFacade = sandbox.roseui;
+        sandbox.roseui = ui;
+        ui.relayout(1280, 4200);
+        ui.setFocus(null);
+        let prevented = 0;
+        const press = (key, shiftKey) => {
+          for (const h of keydowns) {
+            h({ key, shiftKey: shiftKey === true, preventDefault() { prevented++; } });
+          }
+        };
+        press('Tab', false);
+        const first = cursor();
+        assert.ok(first, 'web: the first Tab focused nothing');
+        assert.ok(prevented > 0, 'web: Tab was not consumed (the browser would move DOM focus)');
+        press('Tab', false);
+        const second = cursor();
+        assert.notEqual(second, first, 'web: the second Tab did not advance');
+        press('Tab', true);
+        assert.equal(cursor(), first, 'web: Shift+Tab did not walk back');
+        // Enter on a Switch toggles it, exactly like a click on the same node. The pristine
+        // frame is captured BEFORE the cursor lands on it …
+        ui.setFocus(null);
+        const pristine = Buffer.from(ui.relayout(1280, 4200)).toString('base64');
+        ui.setFocus('inputs.on.toggle');
+        const before = Buffer.from(ui.relayout(1280, 4200)).toString('base64');
+        press('Enter', false);
+        const after = Buffer.from(ui.relayout(1280, 4200)).toString('base64');
+        assert.notEqual(after, before, 'web: Enter did not activate the focused control');
+        press('Enter', false);
+        assert.equal(Buffer.from(ui.relayout(1280, 4200)).toString('base64'), before,
+          'web: a second Enter did not toggle back');
+        // Escape drops the cursor without touching the control.
+        press('Escape', false);
+        assert.equal(cursor(), null, 'web: Escape left the keyboard cursor set');
+        assert.equal(Buffer.from(ui.relayout(1280, 4200)).toString('base64'), pristine,
+          'web: Escape left the cursor tint behind');
+        sandbox.roseui = prevFacade;
+      });
       if (typeof ui.setPressed === 'function') {
         ok('web: setPressed repaints the pressed node and reverts exactly', () => {
           const base = Buffer.from(ui.relayout(1280, 800)).toString('base64');

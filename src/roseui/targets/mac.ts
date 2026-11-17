@@ -593,6 +593,37 @@ final class RoseView: NSView {
             }
             return
         }
+        // Keyboard traversal: Tab / Shift+Tab move the cursor, Return or Space
+        // activates whatever it landed on, Escape drops it. A desktop app whose
+        // canvas answers only the mouse is not a desktop app.
+        if event.keyCode == 48 {
+            guard let engine = engine else { super.keyDown(with: event); return }
+            let backwards = event.modifierFlags.contains(.shift)
+            let before = engine.focusedAction()
+            guard let moved = engine.focusNext(backwards, false) else {
+                super.keyDown(with: event)
+                return
+            }
+            if moved != before {
+                if let rect = engine.nodeRect(moved) {
+                    revealCursor(rect)
+                }
+                relayoutLive()
+            }
+            return
+        }
+        if event.keyCode == 53 {
+            if engine != nil {
+                engine?.setFocus(nil)
+                relayoutLive()
+                return
+            }
+        }
+        if (event.keyCode == 36 || event.keyCode == 49), let engine = engine,
+           let action = engine.focusedAction() {
+            activateCursor(action, engine)
+            return
+        }
         let key = event.charactersIgnoringModifiers ?? ""
         if key == "r" || key == "R" {
             refresh()
@@ -603,6 +634,42 @@ final class RoseView: NSView {
             return
         }
         super.keyDown(with: event)
+    }
+
+    /// Keyboard activation, mirroring the pointer path: the same engine calls
+    /// in the same order, so a control answers both input methods alike.
+    private func activateCursor(_ action: String, _ engine: RoseEngine) {
+        let node = engine.nodeIndex(action)
+        guard node >= 0 else { return }
+        if let rect = engine.nodeRect(action) {
+            let hitResult = engine.hitTest(rect.midX, rect.midY)
+            if let tabsAction = hitResult?.tabsAction, let tabsIndex = hitResult?.tabsIndex {
+                engine.select(tabsAction, tabsIndex)
+            } else {
+                engine.toggle(action)
+            }
+        }
+        engine.setPressed(action)
+        relayoutLive()
+        engine.setPressed(nil)
+        relayoutLive()
+    }
+
+    /// Scroll the keyboard cursor into view. Tabbing through a long document
+    /// must not leave the cursor focused somewhere off screen.
+    private func revealCursor(_ rect: NSRect) {
+        guard let engine = engine else { return }
+        let visible = bounds.height / max(1, pxPerPoint().y)
+        let margin: CGFloat = 8
+        var next = engine.currentScrollY()
+        if rect.minY < margin {
+            next += Double(rect.minY) - margin
+        } else if rect.maxY > visible - margin {
+            next += Double(rect.maxY) - Double(visible) + margin
+        }
+        if next != engine.currentScrollY() {
+            engine.setScroll(next)
+        }
     }
 
     private func color(_ argb: UInt32) -> NSColor {
@@ -1166,6 +1233,32 @@ final class RoseEngine {
         } else {
             fn!.call(withArguments: [NSNull()])
         }
+    }
+
+    /// Advance the keyboard cursor (Tab / Shift+Tab) and return the action id
+    /// it landed on. Wrapping stays opt-in: a Tab that silently jumps from the
+    /// last control to the first is how users lose their place.
+    @discardableResult
+    func focusNext(_ backwards: Bool, _ wrap: Bool) -> String? {
+        let fn = context.objectForKeyedSubscript("roseuiFocusNext")
+        if fn == nil || !fn!.isObject { return nil }
+        let result = fn!.call(withArguments: [backwards, wrap])
+        return result?.toString()
+    }
+
+    /// The action id carrying the keyboard cursor, or nil when nothing holds it.
+    func focusedAction() -> String? {
+        let fn = context.objectForKeyedSubscript("roseuiFocusedAction")
+        if fn == nil || !fn!.isObject { return nil }
+        return fn!.call(withArguments: [])?.toString()
+    }
+
+    /// Scene index of the node carrying this action id, or -1. A keyboard
+    /// activation has no pointer position to hit-test.
+    func nodeIndex(_ action: String) -> Int {
+        let fn = context.objectForKeyedSubscript("roseuiNodeIndex")
+        if fn == nil || !fn!.isObject { return -1 }
+        return Int(fn!.call(withArguments: [action])?.toDouble() ?? -1)
     }
 
     /// Deepest visible interactive node containing the logical point.

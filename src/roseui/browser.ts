@@ -85,8 +85,19 @@ export interface RoseBrowserEngine {
   /** Set a Tabs' active index by action id. */
   select(action: string, index: number): void;
   /** Focus a text field by action id, or clear with null. Focus survives
-   *  theme swaps and breakpoint tree changes; only Input nodes can focus. */
+   *  theme swaps and breakpoint tree changes; only Input nodes paint focus.
+   *  Any actionable node can still TAKE focus - it is the keyboard cursor. */
   setFocus(action: string | null): void;
+  /** Move the keyboard cursor to the next (or previous) focusable node in
+   *  preorder. Wrap is opt-in; null means "start from the current cursor".
+   *  Returns the newly focused action id, or null when nothing is focusable. */
+  focusNext(backwards?: boolean, wrap?: boolean): string | null;
+  /** The action id carrying the keyboard cursor, or null. */
+  readonly focusedAction: string | null;
+  /** Scene index of the node carrying this action id, or -1. A keyboard
+   *  activation has no pointer position to hit-test, so it resolves its node
+   *  through the action id instead. */
+  nodeIndex(action: string): number;
   /** Set a Slider's value by action id as a ratio 0..1 of its max. */
   setValue(action: string, ratio: number): void;
   /** Replace an Input's text by action id. The next relayout re-measures and
@@ -316,6 +327,10 @@ class BrowserEngine implements RoseBrowserEngine {
   private pressedAction: string | null = null;
   private focusAction: string | null = null;
   private pristineState: (number | undefined)[] = [];
+  /** The keyboard cursor: the action id a Tab/arrow press moved to. Distinct
+   *  from focusAction only in what it PAINTS - a Button carries a hover-style
+   *  cursor tint, an Input additionally paints the focus ring. */
+  private cursorAction: string | null = null;
   /** Interaction values keyed by action id, applied to every relayout:
    *  switches { on: 0|1 }, tabs { index }. Survives structural tree swaps. */
   private switches = new Map<string, number>();
@@ -486,9 +501,81 @@ class BrowserEngine implements RoseBrowserEngine {
     return null;
   }
 
-  /** Focus an Input by action id. Non-Input actions never paint focus. */
+  /** Focus an Input by action id. Non-Input actions never paint focus, but
+   *  they DO carry the keyboard cursor, so a Tab move over a Button is
+   *  visible and the next Tab continues from it. */
   setFocus(action: string | null): void {
-    this.focusAction = typeof action === 'string' ? action : null;
+    const next = typeof action === 'string' ? action : null;
+    this.focusAction = next;
+    this.cursorAction = next;
+    // Paint the cursor on the live scene now, the way setPressed does, so a
+    // host that forgets to relayout still shows where the keyboard went.
+    this.applyPressed();
+  }
+
+  /** The action id carrying the keyboard cursor. */
+  get focusedAction(): string | null { return this.cursorAction; }
+
+  /** Every focusable action id in preorder: a node with an action, visible,
+   *  and not disabled. Preorder is the reading order the wire already uses,
+   *  so the cursor walks the layout the user sees - no second sort, no
+   *  geometry pass, and identical order on every shell. */
+  private focusables(): string[] {
+    const scene = this.scene;
+    const layout = this.lastLayout;
+    const out: string[] = [];
+    if (!scene) return out;
+    const seen = new Set<string>();
+    for (let i = 0; i < scene.count; i++) {
+      const st = scene.style[i];
+      if (st.actionIdx < 0) continue;
+      // A disabled control is not reachable by keyboard, and neither is a
+      // node the viewport culled (scrolled away or clipped out).
+      if (st.state === 4) continue;
+      if (layout && layout.visible[i] === 0) continue;
+      const action = scene.strings[st.actionIdx];
+      // One entry per action id: a Tabs band and its parent can share none, but wrappers do
+      // repeat an action …
+      if (action && !seen.has(action)) {
+        seen.add(action);
+        out.push(action);
+      }
+    }
+    return out;
+  }
+
+  /** Scene index of the node carrying this action id, or -1. The wire has no
+   *  action table, so a keyboard activation (which has no pointer position to
+   *  hit-test) resolves its node here. */
+  nodeIndex(action: string): number {
+    const scene = this.scene;
+    if (!scene) return -1;
+    for (let i = 0; i < scene.count; i++) {
+      const st = scene.style[i];
+      if (st.actionIdx >= 0 && scene.strings[st.actionIdx] === action) return i;
+    }
+    return -1;
+  }
+
+  /** Advance the keyboard cursor to the next/previous focusable node.
+   *  Wrapping is opt-in: a Tab that silently jumps from the last control to
+   *  the first is how users lose their place. */
+  focusNext(backwards = false, wrap = false): string | null {
+    const order = this.focusables();
+    if (order.length === 0) return null;
+    const at = this.cursorAction === null ? -1 : order.indexOf(this.cursorAction);
+    let next: number;
+    if (at < 0) next = backwards ? order.length - 1 : 0;
+    else {
+      next = at + (backwards ? -1 : 1);
+      if (next < 0 || next >= order.length) {
+        if (!wrap) return this.cursorAction;
+        next = next < 0 ? order.length - 1 : 0;
+      }
+    }
+    const action = order[next]!;
+    this.setFocus(action);
+    return action;
   }
   /** Set a Slider's value by action id as a ratio 0..1 of its max. */
   setValue(action: string, ratio: number): void {
@@ -686,6 +773,9 @@ class BrowserEngine implements RoseBrowserEngine {
       if (base === 4) st.state = 4;
       else if (action !== '' && action === this.pressedAction) st.state = 2;
       else if (scene.kind[i] === W.Input && action !== '' && action === this.focusAction) st.state = 3;
+      // The keyboard cursor is visible on every control, not only on Inputs:
+      // a Tab press that changes nothing on screen reads as a broken key.
+      else if (action !== '' && action === this.cursorAction) st.state = 1;
       else st.state = base;
     }
   }

@@ -156,6 +156,32 @@ final class RoseEngine {
         }
     }
 
+    /// Advance the keyboard cursor (Tab / Shift+Tab) and return the action id
+    /// it landed on. Wrapping stays opt-in: a Tab that silently jumps from the
+    /// last control to the first is how users lose their place.
+    @discardableResult
+    func focusNext(_ backwards: Bool, _ wrap: Bool) -> String? {
+        let fn = context.objectForKeyedSubscript("roseuiFocusNext")
+        if fn == nil || !fn!.isObject { return nil }
+        let result = fn!.call(withArguments: [backwards, wrap])
+        return result?.toString()
+    }
+
+    /// The action id carrying the keyboard cursor, or nil when nothing holds it.
+    func focusedAction() -> String? {
+        let fn = context.objectForKeyedSubscript("roseuiFocusedAction")
+        if fn == nil || !fn!.isObject { return nil }
+        return fn!.call(withArguments: [])?.toString()
+    }
+
+    /// Scene index of the node carrying this action id, or -1. A keyboard
+    /// activation has no pointer position to hit-test.
+    func nodeIndex(_ action: String) -> Int {
+        let fn = context.objectForKeyedSubscript("roseuiNodeIndex")
+        if fn == nil || !fn!.isObject { return -1 }
+        return Int(fn!.call(withArguments: [action])?.toDouble() ?? -1)
+    }
+
     /// Deepest visible interactive node containing the logical point.
     /// kind is the scene's widget kind (17 = Input), so the view can route
     /// a hit to the right interaction without hardcoding action names.
@@ -1091,6 +1117,68 @@ final class RoseTackView: UIView {
     private func fieldText(_ action: String) -> String { fieldMirror[action] ?? "" }
 
     override var canBecomeFirstResponder: Bool { true }
+
+    // Hardware keyboard traversal (iPad, Mac Catalyst, a paired keyboard):
+    // Tab / Shift+Tab move the cursor, Return or Space activates it, Escape
+    // drops it. A canvas app that only answers touches is unusable with a
+    // keyboard attached.
+    override var keyCommands: [UIKeyCommand]? {
+        let flags: UIKeyModifierFlags = []
+        return [
+            UIKeyCommand(input: "\t", modifierFlags: flags, action: #selector(keyTab(_:))),
+            UIKeyCommand(input: "\t", modifierFlags: .shift, action: #selector(keyTabBack(_:))),
+            UIKeyCommand(input: "\r", modifierFlags: flags, action: #selector(keyActivate(_:))),
+            UIKeyCommand(input: " ", modifierFlags: flags, action: #selector(keyActivate(_:))),
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: flags, action: #selector(keyEscape(_:))),
+        ]
+    }
+
+    @objc private func keyTab(_ command: UIKeyCommand) { moveCursor(false) }
+    @objc private func keyTabBack(_ command: UIKeyCommand) { moveCursor(true) }
+
+    @objc private func keyEscape(_ command: UIKeyCommand) {
+        engine?.setFocus(nil)
+        relayoutLive()
+    }
+
+    /// Advance the cursor and keep it on screen: a Tab that focuses a control
+    /// scrolled out of view looks like a dead key.
+    private func moveCursor(_ backwards: Bool) {
+        guard let engine = engine else { return }
+        let before = engine.focusedAction()
+        guard let moved = engine.focusNext(backwards, false), moved != before else { return }
+        if let rect = engine.nodeRect(moved) {
+            let visible = Double(bounds.height) / max(1, pxPerPoint().y)
+            let margin: CGFloat = 8
+            var next = engine.currentScrollY()
+            if rect.minY < margin {
+                next += Double(rect.minY) - Double(margin)
+            } else if rect.maxY > CGFloat(visible) - margin {
+                next += Double(rect.maxY) - visible + Double(margin)
+            }
+            if next != engine.currentScrollY() { engine.setScroll(next) }
+        }
+        relayoutLive()
+    }
+
+    /// Keyboard activation, mirroring the touch path so a control answers both
+    /// input methods identically.
+    @objc private func keyActivate(_ command: UIKeyCommand) {
+        guard let engine = engine, let action = engine.focusedAction() else { return }
+        guard engine.nodeIndex(action) >= 0 else { return }
+        if let rect = engine.nodeRect(action) {
+            let hitResult = engine.hitTest(Double(rect.midX), Double(rect.midY))
+            if let tabsAction = hitResult?.tabsAction, let tabsIndex = hitResult?.tabsIndex {
+                engine.select(tabsAction, tabsIndex)
+            } else {
+                engine.toggle(action)
+            }
+        }
+        engine.setPressed(action)
+        relayoutLive()
+        engine.setPressed(nil)
+        relayoutLive()
+    }
 
     // Live scrolling: a pan gesture maps finger travel to the document offset
     // (the same semantics the web wheel and Android swipe handlers use).

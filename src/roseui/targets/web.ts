@@ -590,6 +590,9 @@ canvas.addEventListener('touchstart', function (event) {
   event.preventDefault();
 }, { passive: false });
 window.addEventListener('keydown', function (event) {
+  if (handleKeyboard(event)) {
+    return;
+  }
   const hit = keyToAction(event);
   if (hit) {
     dispatch(hit);
@@ -598,6 +601,114 @@ window.addEventListener('keydown', function (event) {
     paint();
   }
 });
+/** The action id carrying the keyboard cursor. The shell may be bound to the
+ *  engine instance (a getter) or to its facade (a function), so both shapes
+ *  read the same here instead of one of them silently reporting "no cursor". */
+function currentFocus() {
+  if (!roseui) return null;
+  const value = typeof roseui.focusedAction === 'function'
+    ? roseui.focusedAction() : roseui.focusedAction;
+  return typeof value === 'string' ? value : null;
+}
+/** Keyboard traversal: Tab/Shift+Tab move the cursor, Enter/Space activate
+ *  whatever it landed on, Escape drops it. Without this a canvas app is a
+ *  keyboard dead end - the pointed-at control works, nothing else does.
+ *  Returns true when the key was consumed. */
+function handleKeyboard(event) {
+  if (!roseui) return false;
+  const key = event.key;
+  if (key === 'Tab' && typeof roseui.focusNext === 'function') {
+    // The browser's own Tab would move focus to the next DOM element, which
+    // is never a canvas control, and the page would scroll out from under
+    // the painted frame.
+    event.preventDefault();
+    const before = currentFocus();
+    const moved = roseui.focusNext(event.shiftKey === true, false);
+    // At the end of the order the cursor stays put, so a no-op must not
+    // repaint (or it would look like a dropped keystroke).
+    if (moved !== null && moved !== before) {
+      if (typeof roseui.nodeRect === 'function') {
+        const rect = roseui.nodeRect(moved);
+        if (rect) revealNode(rect);
+      }
+      resize();
+    }
+    const action = currentFocus() ?? moved;
+    if (action) status.textContent = 'focus ' + action;
+    return true;
+  }
+  const focused = currentFocus();
+  if (focused === null) return false;
+  // A focused text field owns its printable keys through the hidden input;
+  // Enter must not be swallowed by traversal logic there.
+  const fieldAction = focusedField;
+  if (fieldAction !== null && (key === 'Enter' || key === 'Escape')) {
+    if (key === 'Escape') {
+      blurField();
+      return true;
+    }
+    return false;
+  }
+  if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+    const node = typeof roseui.nodeIndex === 'function' ? roseui.nodeIndex(focused) : -1;
+    if (node < 0) return false;
+    event.preventDefault();
+    activateFocused(focused, node);
+    return true;
+  }
+  if (key === 'Escape') {
+    roseui.setFocus(null);
+    resize();
+    status.textContent = 'focus cleared';
+    return true;
+  }
+  return false;
+}
+/** Keyboard activation, mirroring the pointer path: the same engine calls in
+ *  the same order, so a control responds identically to both. */
+function activateFocused(action, node) {
+  if (typeof roseui.toggle === 'function') roseui.toggle(action);
+  if (typeof roseui.select === 'function') {
+    const hit = typeof roseui.hitTest === 'function'
+      ? roseui.hitTest(...centerOf(action)) : null;
+    if (hit && hit.tabsAction && hit.tabsIndex != null) {
+      roseui.select(hit.tabsAction, hit.tabsIndex);
+    }
+  }
+  dispatch({ node: node, action: action, text: '' });
+  if (typeof roseui.setPressed === 'function') {
+    roseui.setPressed(action);
+    // Momentary, like a pointer press: the flash is released on the next
+    // task. A host without timers (an embedded JSC sandbox) gets the state
+    // released immediately rather than a crash.
+    const release = function () {
+      if (roseui && typeof roseui.setPressed === 'function') {
+        roseui.setPressed(null);
+        resize();
+      }
+    };
+    if (typeof setTimeout === 'function') setTimeout(release, 90);
+    else release();
+  }
+  resize();
+}
+/** Centre of a node's box, in logical px, for hit-testing without a pointer. */
+function centerOf(action) {
+  const rect = typeof roseui.nodeRect === 'function' ? roseui.nodeRect(action) : null;
+  if (!rect) return [0, 0];
+  return [rect.x + rect.w / 2, rect.y + rect.h / 2];
+}
+/** Scroll the keyboard cursor into view. Tab through a long document must not
+ *  leave the cursor focused somewhere off screen. */
+function revealNode(rect) {
+  if (typeof roseui.setScroll !== 'function') return;
+  const current = typeof roseui.currentScrollY === 'function' ? roseui.currentScrollY() : 0;
+  const margin = 8;
+  let next = current;
+  if (rect.y < margin) next = current + rect.y - margin;
+  else if (rect.y + rect.h > cssH - margin) next = current + rect.y + rect.h - cssH + margin;
+  if (next !== current) roseui.setScroll(next);
+}
 // Viewport-mode scrolling: wheel deltas drive the engine's setScroll, which
 // repaints only the visible window. The scaled fallback keeps the browser's
 // native document scrolling over the tall canvas.

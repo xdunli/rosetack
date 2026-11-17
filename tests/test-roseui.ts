@@ -907,6 +907,33 @@ ok('shells route widget types by kind, not action text', () => {
     'android: tab drag still selects by the child action');
 });
 
+ok('every live shell wires keyboard traversal to the engine', () => {
+  // The IIFE bridge is the only surface the native engines can reach, so the
+  // traversal entry has to exist there or no native shell can call it.
+  const iife = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'browserIife.ts'), 'utf8');
+  for (const entry of ['roseuiFocusNext', 'roseuiFocusedAction', 'roseuiNodeIndex']) {
+    assert.ok(iife.includes('globalThis.' + entry), `IIFE bridge lost ${entry}`);
+  }
+  // The web shell: Tab is the traversal key and must be consumed, or the
+  // browser moves DOM focus off the canvas.
+  const web = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'web.ts'), 'utf8');
+  assert.ok(web.includes("key === 'Tab'"), 'web shell has no Tab traversal');
+  assert.ok(/event\.preventDefault\(\)/.test(web), 'web shell does not consume Tab');
+  assert.ok(web.includes('focusNext'), 'web shell never calls the engine traversal');
+  // Swift shells: keyDown / UIKeyCommand reach the same engine entry.
+  for (const name of ['mac', 'ios']) {
+    const src = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'roseui', 'targets', `${name}.ts`), 'utf8');
+    assert.ok(src.includes('focusNext(backwards, false)') || src.includes('focusNext(_ backwards: Bool, _ wrap: Bool)'),
+      `${name}: shell has no traversal bridge`);
+    assert.ok(src.includes('engine.focusNext('), `${name}: shell never moves the cursor`);
+    assert.ok(src.includes('engine.focusedAction()'), `${name}: shell cannot read the cursor`);
+    assert.ok(src.includes('engine.nodeIndex('), `${name}: keyboard activation cannot resolve a node`);
+  }
+});
+
 ok('android live state writes are sequenced before repaint', () => {
   const src = fs.readFileSync(
     path.join(process.cwd(), 'src', 'roseui', 'targets', 'android.ts'), 'utf8');
@@ -1301,6 +1328,85 @@ ok('input focus survives theme swaps and breakpoint tree changes', () => {
   freshPlain.init();
   assert.equal(frameHash(e.relayout(600, 800)), frameHash(freshPlain.relayout(600, 800)),
     'clearing focus did not restore the pristine Input');
+});
+
+ok('keyboard cursor walks the authored action order', () => {
+  // Preorder is the reading order the wire already uses, so the cursor must
+  // follow the tree: header button, field, tabs band, slider, footer button.
+  const tree = roseColumn({ pad: 2, gap: 2 },
+    roseRow({ gap: 2 },
+      roseButton({ action: 'kb.first', text: 'one', width: 80, height: 36 }),
+      roseButton({ action: 'kb.second', text: 'two', width: 80, height: 36 }),
+    ),
+    roseInput({ action: 'kb.field', text: 'Avery', height: 36 }),
+    roseButton({ action: 'kb.third', text: 'three', width: 80, height: 36 }),
+    roseButton({ action: 'kb.off', text: 'off', width: 80, height: 36, state: 'disabled' }),
+    roseButton({ action: 'kb.last', text: 'last', width: 80, height: 36 }),
+  );
+  const e = roseBrowserEngine({
+    tree, theme: JSON.parse(JSON.stringify(theme)), measure: measureText,
+  });
+  e.init();
+  e.relayout(1280, 800);
+
+  assert.equal(e.focusedAction, null, 'a fresh engine starts with no cursor');
+  assert.equal(e.focusNext(), 'kb.first', 'the first Tab lands on the first action');
+  assert.equal(e.focusedAction, 'kb.first', 'the cursor is reported back');
+  const order: string[] = [];
+  for (let i = 0; i < 8; i++) {
+    const a = e.focusNext();
+    if (a === null) break;
+    if (order[order.length - 1] === a) break;
+    order.push(a);
+  }
+  assert.deepEqual(order, ['kb.second', 'kb.field', 'kb.third', 'kb.last'],
+    'the cursor skipped the disabled control and stopped at the end');
+  assert.equal(e.focusedAction, 'kb.last', 'a Tab past the last control keeps the cursor put');
+
+  // Wrap is opt-in, so the same key can be a bounded walk or a cycle. Shift+Tab from the
+  // last control is the backward case; forward wrap is the only way back past the end …
+  assert.equal(e.focusNext(true), 'kb.third', 'Shift+Tab walks backwards');
+  assert.equal(e.focusNext(false), 'kb.last', 'a forward Tab returns to the end of the order');
+  assert.equal(e.focusNext(false, true), 'kb.first', 'forward wrap from the last control cycles to the first');
+  assert.equal(e.focusedAction, 'kb.first', 'the wrapped cursor is the reported one');
+  assert.equal(e.focusNext(true), 'kb.first', 'a backwards Tab at the first control keeps the cursor put');
+  assert.equal(e.focusNext(true, true), 'kb.last', 'backwards wrap from the first control lands on the last');
+
+  // Every focusable control shows the cursor, not just Inputs: a Tab that
+  // changes nothing on screen reads as a dropped keystroke.
+  const clean = roseBrowserEngine({
+    tree: roseColumn({ pad: 2, gap: 2 },
+      roseButton({ action: 'kb.only', text: 'only', width: 120, height: 36 }),
+    ),
+    theme: JSON.parse(JSON.stringify(theme)), measure: measureText,
+  });
+  clean.init();
+  const plain = frameHash(clean.relayout(1280, 800));
+  clean.setFocus('kb.only');
+  assert.notEqual(frameHash(clean.relayout(1280, 800)), plain,
+    'a focused Button painted no visible cursor');
+
+  // The cursor survives a theme swap and a breakpoint tree swap, exactly like the Input
+  // focus ring does: the action id is the identity, not the scene index.
+  const wide = roseColumn({}, roseButton({ action: 'kb.keep', text: 'k', width: 200, height: 40 }));
+  const narrow = roseColumn({}, roseButton({ action: 'kb.keep', text: 'k', width: 80, height: 40 }));
+  const b = roseBrowserEngine({
+    trees: [{ minWidth: 0, tree: narrow }, { minWidth: 900, tree: wide }],
+    theme: JSON.parse(JSON.stringify(theme)), measure: measureText,
+  });
+  b.init();
+  b.relayout(1000, 800);
+  b.setFocus('kb.keep');
+  b.setTheme(JSON.parse(JSON.stringify(theme)));
+  b.relayout(1000, 800);
+  assert.equal(b.focusedAction, 'kb.keep', 'theme swap dropped the keyboard cursor');
+  b.relayout(400, 800);
+  assert.equal(b.focusedAction, 'kb.keep', 'breakpoint swap dropped the keyboard cursor');
+
+  // A keyboard activation has no pointer to hit-test, so the engine has to
+  // resolve the node from the action id.
+  assert.ok(e.nodeIndex('kb.field') > 0, 'nodeIndex cannot locate an authored action');
+  assert.equal(e.nodeIndex('kb.missing'), -1, 'an unknown action resolved to a node');
 });
 
 ok('tab selection clamps across breakpoints', () => {
