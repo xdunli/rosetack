@@ -100,7 +100,7 @@ export interface RoseBrowserEngine {
   nodeRect(action: string): { x: number; y: number; w: number; h: number } | null;
   /** Deepest visible interactive node whose box contains the point; returns
    *  its action id and layout box, or null. The shells' hit-test entry. */
-  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string; tabsCount?: number } | null;
+  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string; tabsCount?: number; tabsIndex?: number } | null;
   /** Node count of the scene. */
   readonly nodeCount: number;
   /** Swap the theme and rebuild the scene (the next relayout uses it). */
@@ -446,10 +446,32 @@ class BrowserEngine implements RoseBrowserEngine {
     return next;
   }
 
-  /** Set a Tabs' active index (style.value) by action id. */
+  /** Set a Tabs' active index (style.value) by action id. Out-of-range and
+   *  disabled bands are inert: only a real enabled child can be selected. */
   select(action: string, index: number): void {
     if (!Number.isFinite(index) || index < 0) return;
-    this.tabSelections.set(action, Math.trunc(index));
+    const idx = Math.trunc(index);
+    const scene = this.scene;
+    if (scene) {
+      let tabs = -1;
+      for (let i = 0; i < scene.count; i++) {
+        if (scene.kind[i] !== W.Tabs) continue;
+        const a = scene.style[i].actionIdx;
+        if (a >= 0 && scene.strings[a] === action) { tabs = i; break; }
+      }
+      if (tabs >= 0) {
+        let child = scene.firstChild[tabs];
+        let pos = 0;
+        let target = -1;
+        while (child !== -1 && child < scene.count) {
+          if (pos === idx) { target = child; break; }
+          child = scene.nextSibling[child];
+          pos++;
+        }
+        if (target < 0 || scene.style[target]!.state === 4) return;
+      }
+    }
+    this.tabSelections.set(action, idx);
   }
 
   private findStyle(scene: RoseScene, action: string): RoseStyle | null {
@@ -545,6 +567,12 @@ class BrowserEngine implements RoseBrowserEngine {
    *  and viewport so the window never leaves the document. */
   setScroll(offset: number): void {
     if (!Number.isFinite(offset)) return;
+    // Before the first layout there is no content height to clamp against;
+    // keep the requested offset so the first relayout can apply it.
+    if (this.content <= 0 && this.height <= 0) {
+      this.scrollY = Math.max(0, offset);
+      return;
+    }
     const max = Math.max(0, Math.ceil(this.content - this.height));
     this.scrollY = Math.max(0, Math.min(offset, max));
   }
@@ -558,6 +586,8 @@ class BrowserEngine implements RoseBrowserEngine {
       const st = scene.style[i];
       if (scene.kind[i] !== W.Input || st.actionIdx < 0) continue;
       if (scene.strings[st.actionIdx] !== action) continue;
+      const pending = this.inputs.get(action);
+      if (pending !== undefined) return pending;
       return st.textIdx >= 0 ? scene.strings[st.textIdx] : '';
     }
     return '';
@@ -602,7 +632,13 @@ class BrowserEngine implements RoseBrowserEngine {
       if (scene.kind[i] === W.Switch && this.switches.has(action))
         st.active = (this.switches.get(action) === 1 ? 1 : 0) as 0 | 1;
       if (scene.kind[i] === W.Tabs && this.tabSelections.has(action)) {
-        st.value = this.tabSelections.get(action)!;
+        // A narrower breakpoint can have fewer bands: clamp the remembered index to this
+        // tree instead of leaving no band highlighted.
+        let count = 0;
+        for (let c = scene.firstChild[i]; c !== -1 && c < scene.count; c = scene.nextSibling[c]) count++;
+        st.value = count > 0
+          ? Math.min(Math.max(0, this.tabSelections.get(action)!), count - 1)
+          : 0;
         // Recolor the tab children so the selected band matches the buttons:
         // the selected child reads brand/onBrand, the rest read muted.
         const palette = this.theme!.palette;
@@ -611,9 +647,13 @@ class BrowserEngine implements RoseBrowserEngine {
         let pos = 0;
         while (child !== -1 && child < scene.count) {
           const cs = scene.style[child];
-          const on = pos === idx;
-          cs.bg = on ? palette.brand : palette.surfaceAlt;
-          cs.fg = on ? palette.onBrand : palette.onSurface;
+          // A disabled band keeps its muted palette even if an older shell
+          // asked to select it before this engine hardened select().
+          if (cs.state !== 4) {
+            const on = pos === idx;
+            cs.bg = on ? palette.brand : palette.surfaceAlt;
+            cs.fg = on ? palette.onBrand : palette.onSurface;
+          }
           child = scene.nextSibling[child];
           pos++;
         }

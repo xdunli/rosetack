@@ -180,18 +180,25 @@ function section(
   align: 'start' | 'end' = 'start', wrap = false,
 ): RoseWidget {
   const rows: RoseWidget[] = [];
+  const heights: number[] = [];
   for (let i = 0, r = 0; i < items.length; i += perRow, r += 1) {
+    const rowItems = items.slice(i, i + perRow);
+    // A single-column row has no siblings to share the authored row height:
+    // use the child's own height so narrow cards do not grow empty bands.
+    const only = rowItems.length === 1 ? rowItems[0]!.props.height : undefined;
+    const h = typeof only === 'number' ? Math.max(1, only) : rowH;
+    heights.push(h);
     rows.push(roseRow(
       {
         key: `${id}.row.${r}`,
-        width: k.innerW, height: rowH,
+        width: k.innerW, height: h,
         gap: k.s(3), dir: 'row', align, justify: 'start', wrap,
       },
-      ...items.slice(i, i + perRow),
+      ...rowItems,
     ));
   }
   const headingH = k.theme.type.title.lineHeight;
-  const cardH = 2 * k.px(4) + headingH + rows.length * (rowH + k.px(2)) + k.px(3);
+  const cardH = 2 * k.px(4) + headingH + heights.reduce((sum, h) => sum + h + k.px(2), 0) + k.px(3);
   return roseCard(
     {
       key: `${id}.card`,

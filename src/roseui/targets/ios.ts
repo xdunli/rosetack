@@ -835,6 +835,7 @@ final class RoseTackView: UIView {
         guard let ctx = UIGraphicsGetCurrentContext() else { return }
         clipDepth = 0
         ctx.saveGState()
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
         if (roseFrame.flags & 2) != 0 {
             UIColor(red: 17/255, green: 19/255, blue: 24/255, alpha: 1).setFill()
         } else {
@@ -937,18 +938,13 @@ final class RoseTackView: UIView {
                 )
             }
         case ${OP.Shadow}:
-            ctx.saveGState()
+            // Shadow is persistent state for the following shapes, cleared
+            // by Restore - not a painted rectangle with a doubled y offset.
             ctx.setShadow(
                 offset: CGSize(width: 0, height: CGFloat(op.param1)),
                 blur: CGFloat(op.param0),
                 color: cgColor(op.color)
             )
-            ctx.setFillColor(cgColor(op.color))
-            ctx.fill(CGRect(
-                x: op.x, y: op.y + CGFloat(op.param1),
-                width: op.w, height: op.h
-            ))
-            ctx.restoreGState()
         case ${OP.Gradient}:
             // param1Bits are the raw u32 bits of the end 0xAARRGGBB color.
             let start = cgColor(op.color)
@@ -979,6 +975,7 @@ final class RoseTackView: UIView {
             ctx.clip(to: r)
             clipDepth += 1
         case ${OP.Restore}:
+            ctx.setShadow(offset: .zero, blur: 0, color: nil)
             if clipDepth > 0 {
                 ctx.restoreGState()
                 clipDepth -= 1

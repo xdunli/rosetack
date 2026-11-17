@@ -30,7 +30,7 @@ import {
   type RoseViewport, type RoseDisplayList, type RoseShellOptions,
   type RoseAdaptiveFrame,
 } from '../src/roseui/index.js';
-import { roseButton, roseColumn, roseInput, roseRow, roseSpacer, roseTabs, roseText } from '../src/roseui/widgets.js';
+import { roseButton, roseCard, roseColumn, roseInput, roseRow, roseSpacer, roseTabs, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine } from '../src/roseui/browser.js';
 
@@ -298,10 +298,11 @@ ok('uneven Tabs bands hit their real ordinal and paint their own box', () => {
   assert.ok(Math.abs(underlineW - l.box[secondBand * 4 + 2]!) < 1,
     'underline width does not follow the active child box');
 
+  const disabledTree = roseColumn({}, roseTabs({
+    action: 'tabs', width: 300, height: 48, columns: 3, value: 0,
+  }, band('one', 40), band('two', 100, 'disabled'), band('three', 80)));
   const blocked = roseBrowserEngine({
-    tree: roseColumn({}, roseTabs({
-      action: 'tabs', width: 300, height: 48, columns: 3, value: 0,
-    }, band('one', 40), band('two', 100, 'disabled'), band('three', 80))),
+    tree: disabledTree,
     theme: JSON.parse(JSON.stringify(theme)),
     measure: measureText,
   });
@@ -311,6 +312,22 @@ ok('uneven Tabs bands hit their real ordinal and paint their own box', () => {
   assert.ok(disabledBox, 'probe: disabled band missing');
   assert.equal(blocked.hitTest(disabledBox.x + disabledBox.w / 2, disabledBox.y + disabledBox.h / 2), null,
     'disabled band fell through to the parent Tabs');
+  const disabledScene = buildScene(disabledTree, theme);
+  const disabledLayout = layoutScene(disabledScene, viewport, measureText);
+  assert.equal(hitTest(disabledLayout, disabledScene,
+    disabledBox.x + disabledBox.w / 2, disabledBox.y + disabledBox.h / 2), -1,
+    'core hit fell through a disabled band to the parent Tabs');
+
+  const before = frameHash(blocked.relayout(1280, 800));
+  blocked.select('tabs', 9);
+  assert.equal(frameHash(blocked.relayout(1280, 800)), before,
+    'out-of-range tab index changed the scene');
+  blocked.select('tabs', 1);
+  assert.equal(frameHash(blocked.relayout(1280, 800)), before,
+    'disabled tab was selected');
+  blocked.select('tabs', 2);
+  assert.notEqual(frameHash(blocked.relayout(1280, 800)), before,
+    'enabled tab could not be selected');
 });
 
 ok('core and browser hit-tests agree that disabled is inert', () => {
@@ -342,6 +359,28 @@ ok('core and browser hit-tests agree that disabled is inert', () => {
   assert.equal(e.hitTest(off.x, off.y), null, 'browser hit a disabled node');
   assert.equal(hitTest(lay, sc, on.x, on.y), enabled, 'core lost an enabled node');
   assert.equal(e.hitTest(on.x, on.y)?.action, 'buttons.brand.normal', 'browser lost an enabled node');
+
+  // A disabled child inside an actionable card must not leak the card's hit.
+  const cardTree = roseColumn({}, roseCard(
+    { action: 'card', width: 200, height: 100, pad: 10 },
+    roseButton({ action: 'card.btn', text: 'x', width: 80, height: 40, state: 'disabled' }),
+  ));
+  const cardEngine = roseBrowserEngine({
+    tree: cardTree,
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  cardEngine.init();
+  cardEngine.relayout(1280, 400);
+  const btnBox = cardEngine.nodeRect('card.btn');
+  assert.ok(btnBox, 'probe: lost the disabled card button');
+  assert.equal(cardEngine.hitTest(btnBox.x + btnBox.w / 2, btnBox.y + btnBox.h / 2), null,
+    'browser leaked an actionable card behind a disabled child');
+  const cardScene = buildScene(cardTree, theme);
+  const cardLayout = layoutScene(cardScene, viewport, measureText);
+  assert.equal(hitTest(cardLayout, cardScene,
+    btnBox.x + btnBox.w / 2, btnBox.y + btnBox.h / 2), -1,
+    'core leaked an actionable card behind a disabled child');
 });
 
 ok('gallery labels fit their painted boxes at every breakpoint', () => {
@@ -741,6 +780,34 @@ ok('shells route widget types by kind, not action text', () => {
     'android: tab drag still selects by the child action');
 });
 
+ok('native painters follow circle and shadow contracts', () => {
+  const read = (name: string): string => fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', `${name}.ts`), 'utf8');
+  const mac = read('mac');
+  assert.ok(mac.includes('let r = min(w, h) / 2'), 'mac still paints circles as ellipses');
+  assert.ok(mac.includes('ovalIn: disc'), 'mac circle lost its centered disc');
+  const ios = read('ios');
+  assert.ok(ios.includes('Shadow is persistent state'), 'iOS shadow lost its state model');
+  assert.ok(!ios.includes('x: op.x, y: op.y + CGFloat(op.param1)'),
+    'iOS shadow still paints a doubled-offset rectangle');
+  assert.ok(ios.includes('ctx.setShadow(offset: .zero, blur: 0, color: nil)'),
+    'iOS shadow does not clear on Restore');
+});
+
+ok('mac paints text from the ink top, not a phantom baseline', () => {
+  const files = emitShell('mac', {
+    ...shellOpts,
+    engineIife: 'globalThis.rosetackEngine = {};',
+    sceneTrees: [{ minWidth: 390, tree: showcaseScene(theme, 390) }],
+    theme,
+  }).files;
+  const swift = Object.values(files).join('\n');
+  assert.ok(swift.includes('let textTop = y + (h - fontSize * 0.927) / 2'),
+    'mac text placement lost the centered ink top');
+  assert.ok(!swift.includes('blockTop + fontSize * 0.927'),
+    'mac text is shifted down by a baseline offset again');
+});
+
 ok('every live shell selects Tabs by the real child ordinal', () => {
   for (const name of ['web', 'mac', 'ios', 'android', 'harmony', 'harmony-pc', 'weapp', 'qq', 'alipay']) {
     const src = Object.values(emitShell(name as never, {
@@ -954,6 +1021,83 @@ ok('showcase covers all 28 widgets, 5 states and 16 palette slots', () => {
   }
   assert.equal(new Set(narrowHashes.values()).size, widths.length,
     'every breakpoint must compile to a distinct frame');
+});
+
+ok('tab selection clamps across breakpoints', () => {
+  const band = (n: string): ReturnType<typeof roseButton> =>
+    roseButton({ action: `nav.${n}`, text: n, width: 40, height: 36 });
+  const wideTree = roseColumn({}, roseTabs(
+    { action: 'nav', width: 300, height: 48, columns: 5, value: 0 },
+    band('one'), band('two'), band('three'), band('four'), band('five'),
+  ));
+  const narrowTree = roseColumn({}, roseTabs(
+    { action: 'nav', width: 300, height: 48, columns: 3, value: 0 },
+    band('one'), band('two'), band('three'),
+  ));
+  const e = roseBrowserEngine({
+    trees: [
+      { minWidth: 0, tree: narrowTree },
+      { minWidth: 900, tree: wideTree },
+    ],
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1000, 800);
+  e.select('nav', 4);
+  e.relayout(1000, 800);
+  e.relayout(600, 800);
+  const r3 = e.nodeRect('nav.three');
+  assert.ok(r3, 'probe: third band missing after the narrow relayout');
+  const frame = decodeFrame(e.relayout(600, 800));
+  let underlined = false;
+  for (let i = 0; i < frame.count; i++) {
+    if (frame.op[i] !== OP.Rect || frame.rect[i * 4 + 3]! > 4) continue;
+    if (Math.abs(frame.rect[i * 4]! - r3.x) < 1 &&
+        Math.abs(frame.rect[i * 4 + 2]! - r3.w) < 1) underlined = true;
+  }
+  assert.ok(underlined, 'narrow relayout did not clamp the tab selection');
+});
+
+ok('input text and scroll survive pending and early calls', () => {
+  const tree = roseColumn({}, roseInput({ action: 'name', text: 'Authored', width: 200, height: 36 }));
+  const e = roseBrowserEngine({
+    tree,
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(800, 400);
+  e.setText('name', 'abc');
+  assert.equal(e.nodeText('name'), 'abc', 'nodeText ignored a pending setText');
+
+  const tall = roseColumn({}, roseText({ text: 'tall', height: 2000 }));
+  const s = roseBrowserEngine({
+    tree: tall,
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  s.init();
+  s.setScroll(500);
+  s.relayout(800, 400);
+  assert.ok(s.currentScrollY >= 500, 'setScroll before the first layout was dropped');
+});
+
+ok('narrow showcase rows fit their children instead of reserving empty bands', () => {
+  const root = showcaseScene(theme, 390);
+  const rows: Array<{ height: number; childHeight: number }> = [];
+  walk(root, (node) => {
+    const key = String(node.props.key ?? '');
+    if (!key.startsWith('typography.row.')) return;
+    const child = node.children[0];
+    if (!child || typeof child.props.height !== 'number') return;
+    rows.push({ height: Number(node.props.height), childHeight: child.props.height });
+  });
+  assert.ok(rows.length >= 6, 'probe: narrow typography rows missing');
+  for (const row of rows) {
+    assert.equal(row.height, row.childHeight,
+      'single-column row reserved space beyond its child');
+  }
 });
 
 ok('state and variant produce distinct pixels', () => {

@@ -678,15 +678,11 @@ final class RoseView: NSView {
                 NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
             case 3:
                 let fontSize = max(1, op.param0 * sy)
-                // Flipped view: NSString.draw renders DOWNWARD from the
-                // point. Center the line block (fs * 1.25) inside the box
-                // and put the baseline at blockTop + ascent (fs * 0.8),
-                // which keeps every glyph inside the op's clip rect.
-                let lineHeight = fontSize * 1.25
-                let blockTop = y + (h - lineHeight) / 2
-                // Roboto's real ascent is ~0.927em; 0.8 put glyph tops
-                // above the clip (half-drawn text).
-                let baseline = blockTop + fontSize * 0.927
+                // Flipped view: draw(at:) puts the TOP of the ink band at
+                // the point, not the baseline. Center the ~0.927em ink band
+                // in the op box; adding an ascent here pushed every line
+                // down into the next row.
+                let textTop = y + (h - fontSize * 0.927) / 2
                 let attributes: [NSAttributedString.Key: Any] = [
                     .font: font(fontSize, op.param1),
                     .foregroundColor: color(op.color),
@@ -696,12 +692,17 @@ final class RoseView: NSView {
                 NSShadow().set()
                 NSGraphicsContext.saveGraphicsState()
                 NSString(string: frame.string(op.text)).draw(
-                    at: NSPoint(x: x, y: baseline), withAttributes: attributes)
+                    at: NSPoint(x: x, y: textTop), withAttributes: attributes)
                 NSGraphicsContext.restoreGraphicsState()
             case 4:
+                // A Circle op is a diameter box: the painted disc is centered
+                // with radius min(w,h)/2, not an ellipse filling the box.
+                let r = min(w, h) / 2
+                let disc = NSRect(x: x + (w - 2 * r) / 2, y: y + (h - 2 * r) / 2,
+                                  width: 2 * r, height: 2 * r)
                 applyShadow()
                 color(op.color).setFill()
-                NSBezierPath(ovalIn: rect).fill()
+                NSBezierPath(ovalIn: disc).fill()
             case 5:
                 let pen = NSBezierPath()
                 pen.move(to: NSPoint(x: x, y: y))
