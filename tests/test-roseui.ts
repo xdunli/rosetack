@@ -161,6 +161,94 @@ ok('a disabled control paints but never hit-tests', () => {
     'buttons.brand.normal', 'enabled sibling stopped being hittable');
 });
 
+ok('a long typed value is clipped to its field', () => {
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(showcaseScene(theme, 1280))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1280, 8000);
+  const typed = 'a value far longer than the field is wide '.repeat(3);
+  e.setText('inputs.name.field', typed);
+  const dl = decodeDisplayList(e.relayout(1280, 8000));
+  let textAt = -1;
+  for (let i = 0; i < dl.count; i++) {
+    if (opName(dl.op[i]!) === 'Text' && dl.strings[dl.text[i]!] === typed) { textAt = i; break; }
+  }
+  assert.ok(textAt > 0, 'probe: typed value was not painted');
+  const node = dl.node[textAt]!;
+  // The glyphs are scissored to the content box; the border and focus ring
+  // stay outside the scissors.
+  assert.equal(opName(dl.op[textAt - 1]!), 'Clip', 'typed text is not clipped');
+  assert.equal(dl.node[textAt - 1]!, node, 'clip belongs to another node');
+  assert.equal(opName(dl.op[textAt + 1]!), 'Restore', 'clip is never closed');
+  assert.ok(dl.rect[(textAt - 1) * 4 + 2]! > 0, 'clip box is empty');
+});
+
+ok('a hit reports the authored Tabs band count', () => {
+  const tree = JSON.parse(JSON.stringify(showcaseScene(theme, 1280)));
+  const findTabs = (w: { props: { action?: string }; children?: unknown[] }): { props: { columns?: number } } | null => {
+    if (w.props.action === 'inputs.tabs.bar') return w as { props: { columns?: number } };
+    for (const c of (w.children ?? []) as typeof w[]) {
+      const f = findTabs(c);
+      if (f) return f;
+    }
+    return null;
+  };
+  const tabs = findTabs(tree);
+  assert.ok(tabs, 'probe: showcase lost its Tabs');
+  tabs.props.columns = 2;
+  const e = roseBrowserEngine({
+    tree,
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1280, 8000);
+  e.setScroll(1900);
+  e.relayout(1280, 8000);
+  const band = e.nodeRect('inputs.tabs.Two');
+  assert.ok(band, 'probe: no second band');
+  const hit = e.hitTest(band.x + 4, band.y + 4);
+  assert.ok(hit, 'probe: band did not hit');
+  assert.equal(hit.tabsAction, 'inputs.tabs.bar', 'hit lost the parent action');
+  assert.equal(hit.tabsCount, 2, 'hit kept the showcase default instead of the authored count');
+});
+
+ok('Tabs without columns derive bands from their children', () => {
+  const tree = JSON.parse(JSON.stringify(showcaseScene(theme, 1280)));
+  const findTabs = (w: { props: { action?: string; columns?: number }; children?: unknown[] }): typeof w | null => {
+    if (w.props.action === 'inputs.tabs.bar') return w;
+    for (const c of (w.children ?? []) as typeof w[]) {
+      const f = findTabs(c);
+      if (f) return f;
+    }
+    return null;
+  };
+  const tabs = findTabs(tree);
+  assert.ok(tabs, 'probe: showcase lost its Tabs');
+  delete tabs.props.columns;
+  const sc = buildScene(tree, theme);
+  let idx = -1;
+  for (let i = 0; i < sc.count; i++) {
+    const a = sc.style[i].actionIdx;
+    if (a >= 0 && sc.strings[a] === 'inputs.tabs.bar') idx = i;
+  }
+  assert.ok(idx >= 0, 'probe: no Tabs node in the scene');
+  assert.equal(sc.style[idx]!.columns, tabs.children!.length,
+    'omitted columns did not fall back to the authored children');
+  const l = layoutScene(sc, { ...viewport, height: 8000 }, measureText);
+  const dl = paintScene(sc, l, theme);
+  let indicator = 0;
+  for (let i = 0; i < dl.count; i++) {
+    if (dl.node[i] !== idx || dl.op[i] !== OP.Rect || dl.rect[i * 4 + 3]! > 4) continue;
+    indicator = dl.rect[i * 4 + 2]!;
+  }
+  assert.ok(Math.abs(indicator - l.box[idx * 4 + 2]! / tabs.children!.length) < 1,
+    'painted band width does not follow the derived count');
+});
+
 ok('layout is a finite single pass with the viewport as root', () => {
   const l = frame.layout;
   assert.equal(l.count, frame.scene.count);
@@ -525,6 +613,21 @@ ok('native shells select tabs by the parent Tabs action', () => {
   }).files).join('\n');
   assert.ok(harmony.includes('tabsAction'), 'HarmonyOS shell lost the parent Tabs action');
   assert.ok(/roseuiSelect\(tabsAction/.test(harmony), 'HarmonyOS shell selects tabs by the child action');
+});
+
+ok('shells route widget types by kind, not action text', () => {
+  const liveShells = ['web', 'mac', 'ios', 'android', 'harmony', 'weapp', 'qq', 'alipay'];
+  for (const name of liveShells) {
+    const src = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'roseui', 'targets', `${name}.ts`), 'utf8');
+    assert.ok(!/indexOf\(['"]slider['"]\)|contains\(["']slider["']\)/.test(src),
+      `${name}: slider type guessed from action text`);
+    assert.ok(/kind/.test(src), `${name}: no widget-kind routing at all`);
+  }
+  const android = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'android.ts'), 'utf8');
+  assert.ok(!/pendingTapAction!!\.contains\("tabs"\)/.test(android),
+    'android: tab drag still selects by the child action');
 });
 
 ok('every shell honors the dark-theme frame flag', () => {

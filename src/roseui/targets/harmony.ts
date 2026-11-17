@@ -526,8 +526,11 @@ ${live ? `  // Live relayout: the host relayouts at the exact viewport size and 
   private dragAction: string | null = null;
   /** The live tap-to-drag decision: a hit on a Slider arms the drag. */
   onTouchStartLive(x: number, y: number): void {
-    const hit = roseHit(this.frame, x, y);
-    if (hit.found && hit.action.indexOf('slider') >= 0) {
+    // The frame carries painted text, not widget types: only the engine can
+    // say whether this is a Slider (W.Slider = 19).
+    const hit = typeof globalThis.roseuiHitTest === 'function'
+      ? globalThis.roseuiHitTest(x, y) : null;
+    if (hit && hit.kind === 19) {
       this.dragAction = hit.action;
       if (this.onEngineDrag !== null) this.onEngineDrag(hit.action, x, y);
     }
@@ -779,7 +782,7 @@ struct Index {
         }
       }
       if (tabsAction !== null) {
-        const bandCount = 3;
+        const bandCount = hit.tabsCount ?? 3;
         const rect = (typeof globalThis.roseuiNodeRect === 'function')
           ? globalThis.roseuiNodeRect(tabsAction) : null;
         if (rect && rect.w > 0 && typeof globalThis.roseuiSelect === 'function') {

@@ -250,6 +250,11 @@ export function buildScene(root: RoseWidget, theme: RoseTheme): RoseScene {
     const scrollable = node.kind === W.List || node.kind === W.Scaffold;
     flags[i] = (hasAction ? 1 : 0) | (scrollable ? 2 : 0);
     style[i] = resolveStyle(node.kind, node.props, theme, intern, accents[parent[i]!] ?? false);
+    // A Tabs' authored children ARE the bands; don't paint one band just
+    // because columns was omitted. An explicit columns still wins.
+    if (node.kind === W.Tabs && node.props.columns === undefined) {
+      style[i].columns = node.children.length;
+    }
     // Re-derive for children: same expression resolveStyle used.
     const bg0 = style[i].bg;
     const pal = theme.palette;

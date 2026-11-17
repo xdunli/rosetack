@@ -86,18 +86,19 @@ function buildWebMock() {
     set src(v) { this._s = v; if (this.onerror) this.onerror(); else if (this.onload) this.onload(); }
     get src() { return this._s; }
   }
+  const hiddenInput = {
+    style: {}, value: '',
+    setAttribute: () => {},
+    focus: () => { calls.push('hiddenInput.focus'); },
+    blur: () => { calls.push('hiddenInput.blur'); },
+    addEventListener(name, fn) { (this.ev ??= {})[name] = fn; },
+  };
   const sandbox = {
     document: {
       getElementById: (id) => id === 'rose' ? canvas : id === 'rose-status' ? status : null,
       // The shell creates a hidden <input> for text-field focus; a stub with
       // the surface the shell touches (style, focus, value) is enough.
-      createElement: () => ({
-        style: {}, value: '',
-        setAttribute: () => {},
-        focus: () => { calls.push('hiddenInput.focus'); },
-        blur: () => { calls.push('hiddenInput.blur'); },
-        addEventListener: () => {},
-      }),
+      createElement: () => hiddenInput,
       body: { appendChild: () => {} },
     },
     window,
@@ -109,7 +110,7 @@ function buildWebMock() {
     crypto: { subtle: { digest: () => Promise.resolve(new ArrayBuffer(32)) } },
     __seenOps: {},
   };
-  return { sandbox, window, handlers, calls, canvasEvents };
+  return { sandbox, window, handlers, calls, canvasEvents, hiddenInput };
 }
 
 function verifyWeb(tmp, gt, breakpoints) {
@@ -180,7 +181,7 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
     'var roseui = globalThis.roseui || null;\n';
   const source = emb + '\n' + rz + probe;
 
-  const { sandbox, window, handlers, calls, canvasEvents } = buildWebMock();
+  const { sandbox, window, handlers, calls, canvasEvents, hiddenInput } = buildWebMock();
   vm.createContext(sandbox);
   vm.runInContext(source, sandbox, { timeout: 10_000 });
 
@@ -221,6 +222,36 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
       }
       assert.ok(seen.includes('toggle:buttons.brand.normal'),
         `web: click did not reach the engine with the action id (${seen.join(', ')})`);
+    });
+
+    ok('web: fields and sliders route by widget kind, not action text', () => {
+      const prev = sandbox.roseui;
+      const seen = [];
+      try {
+        sandbox.roseui = {
+          relayout: () => new Uint8Array(0),
+          hitTest: () => ({ node: 7, action: 'username', kind: 17, x: 0, y: 0, w: 100, h: 20 }),
+          nodeRect: () => ({ x: 0, y: 0, w: 100, h: 20 }),
+          nodeText: () => 'Ada',
+          toggle: () => {}, select: () => {},
+          setValue: (a, r) => { seen.push('setValue:' + a + ':' + r); },
+          setText: (a, t) => { seen.push('setText:' + a + ':' + t); },
+          setPressed: () => {},
+        };
+        hiddenInput.value = '';
+        for (const h of (canvasEvents.pointerdown || [])) h({ offsetX: 10, offsetY: 10 });
+        assert.equal(hiddenInput.value, 'Ada', 'web: kind-17 field lost focus');
+        hiddenInput.value = 'Ada!';
+        hiddenInput.ev?.input();
+        assert.ok(seen.includes('setText:username:Ada!'), 'web: typing did not reach the field');
+
+        sandbox.roseui.hitTest = () => ({ node: 9, action: 'gain', kind: 19, x: 0, y: 0, w: 100, h: 20 });
+        for (const h of (canvasEvents.pointerdown || [])) h({ offsetX: 50, offsetY: 10 });
+        assert.ok(seen.some((s) => s.startsWith('setValue:gain:')),
+          `web: kind-19 slider was not dragged (${seen.join(', ')})`);
+      } finally {
+        sandbox.roseui = prev;
+      }
     });
 
     ok('web: decodeFrame + runtime frame agree with the TS ground truth', () => {
@@ -271,6 +302,31 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
       ok('web: live-relayout engine loads with breakpoint trees', () => {
         assert.equal(typeof ui.relayout, 'function', 'web: engine has no relayout');
         assert.ok(ui.nodeCount > 100, 'web: engine scene is empty');
+      });
+      ok('web: focusing a field keeps its current text', () => {
+        const prevFacade = sandbox.roseui;
+        const original = ui.nodeText('inputs.name.field');
+        sandbox.roseui = ui;
+        try {
+          ui.relayout(1280, 800);
+          ui.setScroll(1700);
+          ui.relayout(1280, 800);
+          const rect = ui.nodeRect('inputs.name.field');
+          assert.ok(rect, 'web: showcase lost its input field');
+          for (const h of (canvasEvents.pointerdown || [])) h({ offsetX: rect.x + 4, offsetY: rect.y + 4 });
+          const current = ui.nodeText('inputs.name.field');
+          assert.ok(current.length > 0, 'web: probe field has no text');
+          assert.equal(hiddenInput.value, current, 'web: focus cleared the field value');
+          hiddenInput.value += '!';
+          hiddenInput.ev?.input();
+          assert.equal(ui.nodeText('inputs.name.field'), current + '!',
+            'web: typing replaced the field value instead of appending');
+        } finally {
+          ui.setText('inputs.name.field', original);
+          sandbox.roseui = prevFacade;
+          ui.setScroll(0);
+          ui.relayout(1280, 800);
+        }
       });
       ok('web: repeated init keeps one resize listener and live frame', () => {
         const listeners = globalThis.__listeners.resize || [];

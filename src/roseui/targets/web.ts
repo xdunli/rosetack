@@ -364,7 +364,7 @@ function hitTest(px, py) {
   // text, so the local op scan below is a fallback for prebuilt frames.
   if (roseui && typeof roseui.hitTest === 'function') {
     const hit = roseui.hitTest(x, y);
-    if (hit) return { node: hit.node, action: hit.action, text: '', tabsAction: hit.tabsAction };
+    if (hit) return { node: hit.node, action: hit.action, text: '', kind: hit.kind, tabsAction: hit.tabsAction, tabsCount: hit.tabsCount };
     return null;
   }
   for (let i = frame.ops.length - 1; i >= 0; i--) {
@@ -478,7 +478,8 @@ canvas.addEventListener('pointerdown', function (event) {
       // A Slider is the only control whose knob fills the full node width at
       // its vertical centre; dragging starts when the tap is inside its band.
       if (rect && event.offsetY / scaleY >= rect.y && event.offsetY / scaleY <= rect.y + rect.h
-          && hit.action.indexOf('slider') >= 0) {
+          // W.Slider = 19; the action id is authored text, not a type tag.
+          && hit.kind === 19) {
         draggingSlider = hit.action;
         const ratio = Math.max(0, Math.min(1, (event.offsetX / scaleX - rect.x) / Math.max(1, rect.w)));
         roseui.setValue(draggingSlider, ratio);
@@ -493,8 +494,9 @@ canvas.addEventListener('pointerdown', function (event) {
       const tabsAction = hit.tabsAction;
       if (tabsAction) {
         const rect = typeof roseui.nodeRect === 'function' ? roseui.nodeRect(tabsAction) : null;
+        const count = hit.tabsCount ?? 3;
         const idx = rect && rect.w > 0
-          ? Math.max(0, Math.min(2, Math.floor((event.offsetX / scaleX - rect.x) / (rect.w / 3))))
+          ? Math.max(0, Math.min(count - 1, Math.floor((event.offsetX / scaleX - rect.x) / (rect.w / count))))
           : 0;
         roseui.select(tabsAction, idx);
       } else {
@@ -506,10 +508,15 @@ canvas.addEventListener('pointerdown', function (event) {
     // A text field takes focus (the hidden input drives typing); the rest
     // get the momentary pressed tint.
     if (focusedField && focusedField !== hit.action) blurField();
-    if (hit.action && hit.action.indexOf('field') >= 0
+    // W.Input = 17: route by widget kind, not by a substring of the action.
+    if (hit.kind === 17 && hit.action
         && typeof roseui.setText === 'function') {
       const rect = typeof roseui.nodeRect === 'function' ? roseui.nodeRect(hit.action) : null;
-      focusField(hit.action, '');
+      // Seed the hidden native input with what the engine already shows;
+      // clearing it would make the first keystroke erase the field's value.
+      const currentText = typeof roseui.nodeText === 'function'
+        ? roseui.nodeText(hit.action) : '';
+      focusField(hit.action, currentText);
       if (rect) {
         hiddenInput.style.left = Math.round(rect.x * scaleX) + 'px';
         hiddenInput.style.top = Math.round(rect.y * scaleY) + 'px';

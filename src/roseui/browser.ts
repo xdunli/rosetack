@@ -100,7 +100,7 @@ export interface RoseBrowserEngine {
   nodeRect(action: string): { x: number; y: number; w: number; h: number } | null;
   /** Deepest visible interactive node whose box contains the point; returns
    *  its action id and layout box, or null. The shells' hit-test entry. */
-  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string } | null;
+  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string; tabsCount?: number } | null;
   /** Node count of the scene. */
   readonly nodeCount: number;
   /** Swap the theme and rebuild the scene (the next relayout uses it). */
@@ -483,7 +483,7 @@ class BrowserEngine implements RoseBrowserEngine {
   /** Deepest visible interactive node containing the point (the shells'
    *  hit-test). Scene indices are preorder, so a reverse scan hits the
    *  topmost node first - the same rule the frame hit-tests use. */
-  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string } | null {
+  hitTest(x: number, y: number): { node: number; action: string; kind: number; x: number; y: number; w: number; h: number; tabsAction?: string; tabsCount?: number } | null {
     const scene = this.scene;
     const layout = this.lastLayout;
     if (!scene || !layout || layout.count === 0) return null;
@@ -501,15 +501,17 @@ class BrowserEngine implements RoseBrowserEngine {
         // A Tabs child (a button) is not the Tabs: select() needs the PARENT
         // action id, so report it alongside the child's own action.
         let tabsAction: string | undefined;
+        let tabsCount: number | undefined;
         for (let p = scene.parent[i]!; p >= 0; p = scene.parent[p]!) {
           const ps = scene.style[p]!;
           if (scene.kind[p] === W.Tabs && ps.actionIdx >= 0) {
             tabsAction = scene.strings[ps.actionIdx];
+            tabsCount = Math.max(1, ps.columns | 0);
             break;
           }
         }
         const hit = { node: i, action: scene.strings[st.actionIdx], kind: scene.kind[i], x: bx, y: by, w: bw, h: bh };
-        return tabsAction === undefined ? hit : { ...hit, tabsAction };
+        return tabsAction === undefined ? hit : { ...hit, tabsAction, tabsCount };
       }
     }
     return null;

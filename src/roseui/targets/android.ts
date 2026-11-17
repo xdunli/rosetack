@@ -132,6 +132,7 @@ const LIVE_VIEW_FIELDS = String.raw`
     // The parent Tabs action when the tap landed on a tab band, plus the
     // logical x the band index is computed from.
     private var pendingTabsAction: String? = null
+    private var pendingTabsCount: Float = 3f
     private var pendingTapX: Float = 0f
     // Scroll gesture state: finger travel accumulates into document offsets.
     private var lastY: Float = 0f
@@ -176,8 +177,9 @@ const LIVE_VIEW_FIELDS = String.raw`
             if (host != null) {
                 host.nodeRect(tabs) { rect ->
                     val base = rect ?: RoseRect(0f, 0f, 0f, 0f)
-                    val band = if (base.w > 0f) base.w / 3f else 0f
-                    val idx = if (band > 0f) ((pendingTapX - base.x) / band).toInt().coerceIn(0, 2) else 0
+                    val count = tabs?.let { pendingTabsCount } ?: 3
+                    val band = if (base.w > 0f) base.w / count else 0f
+                    val idx = if (band > 0f) ((pendingTapX - base.x) / band).toInt().coerceIn(0, count - 1) else 0
                     host.select(tabs, idx) {
                         relayoutLive()
                     }
@@ -289,8 +291,10 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                     val action = hit.action
                     pendingTapAction = action
                     pendingTabsAction = hit.tabsAction
+                    pendingTabsCount = hit.tabsCount.toFloat().coerceAtLeast(1f)
                     pendingTapX = downX
-                    if (action.contains("slider")) {
+                    // W.Slider = 19; the action id is authored text, not a type tag.
+                    if (hit.kind.toInt() == 19) {
                         draggingSlider = action
                         host.nodeRect(action) { rect ->
                             if (rect != null && rect.w > 0f) {
@@ -324,15 +328,15 @@ const LIVE_TOUCH = String.raw`    // MARK: live interaction - tap = switch flip 
                 } else if (host != null) {
                     // A tab drag keeps selecting the band under the finger
                     // (same semantics as the web pointerdown path).
-                    val tabDrag = draggingSlider == null && pendingTapAction != null &&
-                        pendingTapAction!!.contains("tabs")
+                    val tabDrag = draggingSlider == null && pendingTabsAction != null
                     if (tabDrag) {
-                        host.nodeRect(pendingTapAction!!) { rect ->
+                        host.nodeRect(pendingTabsAction!!) { rect ->
                             if (rect != null && rect.w > 0f) {
-                                val bandWidth = rect.w / 3f
+                                val count = pendingTabsCount
+                                val bandWidth = rect.w / count
                                 val idx = ((event.x / DENSITY - rect.x) / bandWidth)
-                                    .toInt().coerceAtLeast(0)
-                                host.select(pendingTapAction!!, idx)
+                                    .toInt().coerceIn(0, count - 1)
+                                host.select(pendingTabsAction!!, idx)
                                 relayoutLive()
                             }
                         }
@@ -1348,7 +1352,9 @@ ${themeKt}
                 obj.getDouble("y").toFloat(),
                 obj.getDouble("w").toFloat(),
                 obj.getDouble("h").toFloat(),
-                if (obj.has("tabsAction")) obj.optString("tabsAction", null) else null
+                if (obj.has("tabsAction")) obj.optString("tabsAction", null) else null,
+                if (obj.has("kind")) obj.getDouble("kind") else 0.0,
+                if (obj.has("tabsCount")) obj.getDouble("tabsCount") else 3.0
             )
         } catch (e: JSONException) {
             null
@@ -1378,7 +1384,11 @@ data class RoseHit(
     val w: Float,
     val h: Float,
     /** The parent Tabs action when the hit landed on a tab band. */
-    val tabsAction: String? = null
+    val tabsAction: String? = null,
+    /** Scene widget kind (19 = Slider). */
+    val kind: Double = 0.0,
+    /** Number of bands on the parent Tabs (from the authored columns). */
+    val tabsCount: Double = 3.0
 )
 
 /** One engine nodeRect answer: the layout box in logical px. */

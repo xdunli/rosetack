@@ -447,13 +447,13 @@ final class RoseView: NSView {
     }
 
     /// The hit under the window point: action id, widget kind and node box.
-    private func hit(in windowPoint: NSPoint) -> (action: String, kind: Double, rect: NSRect, tabsAction: String?)? {
+    private func hit(in windowPoint: NSPoint) -> (action: String, kind: Double, rect: NSRect, tabsAction: String?, tabsCount: Double?)? {
         guard let engine = engine else { return nil }
         let local = convert(windowPoint, from: nil)
         let logical = NSPoint(x: local.x / pxPerPoint().x, y: local.y / pxPerPoint().y)
         guard let hit = engine.hitTest(logical.x, logical.y) else { return nil }
         return (hit.action, hit.kind, NSRect(x: hit.x, y: hit.y, width: hit.w, height: hit.h),
-                hit.tabsAction)
+                hit.tabsAction, hit.tabsCount)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -472,7 +472,7 @@ final class RoseView: NSView {
                 relayoutLive()
                 return
             }
-            if action.contains("slider"), let rect = engine.nodeRect(action) {
+            if Int(hitResult.kind) == 19, let rect = engine.nodeRect(action) {
                 draggingSlider = action
                 let local = convert(event.locationInWindow, from: nil)
                 let logicalX = local.x / pxPerPoint().x
@@ -485,11 +485,12 @@ final class RoseView: NSView {
             if let tabsAction = hitResult.tabsAction {
                 // The tapped band index: the PARENT Tabs box spans all bands.
                 let tabsRect = engine.nodeRect(tabsAction) ?? hitResult.rect
-                let bandWidth = max(1, tabsRect.width / 3)
+                let count = Int(hitResult.tabsCount ?? 3)
+                let bandWidth = max(1, tabsRect.width / Double(max(1, count)))
                 let local = convert(event.locationInWindow, from: nil)
                 let logicalX = local.x / pxPerPoint().x
                 let rel = logicalX - tabsRect.minX
-                let idx = max(0, min(2, Int(floor(rel / bandWidth))))
+                let idx = max(0, min(count - 1, Int(floor(rel / bandWidth))))
                 engine.select(tabsAction, Double(idx))
             } else {
                 engine.toggle(action)
@@ -1149,7 +1150,7 @@ final class RoseEngine {
     /// Deepest visible interactive node containing the logical point.
     /// kind is the scene's widget kind (17 = Input), so the view can route
     /// a hit to the right interaction without hardcoding action names.
-    func hitTest(_ x: Double, _ y: Double) -> (action: String, kind: Double, x: Double, y: Double, w: Double, h: Double, tabsAction: String?)? {
+    func hitTest(_ x: Double, _ y: Double) -> (action: String, kind: Double, x: Double, y: Double, w: Double, h: Double, tabsAction: String?, tabsCount: Double?)? {
         let fn = context.objectForKeyedSubscript("roseuiHitTest")
         if fn == nil || !fn!.isObject { return nil }
         let obj = fn!.call(withArguments: [x, y])
@@ -1166,7 +1167,9 @@ final class RoseEngine {
         // A Tabs band is a child button: select() needs the PARENT Tabs action.
         let tabs = obj!.objectForKeyedSubscript("tabsAction")
         let tabsText = tabs == nil ? nil : tabs!.toString()
-        return (actionText!, kind!.toDouble(), hx!.toDouble(), hy!.toDouble(), hw!.toDouble(), hh!.toDouble(), tabsText)
+        let count = obj!.objectForKeyedSubscript("tabsCount")
+        let tabsCount = count == nil ? nil : count!.toDouble()
+        return (actionText!, kind!.toDouble(), hx!.toDouble(), hy!.toDouble(), hw!.toDouble(), hh!.toDouble(), tabsText, tabsCount)
     }
 
     /// Replace an Input's text by action id (the engine re-measures it).

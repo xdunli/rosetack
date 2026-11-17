@@ -402,7 +402,7 @@ function roseLiveHit(frame, px, py, scaleX, scaleY) {
   if (typeof globalThis.roseuiHitTest === 'function') {
     var live = globalThis.roseuiHitTest(px / scaleX, py / scaleY);
     if (live) {
-      return { node: live.node, action: live.action, text: '', tabsAction: live.tabsAction };
+      return { node: live.node, action: live.action, text: '', kind: live.kind, tabsAction: live.tabsAction, tabsCount: live.tabsCount };
     }
     return null;
   }
@@ -596,7 +596,7 @@ Page({
     var px = (touch.clientX || 0) - this.canvasRect.left;
     var py = (touch.clientY || 0) - this.canvasRect.top;
     var hit = rosePaint.roseLiveHit(this.frame, px, py, this.env.scaleX, this.env.scaleY);
-    if (hit && hit.action.indexOf('slider') >= 0 && typeof globalThis.roseuiNodeRect === 'function') {
+    if (hit && hit.kind === 19 && typeof globalThis.roseuiNodeRect === 'function') {
       var rect = globalThis.roseuiNodeRect(hit.action);
       if (rect && rect.w > 0) {
         this.dragSlider = { action: hit.action, rect: rect };
@@ -653,7 +653,7 @@ Page({
           if (typeof globalThis.roseuiNodeRect === 'function') {
             rect = globalThis.roseuiNodeRect(tabsAction);
           }
-          var bandCount = 3;
+          var bandCount = hit.tabsCount ?? 3;
           var idx = 0;
           if (rect && rect.w > 0) {
             var relX = px / this.env.scaleX - rect.x;

@@ -383,7 +383,7 @@ export function roseLiveHit(frame, px, py, scaleX, scaleY) {
   if (typeof globalThis.roseuiHitTest === 'function') {
     const live = globalThis.roseuiHitTest(px / scaleX, py / scaleY);
     if (live) {
-      return { node: live.node, action: live.action, text: '', tabsAction: live.tabsAction };
+      return { node: live.node, action: live.action, text: '', kind: live.kind, tabsAction: live.tabsAction, tabsCount: live.tabsCount };
     }
     return null;
   }
@@ -550,7 +550,7 @@ Page({
     const px = (touch.clientX || 0) - this.canvasRect.left;
     const py = (touch.clientY || 0) - this.canvasRect.top;
     const hit = roseLiveHit(this.frame, px, py, this.env.scaleX, this.env.scaleY);
-    if (hit && hit.action.indexOf('slider') >= 0 && typeof globalThis.roseuiNodeRect === 'function') {
+    if (hit && hit.kind === 19 && typeof globalThis.roseuiNodeRect === 'function') {
       const rect = globalThis.roseuiNodeRect(hit.action);
       if (rect && rect.w > 0) {
         this.dragSlider = { action: hit.action, rect: rect };
@@ -607,7 +607,7 @@ Page({
           if (typeof globalThis.roseuiNodeRect === 'function') {
             rect = globalThis.roseuiNodeRect(tabsAction);
           }
-          const bandCount = 3;
+          const bandCount = hit.tabsCount ?? 3;
           let idx = 0;
           if (rect && rect.w > 0) {
             const relX = px / this.env.scaleX - rect.x;

@@ -154,7 +154,12 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
       // full box would put it straight through the bars.
       const chartLabel = kind === W.Chart
         ? Math.min(th * 0.3, s.lineHeight + 6) : th;
+      // A field's typed value can outgrow its box. Scissor the glyphs only:
+      // the border and the focus ring sit on (and just outside) the box.
+      const clipText = kind === W.Input;
+      if (clipText) emit(OP.Clip, i, tx, ty, tw, chartLabel, 0, 0, 0, NO_STRING);
       emit(OP.Text, i, tx, ty, tw, chartLabel, fg, s.fontSize, s.fontWeight, ti);
+      if (clipText) emit(OP.Restore, i, 0, 0, 0, 0, 0, 0, 0, NO_STRING);
     }
 
     // Kind-specific accents.
