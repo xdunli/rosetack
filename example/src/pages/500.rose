@@ -3,6 +3,16 @@
   <meta name="description" content="This page failed to render.">
   <meta name="robots" content="noindex">
 </head>
+<style>
+  :global(.rh) { border-bottom: 2px solid #e91e63; margin-bottom: 1.5rem; padding-bottom: 0.75rem; }
+  :global(.rb) { font-size: 1.6rem; }
+  :global(nav a) { color: #e91e63; font-weight: 600; text-decoration: none; margin-right: 1rem; }
+  :global(.rf) { margin-top: 2rem; color: #888; font-size: 0.85rem; }
+  h1 { font-size: 2rem; margin: 0 0 1rem; }
+  p { line-height: 1.7; max-width: 54rem; }
+  a { color: #e91e63; font-weight: 600; text-decoration: none; }
+</style>
+
 <div>
   <h1><img class="rlogo" src="/rose-mark-black.png" alt="" width="64" height="64"> 500</h1>
   <p>This rose pricked itself - the page failed to render, but the garden is fine.</p>

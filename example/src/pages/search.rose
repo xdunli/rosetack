@@ -41,6 +41,20 @@
   <meta name="description" content="Search the demo blog - a zero-JS native form and $query().">
 </head>
 
+<style>
+  :global(.rh) { border-bottom: 2px solid #e91e63; margin-bottom: 1.5rem; padding-bottom: 0.75rem; }
+  :global(.rb) { font-size: 1.6rem; }
+  :global(nav a) { color: #e91e63; font-weight: 600; text-decoration: none; margin-right: 1rem; }
+  :global(.rf) { margin-top: 2rem; color: #888; font-size: 0.85rem; }
+  h1 { font-size: 2rem; margin: 0 0 1rem; }
+  form { display: flex; gap: 0.5rem; margin: 1rem 0 1.5rem; }
+  input { padding: 0.5rem 0.75rem; min-width: 18rem; }
+  button { padding: 0.5rem 1rem; }
+  article { border-left: 3px solid #e91e63; padding-left: 1rem; margin: 1rem 0; }
+  h2 { margin: 0.5rem 0; }
+  code { background: #fff0f5; border-radius: 4px; padding: 0.1rem 0.35rem; }
+</style>
+
 <h1>Search</h1>
 <form method="GET" action="/search">
   <input name="q" placeholder="Search posts" aria-label="Search term" value={q()}>

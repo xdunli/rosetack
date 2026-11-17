@@ -21,6 +21,16 @@
   <meta name="description" content="A pure content page that ships zero JavaScript.">
 </head>
 
+<style>
+  :global(.rh) { border-bottom: 2px solid #e91e63; margin-bottom: 1.5rem; padding-bottom: 0.75rem; }
+  :global(.rb) { font-size: 1.6rem; }
+  :global(nav a) { color: #e91e63; font-weight: 600; text-decoration: none; margin-right: 1rem; }
+  :global(.rf) { margin-top: 2rem; color: #888; font-size: 0.85rem; }
+  h1 { font-size: 2rem; margin: 0 0 1rem; }
+  p { line-height: 1.7; max-width: 54rem; }
+  a { color: #e91e63; font-weight: 600; text-decoration: none; }
+</style>
+
 <h1>The Garden</h1>
 <p>This page is {bloomed()} {mark()} - and it shipped without a single byte of JavaScript.</p>
 <p>No bundle, no state script, no hydration: the document is the whole cost, the way a static site would be - with the framework's data, layouts and head blocks still behind it.</p>

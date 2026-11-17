@@ -16,6 +16,16 @@
   });
 </script>
 
+<style>
+  :global(.rh) { border-bottom: 2px solid #e91e63; margin-bottom: 1.5rem; padding-bottom: 0.75rem; }
+  :global(.rb) { font-size: 1.6rem; }
+  :global(nav a) { color: #e91e63; font-weight: 600; text-decoration: none; margin-right: 1rem; }
+  :global(.rf) { margin-top: 2rem; color: #888; font-size: 0.85rem; }
+  h1 { font-size: 2rem; margin: 0 0 1rem; }
+  p { line-height: 1.7; max-width: 54rem; }
+  a { color: #e91e63; font-weight: 600; text-decoration: none; }
+</style>
+
 <h1>Fresh</h1>
 <p>this document is {stamp()} - the baked file is at most 2 seconds old</p>
 <p>the stamp advances without a rebuild: stale-while-revalidate</p>
