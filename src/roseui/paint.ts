@@ -80,6 +80,9 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
   const strings = scene.strings;
   const box = layout.box;
   const visible = layout.visible;
+  // Advance widths come from the layout pass, so a run is aligned with the
+  // same metrics that sized its box.
+  const advanceOf = layout.textW;
   const palette = theme.palette;
   const elev = theme.elevation;
 
@@ -181,7 +184,14 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
       // the border and the focus ring sit on (and just outside) the box.
       const clipText = kind === W.Input;
       if (clipText) emit(OP.Clip, i, tx, ty, tw, chartLabel, 0, 0, 0, NO_STRING);
-      emit(OP.Text, i, tx, ty, tw, chartLabel, fg, s.fontSize, s.fontWeight, ti);
+      // Horizontal alignment moves ONLY the run's origin inside the content box; the
+      // emitted box keeps its geometry, so hit regions and clipping are unchanged.
+      let textX = tx;
+      if (s.textAlign !== 0) {
+        const slack = Math.max(0, tw - advanceOf[i]!);
+        textX = s.textAlign === 1 ? tx + slack * 0.5 : tx + slack;
+      }
+      emit(OP.Text, i, textX, ty, tw, chartLabel, fg, s.fontSize, s.fontWeight, ti);
       if (clipText) emit(OP.Restore, i, 0, 0, 0, 0, 0, 0, 0, NO_STRING);
     }
 

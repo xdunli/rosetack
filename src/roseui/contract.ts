@@ -125,6 +125,9 @@ export interface RoseProps {
   /** semantic colors override tone; packed 0xAARRGGBB */
   color?: Color; textColor?: Color;
   opacity?: number;
+  /** horizontal alignment of this node's own text inside its content box.
+   *  Absent means the platform default (left). */
+  textAlign?: 'left' | 'center' | 'right';
   /** absolute position inside a Stack */
   x?: number; y?: number; absolute?: boolean;
   clip?: boolean;
@@ -208,6 +211,10 @@ export interface RoseLayout {
   readonly visible: Uint8Array;
   readonly contentW: Float32Array;
   readonly contentH: Float32Array;
+  /** Own text advance per node, measured by the SAME measurer that sized the
+   *  box. paint uses it to place a run inside its content box, so horizontal
+   *  alignment can never disagree with the measurement. */
+  readonly textW: Float32Array;
 }
 
 /* --------------------------------------------------------------------- paint */
@@ -312,12 +319,17 @@ export interface RosePatch {
  *   space. A child outside the parent's clip is visible=0 but still boxed.
  *   measure(text, fontSize, fontWeight) must be the host renderer's function,
  *   so text boxes are identical everywhere. contentW/contentH hold the scrollable
- *   extent of each container. Float32 rounding happens ONCE, on write.
+ *   extent of each container; textW holds each node's own text advance in those
+ *   same metrics, which is the only width paint may align a run against.
+ *   Float32 rounding happens ONCE, on write.
  *
  * paintScene(scene, layout, theme) - ONE preorder pass over visible nodes,
  *   appending ops in painter order: Shadow (elevation > 0), then Clip/Restore
  *   pair when style.clip, then RoundedRect/Rect when bg alpha > 0, Border when
- *   borderW > 0, Text when textIdx >= 0 and strings[textIdx] is non-empty, then
+ *   borderW > 0, Text when textIdx >= 0 and strings[textIdx] is non-empty
+ *   (style.textAlign shifts the run's ORIGIN inside the content box by the
+ *   leftover space; the emitted box keeps its geometry so hit regions and
+ *   clipping do not move), then
  *   kind-specific accents (Progress/Slider filled portion, Switch knob, Divider,
  *   Avatar initials, Chart bars, Table row separators, Tabs indicator). Buttons
  *   and Cards with elevation get a Shadow before their fill. Every op carries

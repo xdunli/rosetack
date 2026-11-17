@@ -545,6 +545,95 @@ ok('authored opacity reaches the wire as per-op alpha', () => {
   assert.equal(under.hash, none.hash, 'opacity below 0 must clamp to transparent');
 });
 
+ok('textAlign places a text run inside its own content box', () => {
+  // `RoseProps.textAlign` is resolved into `RoseStyle.textAlign` by scene.ts. The paint
+  // step must honour it: a centred run starts half the leftover width into the content box …
+  const boxW = 200;
+  const run = buildFrame(
+    roseColumn({ width: boxW, height: 120 }, roseText({
+      text: 'Hi', width: boxW, textAlign: 'center',
+    })),
+    theme, { width: boxW, height: 120, density: 2 });
+  const left = buildFrame(
+    roseColumn({ width: boxW, height: 120 }, roseText({ text: 'Hi', width: boxW })),
+    theme, { width: boxW, height: 120, density: 2 });
+
+  const textOpX = (f: typeof run): number => {
+    for (let i = 0; i < f.display.count; i++)
+      if (f.display.op[i] === OP.Text) return f.display.rect[i * 4]!;
+    throw new Error('no Text op painted');
+  };
+  const inherent = measureText('Hi', theme.type.body.size, theme.type.body.weight).width;
+  const centred = textOpX(run);
+  assert.ok(centred > textOpX(left) + 1, 'textAlign=center did not move the run');
+  assert.ok(Math.abs(centred - (boxW - inherent) / 2) <= 1.5,
+    `centred run starts at ${centred}, expected ~${(boxW - inherent) / 2}`);
+
+  const rightFrame = buildFrame(
+    roseColumn({ width: boxW, height: 120 }, roseText({
+      text: 'Hi', width: boxW, textAlign: 'right',
+    })),
+    theme, { width: boxW, height: 120, density: 2 });
+  const rightX = textOpX(rightFrame);
+  assert.ok(rightX > centred, 'textAlign=right did not move further than center');
+  assert.ok(Math.abs(rightX + inherent - boxW) <= 1.5,
+    `right run ends at ${rightX + inherent}, expected ~${boxW}`);
+
+  // An unknown or absent value stays left-aligned rather than throwing.
+  assert.equal(textOpX(left), 0, 'the default alignment must remain left');
+});
+
+ok('textAlign stays inside the content box at both extremes', () => {
+  // Two ways alignment can go wrong that the basic assertion cannot see: an offset measured
+  // from the BORDER box ignores padding …
+  const padIdx = 4;
+  const padPx = theme.space[padIdx]!;
+  const boxW = 200;
+  const padded = (align?: 'left' | 'center' | 'right') => buildFrame(
+    roseColumn({ width: boxW, height: 160 }, roseText({
+      text: 'Hi', width: boxW, height: 160, pad: padIdx,
+      ...(align ? { textAlign: align } : {}),
+    })),
+    theme, { width: boxW, height: 160, density: 2 });
+  const textOp = (f: ReturnType<typeof padded>) => {
+    for (let i = 0; i < f.display.count; i++)
+      if (f.display.op[i] === OP.Text)
+        return { x: f.display.rect[i * 4]!, y: f.display.rect[i * 4 + 1]!,
+          w: f.display.rect[i * 4 + 2]!, h: f.display.rect[i * 4 + 3]! };
+    throw new Error('no Text op painted');
+  };
+  const inherent = measureText('Hi', theme.type.body.size, theme.type.body.weight).width;
+  const contentW = boxW - padPx * 2;
+  assert.ok(padPx > 0, 'the padding scale index used here must resolve to real padding');
+
+  const left = textOp(padded());
+  assert.equal(left.x, padPx, 'an aligned run must start from the CONTENT box edge');
+  const centre = textOp(padded('center'));
+  assert.ok(Math.abs(centre.x - padPx - (contentW - inherent) / 2) <= 1.5,
+    `padded centred run starts at ${centre.x}, expected ~${padPx + (contentW - inherent) / 2}`);
+  const right = textOp(padded('right'));
+  assert.ok(Math.abs(right.x + inherent - (padPx + contentW)) <= 1.5,
+    `padded right run ends at ${right.x + inherent}, expected ~${padPx + contentW}`);
+  // Alignment moves the origin only: the box a shell clips and hit-tests with
+  // keeps its geometry, so an aligned run is not a smaller target.
+  for (const op of [centre, right])
+    assert.deepEqual([op.y, op.w, op.h], [left.y, left.w, left.h],
+      'alignment changed the emitted text box geometry');
+
+  // A run wider than its content box has no slack; every alignment then starts
+  // at the same edge instead of jumping to a negative offset.
+  const tight = (align?: 'left' | 'center' | 'right') => textOp(buildFrame(
+    roseColumn({ width: 40, height: 120 }, roseText({
+      text: 'a very wide run indeed', width: 40, height: 120,
+      ...(align ? { textAlign: align } : {}),
+    })),
+    theme, { width: 40, height: 120, density: 2 })).x;
+  const tightLeft = tight();
+  assert.equal(tight('center'), tightLeft, 'an overflow run must not centre out of its box');
+  assert.equal(tight('right'), tightLeft, 'an overflow run must not right-align out of its box');
+  assert.ok(tightLeft >= 0, 'an overflow run started before its content box');
+});
+
 ok('a different theme changes the frame, deterministically', () => {
   const dark = buildFrame(scene, darkTheme(), viewport);
   const dark2 = buildFrame(scene, darkTheme(), viewport);

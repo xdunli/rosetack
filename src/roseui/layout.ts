@@ -29,7 +29,8 @@ export function layoutScene(
   const visible = new Uint8Array(n);
   const contentW = new Float32Array(n);
   const contentH = new Float32Array(n);
-  if (n === 0) return { count: 0, box, visible, contentW, contentH };
+  const textW = new Float32Array(n);
+  if (n === 0) return { count: 0, box, visible, contentW, contentH, textW };
 
   const styles = scene.style;
   const kinds = scene.kind;
@@ -56,15 +57,21 @@ export function layoutScene(
   for (let i = n - 1; i >= 0; i--) {
     const st = styles[i];
     const text = st.textIdx >= 0 ? strings[st.textIdx] : undefined;
-    let textW = 0, textH = 0;
-    if (text && scene.firstChild[i] === -1) {
+    const leaf = scene.firstChild[i] === -1;
+    let advance = 0, textBoxW = 0, textH = 0;
+    // A container's own text only needs a measurement when something will align
+    // it; the pass keeps allocating nothing and measuring only what it uses.
+    if (text !== undefined && text.length > 0 && (leaf || st.textAlign !== 0)) {
       const m = measure(text, st.fontSize, st.fontWeight);
-      textW = nonNeg(m.width) + 4;   // a little side bearing
-      textH = nonNeg(m.height);
+      advance = nonNeg(m.width);
+      // Only a leaf sizes to its text; a container's own text is painted but
+      // never contributes to the box its children were placed in.
+      if (leaf) { textBoxW = advance + 4; textH = nonNeg(m.height); } // 4 = side bearing
     }
+    textW[i] = advance;
     const padX = f(st.padL) + f(st.padR);
     const padY = f(st.padT) + f(st.padB);
-    const ownW = st.w >= 0 ? st.w : Math.max(textW, st.minW);
+    const ownW = st.w >= 0 ? st.w : Math.max(textBoxW, st.minW);
     const ownH = st.h >= 0 ? st.h : Math.max(textH, st.minH);
 
     let childMain = 0, childCross = 0;
@@ -319,7 +326,7 @@ export function layoutScene(
     contentH[i] = Math.max(innerH, maxBottom);
   }
 
-  return { count: n, box, visible, contentW, contentH };
+  return { count: n, box, visible, contentW, contentH, textW };
 }
 
 /** Deepest visible interactive node containing the point, else -1. */

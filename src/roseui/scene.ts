@@ -14,6 +14,10 @@ const JUSTIFY: Readonly<Record<string, number>> = {
 const ALIGN: Readonly<Record<string, number>> = {
   start: 0, center: 1, end: 2, stretch: 3,
 };
+/** 0 left, 1 center, 2 right - the frozen RoseStyle.textAlign enum. */
+const TEXT_ALIGN: Readonly<Record<string, number>> = {
+  left: 0, center: 1, right: 2,
+};
 
 const clampIndex = (i: number, len: number): number => {
   if (len <= 0) return 0;
@@ -172,7 +176,7 @@ function resolveStyle(
   st.wrap = bool01(props.wrap);
   st.clip = bool01(props.clip);
   st.absolute = bool01(props.absolute);
-  st.textAlign = 0;
+  st.textAlign = (TEXT_ALIGN[props.textAlign ?? ''] ?? 0) as RoseStyle['textAlign'];
   st.opacity = Math.max(0, Math.min(1, finite(props.opacity, 1)));
 
   if (typeof props.width === 'number') st.w = Math.max(-1, finite(props.width, -1));
