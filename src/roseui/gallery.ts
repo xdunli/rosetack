@@ -37,6 +37,10 @@ interface Kit {
   readonly buttonW: number;
   readonly buttonH: number;
   readonly rowH: number;
+  /** True when the frame is too narrow for the desktop composition. */
+  readonly compact: boolean;
+  /** Line height of the title type step, in logical pixels. */
+  readonly titleLine: number;
 }
 
 interface Metric {
@@ -123,7 +127,7 @@ function clampIndex(index: number, length: number): number {
   return Math.min(Math.max(index, 0), hi);
 }
 
-function makeKit(theme: RoseTheme): Kit {
+function makeKit(theme: RoseTheme, width: number): Kit {
   const s = (i: number): number => clampIndex(i, theme.space.length);
   const r = (i: number): number => clampIndex(i, theme.radius.length);
   const e = (i: number): number => clampIndex(i, theme.elevation.length);
@@ -131,26 +135,37 @@ function makeKit(theme: RoseTheme): Kit {
   const step = Math.max(16, px(7) || 32);
   const buttonH = theme.minTouch;
   const buttonW = Math.max(buttonH * 2, step * 3);
+  // The dashboard is authored for a desktop window, but a narrow frame is still a real
+  // target: a fixed 640px card is clipped, not reflowed …
+  const pageMargin = px(5);
+  const columnW = Math.max(0, width - 2 * pageMargin);
+  const cardW = Math.min(step * 20, Math.max(240, columnW));
   return {
     p: theme.palette,
     s, r, e, px, step,
-    cardW: step * 20,
-    cardH: step * 11,
-    chartW: step * 18,
+    cardW,
+    // The hero card stacks a head row, the chart, an action row, a progress bar and a
+    // slider.
+    cardH: buttonH * 3 + step * 5 + step * 11 / 2 + px(2) * 4 + px(4),
+    chartW: Math.min(step * 18, Math.max(160, cardW - 2 * px(4))),
     chartH: step * 5,
     gridH: step * 4,
     listH: step * 9,
     tableH: step * 5,
     appBarH: buttonH + px(4) * 2,
-    sideW: step * 8,
+    sideW: Math.min(step * 8, Math.max(120, cardW - 2 * px(4))),
     imageW: step * 5,
     imageH: step * 4,
-    dialogW: step * 12,
+    dialogW: Math.min(step * 12, Math.max(180, cardW - 2 * px(4))),
     dialogH: step * 8,
     menuH: buttonH * 4 + px(4),
     buttonW,
     buttonH,
     rowH: buttonH + px(2),
+    // Below this width the desktop composition stops fitting: an app bar with four trailing
+    // actions …
+    compact: cardW < 560,
+    titleLine: theme.type.title.lineHeight,
   };
 }
 
@@ -210,7 +225,9 @@ function appBar(k: Kit, prefix: string, title: string, subtitle: string, cta: st
       color: k.p.onBrand,
       textColor: k.p.brand,
     })),
-    roseAvatar(keyed(prefix, 'appbar.avatar', {
+    // A narrow app bar keeps the mark, the titles and the primary action; the avatar and
+    // the overflow menu would push the action off the frame …
+    ...(k.compact ? [] : [roseAvatar(keyed(prefix, 'appbar.avatar', {
       text: 'AR',
       font: 'label',
       width: k.buttonH,
@@ -218,8 +235,8 @@ function appBar(k: Kit, prefix: string, title: string, subtitle: string, cta: st
       radius: k.r(6),
       color: k.p.brandSoft,
       textColor: k.p.brand,
-    })),
-    roseIcon(actionable(prefix, 'appbar.overflow', {
+    }))]),
+    ...(k.compact ? [] : [roseIcon(actionable(prefix, 'appbar.overflow', {
       text: '⋯',
       font: 'title',
       width: k.buttonH,
@@ -228,7 +245,7 @@ function appBar(k: Kit, prefix: string, title: string, subtitle: string, cta: st
       tone: 'transparent',
       color: k.p.onBrand,
       textColor: k.p.brand,
-    })),
+    }))]),
   );
 }
 
@@ -332,10 +349,12 @@ function activityItem(k: Kit, prefix: string, item: Activity): RoseWidget {
     roseText(keyed(prefix, `${id}.time`, {
       text: item.time,
       font: 'caption',
-      width: k.buttonW / 2,
+      width: k.compact ? k.px(7) : k.buttonW / 2,
       textColor: k.p.onSurfaceMuted,
     })),
-    roseIcon(actionable(prefix, `${id}.open`, {
+    // The trailing affordance is the first thing to go when the row cannot hold avatar +
+    // copy + badge + time + icon …
+    ...(k.compact ? [] : [roseIcon(actionable(prefix, `${id}.open`, {
       text: '›',
       font: 'title',
       width: k.buttonH,
@@ -344,7 +363,7 @@ function activityItem(k: Kit, prefix: string, item: Activity): RoseWidget {
       tone: 'transparent',
       color: k.p.outlineSoft,
       textColor: k.p.onSurfaceMuted,
-    })),
+    }))]),
   );
 }
 
@@ -391,6 +410,89 @@ function regionRow(k: Kit, prefix: string, item: Region): RoseWidget {
   );
 }
 
+function headerTitles(k: Kit, prefix: string, compact: boolean): RoseWidget {
+  return roseColumn(
+    keyed(prefix, 'header.titles', { gap: k.s(1) }),
+    roseText(keyed(prefix, 'header.title', {
+      text: 'Operations overview',
+      font: compact ? 'title' : 'headline',
+      textColor: k.p.onSurface,
+    })),
+    roseText(keyed(prefix, 'header.subtitle', {
+      text: compact
+        ? 'Live signals across 6 products'
+        : 'Live signals across 6 products · 1280x800 frame',
+      font: 'caption',
+      textColor: k.p.onSurfaceMuted,
+    })),
+  );
+}
+
+function headerExport(k: Kit, prefix: string): RoseWidget {
+  return roseButton(actionable(prefix, 'header.export', {
+    text: 'Export',
+    font: 'label',
+    width: k.buttonW,
+    height: k.buttonH,
+    minHeight: k.buttonH,
+    radius: k.r(2),
+    color: k.p.brand,
+    textColor: k.p.onBrand,
+  }));
+}
+
+/**
+ * The dashboard header in both compositions. A row and a column have different
+ * main axes, so the height differs too: the narrow stack needs room for its
+ * three children or the action is pushed out of the authored box.
+ */
+function headerBlock(k: Kit, prefix: string): RoseWidget {
+  if (k.compact) {
+    return roseColumn(
+      keyed(prefix, 'header', {
+        width: k.cardW,
+        height: k.titleLine * 2 + k.buttonH + k.px(4),
+        gap: k.s(2),
+        align: 'start',
+        justify: 'start',
+      }),
+      headerTitles(k, prefix, true),
+      headerExport(k, prefix),
+    );
+  }
+  return roseRow(
+    keyed(prefix, 'header', {
+      width: k.cardW,
+      height: k.buttonH * 2,
+      gap: k.s(3),
+      align: 'center',
+      justify: 'between',
+    }),
+    headerTitles(k, prefix, false),
+    roseSpacer(keyed(prefix, 'header.spacer', { grow: 1 })),
+    roseTooltip(
+      actionable(prefix, 'header.tip', {
+        text: 'Tip: hover a metric for details',
+        width: k.sideW,
+        height: k.buttonH,
+        minHeight: k.buttonH,
+        pad: k.s(2),
+        radius: k.r(2),
+        color: k.p.scrim,
+        textColor: k.p.onSurface,
+        font: 'caption',
+        align: 'center',
+      }),
+      roseText(keyed(prefix, 'header.tip.label', {
+        text: 'Why this rose?',
+        font: 'label',
+        textColor: k.p.onSurface,
+      })),
+    ),
+    headerExport(k, prefix),
+  );
+}
+
 function buildDashboard(k: Kit, prefix: string): RoseWidget {
   const dialogW = k.dialogW / 2;
   const dialogH = k.dialogH / 2;
@@ -415,58 +517,9 @@ function buildDashboard(k: Kit, prefix: string): RoseWidget {
         align: 'stretch',
         clip: true,
       }),
-      roseRow(
-        keyed(prefix, 'header', {
-          width: k.cardW,
-          height: k.buttonH * 2,
-          gap: k.s(3),
-          align: 'center',
-          justify: 'between',
-        }),
-        roseColumn(
-          keyed(prefix, 'header.titles', { gap: k.s(1) }),
-          roseText(keyed(prefix, 'header.title', {
-            text: 'Operations overview',
-            font: 'headline',
-            textColor: k.p.onSurface,
-          })),
-          roseText(keyed(prefix, 'header.subtitle', {
-            text: 'Live signals across 6 products · 1280x800 frame',
-            font: 'caption',
-            textColor: k.p.onSurfaceMuted,
-          })),
-        ),
-        roseSpacer(keyed(prefix, 'header.spacer', { grow: 1 })),
-        roseTooltip(
-          actionable(prefix, 'header.tip', {
-            text: 'Tip: hover a metric for details',
-            width: k.sideW,
-            height: k.buttonH,
-            minHeight: k.buttonH,
-            pad: k.s(2),
-            radius: k.r(2),
-            color: k.p.scrim,
-            textColor: k.p.onSurface,
-            font: 'caption',
-            align: 'center',
-          }),
-          roseText(keyed(prefix, 'header.tip.label', {
-            text: 'Why this rose?',
-            font: 'label',
-            textColor: k.p.onSurface,
-          })),
-        ),
-        roseButton(actionable(prefix, 'header.export', {
-          text: 'Export',
-          font: 'label',
-          width: k.buttonW,
-          height: k.buttonH,
-          minHeight: k.buttonH,
-          radius: k.r(2),
-          color: k.p.brand,
-          textColor: k.p.onBrand,
-        })),
-      ),
+      // Header: a desktop row of titles + actions, or a narrow stack. On a 390px frame a
+      // headline plus a 96px action cannot share a line …
+      headerBlock(k, prefix),
       roseCard(
         keyed(prefix, 'hero', {
           width: k.cardW,
@@ -676,7 +729,11 @@ function buildDashboard(k: Kit, prefix: string): RoseWidget {
         ...TABS.map((tab) => roseButton(actionable(prefix, `tab.${tab.id}`, {
           text: tab.label,
           font: 'label',
-          width: k.buttonW,
+          // Four tabs at the default button width need 4 * 96 + gaps; a narrow
+          // frame gives each band an equal share of the bar instead.
+          width: k.compact
+            ? Math.floor((k.cardW - k.px(2) * 2 - k.px(3) * (TABS.length - 1)) / TABS.length)
+            : k.buttonW,
           height: k.buttonH,
           minHeight: k.buttonH,
           radius: k.r(2),
@@ -724,7 +781,9 @@ function buildDashboard(k: Kit, prefix: string): RoseWidget {
       roseCard(
         keyed(prefix, 'regions', {
           width: k.cardW,
-          height: k.tableH + k.buttonH * 2,
+          height: k.compact
+            ? k.tableH * 1.5 + k.buttonH * 3
+            : k.tableH + k.buttonH * 2,
           pad: k.s(4),
           gap: k.s(3),
           radius: k.r(3),
@@ -733,13 +792,16 @@ function buildDashboard(k: Kit, prefix: string): RoseWidget {
           color: k.p.surfaceRaised,
           textColor: k.p.onSurface,
         }),
+        // A fixed row cannot hold a title, a badge and an action on a narrow frame, so the
+        // head wraps onto a second line instead of clipping.
         roseRow(
           keyed(prefix, 'regions.head', {
             width: k.chartW,
-            height: k.buttonH,
-            gap: k.s(3),
+            height: k.compact ? k.buttonH * 2 : k.buttonH,
+            gap: k.s(2),
             align: 'center',
-            justify: 'between',
+            justify: 'start',
+            wrap: k.compact,
           }),
           roseText(keyed(prefix, 'regions.title', {
             text: 'Regional performance',
@@ -773,8 +835,8 @@ function buildDashboard(k: Kit, prefix: string): RoseWidget {
         roseTable(
           keyed(prefix, 'regions.table', {
             width: k.chartW,
-            height: k.tableH,
-            columns: 4,
+            height: k.compact ? k.tableH * 1.5 : k.tableH,
+            columns: k.compact ? 2 : 4,
             gap: 0,
             radius: k.r(2),
             color: k.p.surfaceAlt,
@@ -786,17 +848,23 @@ function buildDashboard(k: Kit, prefix: string): RoseWidget {
       roseColumn(
         keyed(prefix, 'footer', {
           width: k.cardW,
-          height: k.menuH + k.buttonH * 2 + k.px(4),
+          height: k.compact
+            ? k.imageH + k.menuH + k.buttonH * 3 + k.px(6)
+            : k.menuH + k.buttonH * 2 + k.px(4),
           gap: k.s(3),
           align: 'stretch',
         }),
+        // The cover + menu pair only fits side by side while the frame is wide;
+        // on a narrow frame each takes the full width and they stack.
         roseRow(
           keyed(prefix, 'footer.top', {
             width: k.cardW,
-            height: k.menuH,
+            height: k.compact ? k.imageH + k.menuH + k.px(4) : k.menuH,
             gap: k.s(3),
             align: 'start',
             justify: 'start',
+            wrap: k.compact,
+            dir: k.compact ? 'column' : 'row',
           }),
           roseSurface(
             keyed(prefix, 'footer.cover', {
@@ -967,15 +1035,17 @@ function buildSettings(k: Kit): RoseWidget {
             textColor: k.p.brand,
           })),
           roseText(keyed(prefix, 'profile.name', {
-            text: 'Avery Rose · Workspace owner',
-            font: 'title',
+            // One step down on a narrow frame; the full label is 333px wide at
+            // the title step and cannot share a row with an avatar and a button.
+            text: k.compact ? 'Avery Rose' : 'Avery Rose · Workspace owner',
+            font: k.compact ? 'label' : 'title',
             textColor: k.p.onSurface,
           })),
           roseSpacer(keyed(prefix, 'profile.spacer', { grow: 1 })),
           roseButton(actionable(prefix, 'profile.edit', {
             text: 'Edit',
             font: 'label',
-            width: k.buttonW,
+            width: k.compact ? k.buttonH * 2 : k.buttonW,
             height: k.buttonH,
             minHeight: k.buttonH,
             radius: k.r(2),
@@ -1342,12 +1412,19 @@ function buildEmpty(k: Kit): RoseWidget {
   );
 }
 
-export function galleryScene(theme: RoseTheme): RoseWidget {
-  return buildDashboard(makeKit(theme), 'scene');
+/**
+ * The dashboard gallery, authored against a viewport width.
+ *
+ * Width is an argument, not an afterthought: the same tree is compiled at every
+ * breakpoint, and a card that stays 640px wide inside a 390px frame is clipped
+ * rather than reflowed. Omitting the width keeps the authored desktop measure.
+ */
+export function galleryScene(theme: RoseTheme, width = 1280): RoseWidget {
+  return buildDashboard(makeKit(theme, width), 'scene');
 }
 
-export function galleryVariants(theme: RoseTheme): Readonly<Record<string, RoseWidget>> {
-  const k = makeKit(theme);
+export function galleryVariants(theme: RoseTheme, width = 1280): Readonly<Record<string, RoseWidget>> {
+  const k = makeKit(theme, width);
   return Object.freeze({
     dashboard: buildDashboard(k, 'dashboard'),
     settings: buildSettings(k),

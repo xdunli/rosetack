@@ -383,6 +383,81 @@ ok('core and browser hit-tests agree that disabled is inert', () => {
     'core leaked an actionable card behind a disabled child');
 });
 
+ok('gallery reflows to the frame instead of being clipped', () => {
+  // The dashboard used to take no width argument: its card stayed 640px wide in every
+  // frame, so the 390 breakpoint the CLI compiles was clipped, not reflowed …
+  const variants = ['dashboard', 'settings', 'empty'] as const;
+  for (const w of [390, 768, 1280, 1920]) {
+    const scenes: Array<[string, RoseWidget]> = [
+      ['gallery', galleryScene(theme, w)],
+      ...variants.map((name) => [name, galleryVariants(theme, w)[name]!] as [string, RoseWidget]),
+    ];
+    for (const [name, root] of scenes) {
+      const sc = buildScene(root, theme);
+      const l = layoutScene(sc, { width: w, height: 20000, density: 1 }, measureText);
+      for (let i = 1; i < sc.count; i++) {
+        if (l.visible[i] === 0 || sc.style[i]!.absolute === 1) continue;
+        const left = l.box[i * 4]!;
+        const right = left + l.box[i * 4 + 2]!;
+        assert.ok(right <= w + 0.5,
+          `${name}@${w}: node ${i} overflows right (${right.toFixed(1)} > ${w})`);
+        assert.ok(left >= -0.5,
+          `${name}@${w}: node ${i} overflows left (${left.toFixed(1)})`);
+      }
+    }
+  }
+
+  // The narrow composition is a different tree, not the same tree squeezed: the desktop app
+  // bar carries an avatar and an overflow menu the narrow one cannot fit …
+  const keysOf = (root: RoseWidget): Set<string> => {
+    const seen = new Set<string>();
+    walk(root, (node) => {
+      const key = node.props.key;
+      if (typeof key === 'string') seen.add(key);
+    });
+    return seen;
+  };
+  const wide = keysOf(galleryScene(theme, 1280));
+  const narrow = keysOf(galleryScene(theme, 390));
+  assert.ok(wide.has('scene.appbar.avatar'), 'probe: the desktop app bar lost its avatar');
+  assert.ok(!narrow.has('scene.appbar.avatar'), 'the narrow app bar kept an affordance it cannot fit');
+  assert.ok(narrow.has('scene.header.export'), 'the narrow header dropped its primary action');
+  assert.ok(narrow.has('scene.header.titles'), 'the narrow header dropped its titles');
+
+  // A wider frame must still produce a wider card, or the argument is ignored.
+  const widest = (w: number): number => {
+    const sc = buildScene(galleryScene(theme, w), theme);
+    const l = layoutScene(sc, { width: w, height: 20000, density: 1 }, measureText);
+    let max = 0;
+    for (let i = 1; i < sc.count; i++) {
+      if (l.visible[i] === 0 || sc.style[i]!.absolute === 1) continue;
+      max = Math.max(max, l.box[i * 4 + 2]!);
+    }
+    return max;
+  };
+  assert.ok(widest(390) < widest(1280), 'the gallery ignored the width it was given');
+});
+
+ok('no clipped container cuts off a child it authored room for', () => {
+  // A `clip: true` container is a promise: its children fit the box it advertises. The hero
+  // card stacked a head row, a chart, an action row …
+  for (const w of [390, 768, 1280, 1920]) {
+    const sc = buildScene(galleryScene(theme, w), theme);
+    const l = layoutScene(sc, { width: w, height: 20000, density: 1 }, measureText);
+    for (let i = 0; i < sc.count; i++) {
+      const st = sc.style[i]!;
+      if (st.clip !== 1) continue;
+      const bottom = l.box[i * 4 + 1]! + l.box[i * 4 + 3]! - st.padB;
+      for (let c = sc.firstChild[i]; c !== -1; c = sc.nextSibling[c]) {
+        if (sc.style[c]!.absolute === 1) continue;
+        const childBottom = l.box[c * 4 + 1]! + l.box[c * 4 + 3]!;
+        assert.ok(childBottom <= bottom + 1,
+          `@${w}: clipped node ${i} cuts child ${c} by ${(childBottom - bottom).toFixed(0)}px`);
+      }
+    }
+  }
+});
+
 ok('gallery labels fit their painted boxes at every breakpoint', () => {
   for (const w of [390, 768, 1280, 1920]) {
     const sc = buildScene(galleryScene(theme), theme);

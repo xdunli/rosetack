@@ -81,8 +81,8 @@ function sceneFor(
   kind: UiArgs['scene'], theme: RoseTheme, width: number, variant: string,
 ): RoseWidget {
   if (kind === 'showcase') return showcaseScene(theme, width);
-  const variants = galleryVariants(theme);
-  return variants[variant] ?? galleryScene(theme);
+  const variants = galleryVariants(theme, width);
+  return variants[variant] ?? galleryScene(theme, width);
 }
 
 /** Serialize a display list for the real-font preview renderer. */
