@@ -702,6 +702,53 @@ ok('a shrink child gives back its overflow on the main axis', () => {
   assert.ok(colFloor[0] >= 60, `column shrink went below minHeight (${colFloor[0]})`);
 });
 
+ok('align stretch fills the cross axis for auto-sized children', () => {
+  // `RoseAlign` has authored `stretch` since the contract was frozen, and the gallery
+  // authors it on six containers …
+  const row = (align: 'start' | 'stretch') => buildScene(roseRow({ width: 300, height: 120, align },
+    roseText({ text: 'auto', width: 60 }),
+    roseText({ text: 'fixed', width: 60, height: 30 }),
+  ), theme);
+  const rowCross = (align: 'start' | 'stretch') => {
+    const l = layoutScene(row(align), { width: 300, height: 120, density: 1 }, measureText);
+    return [l.box[1 * 4 + 3]!, l.box[2 * 4 + 3]!] as [number, number];
+  };
+  const plain = rowCross('start');
+  assert.ok(plain[0] < 120, 'an auto child must not fill the cross axis without stretch');
+  const stretched = rowCross('stretch');
+  assert.equal(stretched[0], 120, 'stretch did not fill the auto child to the content box');
+  assert.equal(stretched[1], 30, 'stretch must not override an authored cross size');
+
+  // A Column stretches widths, symmetrically: same rule, swapped axes.
+  const columnCross = (align: 'start' | 'stretch') => {
+    const sc = buildScene(roseColumn({ width: 200, height: 200, align },
+      roseText({ text: 'auto', height: 24 }),
+      roseText({ text: 'fixed', width: 90, height: 24 }),
+    ), theme);
+    const l = layoutScene(sc, { width: 200, height: 200, density: 1 }, measureText);
+    return [l.box[1 * 4 + 2]!, l.box[2 * 4 + 2]!] as [number, number];
+  };
+  assert.ok(columnCross('start')[0] < 200, 'an auto child must not fill a column width without stretch');
+  const colStretched = columnCross('stretch');
+  assert.equal(colStretched[0], 200, 'stretch did not fill the auto child across a column');
+  assert.equal(colStretched[1], 90, 'stretch must not override an authored width in a column');
+
+  // A stretched line is as tall as the tallest child, so a wrapped row stretches
+  // against ITS OWN line, not against the container.
+  const wrapped = (align: 'start' | 'stretch') => {
+    const sc = buildScene(roseRow({ width: 100, height: 200, gap: 0, wrap: true, align },
+      roseText({ text: 'a', width: 60, height: 20 }),
+      roseText({ text: 'b', width: 60, height: 40 }),
+    ), theme);
+    const l = layoutScene(sc, { width: 100, height: 200, density: 1 }, measureText);
+    return [l.box[1 * 4 + 3]!, l.box[2 * 4 + 3]!] as [number, number];
+  };
+  assert.deepEqual(wrapped('start'), [20, 40], 'an unstretched wrapped row keeps intrinsic heights');
+  const wrapStretched = wrapped('stretch');
+  assert.equal(wrapStretched[0], 20, 'a wrapped line must stretch against its own line, not the container');
+  assert.equal(wrapStretched[1], 40, 'a wrapped line keeps the authored cross size of its tallest child');
+});
+
 ok('a different theme changes the frame, deterministically', () => {
   const dark = buildFrame(scene, darkTheme(), viewport);
   const dark2 = buildFrame(scene, darkTheme(), viewport);
