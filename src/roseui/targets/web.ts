@@ -572,9 +572,23 @@ window.addEventListener('pointerup', function () {
     resize();
   }
 });
+// The control under the pointer, as the shell last told the engine. A move
+// that stays on the same node must not repaint: hover changes on enter/leave,
+// not on every pixel, or the frame thrashes under a slow mouse.
+let hoverAction = null;
+function setHover(hit) {
+  const next = hit && hit.action ? hit.action : null;
+  canvas.title = next === null ? '' : next;
+  if (next === hoverAction) return;
+  hoverAction = next;
+  if (roseui && typeof roseui.setHover === 'function') {
+    roseui.setHover(next);
+    resize();
+  }
+}
 canvas.addEventListener('pointermove', function (event) {
   const hit = hitTest(event.offsetX, event.offsetY);
-  canvas.title = hit ? hit.action : '';
+  setHover(hit);
   if (draggingSlider && roseui && typeof roseui.nodeRect === 'function') {
     const rect = roseui.nodeRect(draggingSlider);
     if (rect) {
@@ -583,6 +597,10 @@ canvas.addEventListener('pointermove', function (event) {
       resize();
     }
   }
+});
+// The pointer left the canvas: the hover is momentary and must not survive.
+canvas.addEventListener('pointerleave', function () {
+  setHover(null);
 });
 canvas.addEventListener('touchstart', function (event) {
   // Pointer Events already dispatch the press (and run the live interaction).

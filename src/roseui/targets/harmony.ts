@@ -322,11 +322,6 @@ export function roseHit(frame: RoseFrame, x: number, y: number): RoseHit {
   const miss: RoseHit = { found: false, node: 0, action: '', text: '' };
   return miss;
 }
-
-export function roseHoverNode(frame: RoseFrame, x: number, y: number): number {
-  const hit = roseHit(frame, x, y);
-  return hit.found ? hit.node : -1;
-}
 `;
 }
 
@@ -360,7 +355,7 @@ export function roseRoundPath(ctx: CanvasRenderingContext2D, x: number, y: numbe
 }
 
 export function rosePaintOps(ctx: CanvasRenderingContext2D, frame: RoseFrame,
-  sx: number, sy: number, ox: number, oy: number, hovered: number): void {
+  sx: number, sy: number, ox: number, oy: number): void {
   ctx.clearRect(0, 0, ctx.width, ctx.height);
   ctx.fillStyle = (frame.flags & 2) !== 0 ? '#111318' : '#ffffff';
   ctx.fillRect(0, 0, ctx.width, ctx.height);
@@ -476,23 +471,6 @@ export function rosePaintOps(ctx: CanvasRenderingContext2D, frame: RoseFrame,
       }
     }
   }
-  if (hovered >= 0) {
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255,152,0,0.95)';
-    ctx.lineWidth = 2;
-    for (let i = 0; i < frame.ops.length; i++) {
-      const op = frame.ops[i];
-      if (op.node !== hovered || op.op === 7 || op.op === 9 || op.op === 10) {
-        continue;
-      }
-      const x = ox + op.x * sx;
-      const y = oy + op.y * sy;
-      const w = op.op === 5 ? Math.abs(op.w - op.x) * sx : op.w * sx;
-      const h = op.op === 5 ? Math.abs(op.h - op.y) * sy : op.h * sy;
-      ctx.strokeRect(x, y, w, h);
-    }
-    ctx.restore();
-  }
   while (depth > 0) {
     ctx.restore();
     depth -= 1;
@@ -544,7 +522,7 @@ ${live ? `  // Live relayout: the host relayouts at the exact viewport size and 
   private repaint(): void {
     this.sx = this.ctx.width / this.frame.width;
     this.sy = this.ctx.height / this.frame.height;
-    rosePaintOps(this.ctx, this.frame, this.sx, this.sy, 0, 0, -1);
+    rosePaintOps(this.ctx, this.frame, this.sx, this.sy, 0, 0);
   }
 ${live ? `  /** Consume an engine frame: the host hands back JSON byte arrays. */
   acceptFrame(bytes: number[]): void {
@@ -730,6 +708,15 @@ export class RoseEngineBridge {
 
   roseuiSetText(action: string, text: string, onDone: () => void): void {
     this.call('roseuiSetText(' + q(action) + ',' + q(text) + ')', () => { onDone(); });
+  }
+
+  /** The pointer entered a control: the engine paints the hover state itself,
+   *  so no shell keeps a second highlight of its own. */
+  roseuiSetHover(action: string | null, onDone: () => void): void {
+    const expr = action === null
+      ? 'roseuiSetHover(null)'
+      : 'roseuiSetHover(' + q(action) + ')';
+    this.call(expr, () => { onDone(); });
   }
 
   roseuiSetFocus(action: string | null, onDone: () => void): void {

@@ -975,6 +975,76 @@ ok('shells route widget types by kind, not action text', () => {
     'android: tab drag still selects by the child action');
 });
 
+ok('pointer hover lights a control without a press', () => {
+  // State 1 ("hover") is resolvable by the painter and authored by the showcase, but
+  // nothing ever SET it: the shells relay clicks, drags and keys …
+  const tree = roseColumn({ pad: 2, gap: 2 },
+    roseButton({ action: 'hv.one', text: 'one', width: 120, height: 36 }),
+    roseButton({ action: 'hv.two', text: 'two', width: 120, height: 36 }),
+  );
+  const e = roseBrowserEngine({
+    tree, theme: JSON.parse(JSON.stringify(theme)), measure: measureText,
+  });
+  e.init();
+  const base = frameHash(e.relayout(1280, 800));
+  const engine = e as unknown as { setHover(action: string | null): void };
+  assert.equal(typeof engine.setHover, 'function',
+    'the engine has no setHover entry, so no shell can paint a hover');
+  engine.setHover('hv.one');
+  const hovered = frameHash(e.relayout(1280, 800));
+  assert.notEqual(hovered, base, 'hovering a Button changed no pixels');
+  // Only the hovered node may change: a hover that repaints the whole frame
+  // is indistinguishable from a press and defeats the point.
+  engine.setHover('hv.two');
+  const moved = frameHash(e.relayout(1280, 800));
+  assert.notEqual(moved, hovered, 'moving the hover to another node changed nothing');
+  // Hover is momentary: clearing it restores the pristine frame exactly, the
+  // way setPressed(null) does.
+  engine.setHover(null);
+  assert.equal(frameHash(e.relayout(1280, 800)), base, 'clearing hover did not revert the frame');
+  // Disabled wins over hover, and a press wins over hover: the momentary
+  // states must not fight for the same slot.
+  engine.setHover('hv.one');
+  e.setPressed('hv.one');
+  const pressed = frameHash(e.relayout(1280, 800));
+  engine.setHover(null);
+  e.setPressed(null);
+  assert.notEqual(pressed, hovered, 'a press over a hover painted the hover state');
+  assert.equal(frameHash(e.relayout(1280, 800)), base, 'releasing both states did not revert');
+});
+
+ok('every pointer shell routes hover through the one engine entry', () => {
+  // Hover is a STATE the painter already resolves (state 1), so a shell must not draw a
+  // highlight of its own: one entry point, one precedence table …
+  const web = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'web.ts'), 'utf8');
+  assert.ok(web.includes("roseui.setHover("), 'web shell never calls the engine hover');
+  assert.ok(web.includes("'pointerleave'"), 'web shell never clears the hover');
+  assert.ok(web.includes('roseui.setHover(next);\n    resize();'),
+    'web shell writes the hover without repainting it');
+  const mac = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'mac.ts'), 'utf8');
+  assert.ok(mac.includes('engine?.setHover('), 'mac shell never reaches the engine hover');
+  assert.ok(mac.includes('func setHover('), 'mac bridge has no hover entry');
+  assert.ok(mac.includes('mouseExited'), 'mac shell never clears the hover');
+  assert.ok(mac.includes('.mouseEnteredAndExited'),
+    'mac tracking area cannot deliver mouseExited without the exit mask');
+  // The HarmonyOS PC painter used to draw its own orange outline; that scan is
+  // gone, and the page reports the pointer to the engine instead.
+  const harmony = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'harmony.ts'), 'utf8');
+  assert.ok(!harmony.includes('hovered: number'),
+    'the shared painter still takes a hovered node (second highlight)');
+  assert.ok(!harmony.includes('roseHoverNode'),
+    'the bespoke hover scan survived');
+  assert.ok(harmony.includes('roseuiSetHover('), 'the engine host exposes no hover bridge');
+  const pc = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'harmony-pc.ts'), 'utf8');
+  assert.ok(pc.includes('roseuiSetHover'), 'HarmonyOS PC page never reports the hover');
+  assert.ok(!pc.includes('roseHoverNode(this.frame'),
+    'HarmonyOS PC still hit-tests its own highlight');
+});
+
 ok('every live shell wires keyboard traversal to the engine', () => {
   // The IIFE bridge is the only surface the native engines can reach, so the
   // traversal entry has to exist there or no native shell can call it.

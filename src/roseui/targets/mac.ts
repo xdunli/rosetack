@@ -320,6 +320,9 @@ final class RoseView: NSView {
     private var backingScale: CGFloat = 1
     // Live relayout: set when the engine bundle started; nil otherwise.
     private var engine: RoseEngine?
+    /// The action id the pointer rests on, so a move inside one control does
+    /// not ask the engine for a repaint.
+    private var hoverAction: String?
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -526,9 +529,27 @@ final class RoseView: NSView {
         relayoutLive()
     }
 
+    /// Pointer hover: the tracking area already delivers mouseMoved, so the
+    /// hit test that fed the tooltip now feeds the engine too. One entry, one
+    /// precedence table - a hover must look the same on every shell.
     override func mouseMoved(with event: NSEvent) {
         let hitResult = hit(in: event.locationInWindow)
         toolTip = hitResult?.action
+        setHover(hitResult?.action)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        toolTip = nil
+        setHover(nil)
+    }
+
+    /// Tell the engine which node the pointer rests on, and repaint only when
+    /// the answer changed: a move inside one control is not a state change.
+    private func setHover(_ action: String?) {
+        if action == hoverAction { return }
+        hoverAction = action
+        engine?.setHover(action)
+        relayoutLive()
     }
 
     /// Trackpad / mouse-wheel scrolling: the document offset follows the
@@ -556,7 +577,8 @@ final class RoseView: NSView {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         // Enable mouseMoved without holding any button.
-        let options: NSTrackingArea.Options = [.mouseMoved, .activeInKeyWindow]
+        let options: NSTrackingArea.Options = [.mouseMoved, .mouseEnteredAndExited,
+                                              .activeInKeyWindow]
         if let existing = trackingAreas.first(where: { $0.options.contains(.mouseMoved) }) {
             removeTrackingArea(existing)
         }
@@ -1217,6 +1239,17 @@ final class RoseEngine {
 
     func setPressed(_ action: String?) {
         let fn = context.objectForKeyedSubscript("roseuiSetPressed")
+        if fn == nil || !fn!.isObject { return }
+        if let value = action {
+            fn!.call(withArguments: [value])
+        } else {
+            fn!.call(withArguments: [NSNull()])
+        }
+    }
+
+    /// Hover rides the same bridge shape as setPressed: a string or NSNull.
+    func setHover(_ action: String?) {
+        let fn = context.objectForKeyedSubscript("roseuiSetHover")
         if fn == nil || !fn!.isObject { return }
         if let value = action {
             fn!.call(withArguments: [value])

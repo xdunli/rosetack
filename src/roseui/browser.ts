@@ -80,6 +80,10 @@ export interface RoseBrowserEngine {
   /** Mark the node with this action id as pressed; null clears it. The next
    *  relayout repaints it in the pressed colors - one style write, no rebuild. */
   setPressed(action: string | null): void;
+  /** Mark the node with this action id as hovered; null clears it. Hover is
+   *  momentary like a press: the next relayout paints state 1 on that node,
+   *  and clearing it restores the authored state byte-for-byte. */
+  setHover(action: string | null): void;
   /** Flip a Switch by action id. Returns the new value or null. */
   toggle(action: string): number | null;
   /** Set a Tabs' active index by action id. */
@@ -325,6 +329,10 @@ class BrowserEngine implements RoseBrowserEngine {
   private ops = 0;
   private content = 0;
   private pressedAction: string | null = null;
+  /** The node under the pointer. Every shell writes it through setHover, so a
+   *  hover looks the same whether the pointer is a DOM event, an NSEvent or an
+   *  ArkUI MouseEvent. */
+  private hoverAction: string | null = null;
   private focusAction: string | null = null;
   private pristineState: (number | undefined)[] = [];
   /** The keyboard cursor: the action id a Tab/arrow press moved to. Distinct
@@ -444,6 +452,15 @@ class BrowserEngine implements RoseBrowserEngine {
    */
   setPressed(action: string | null): void {
     this.pressedAction = action;
+    this.applyPressed();
+  }
+
+  /** The pointer moved onto (or off) a control. Same mechanism as
+   *  setPressed: one style write, reverted exactly on clear. */
+  setHover(action: string | null): void {
+    const next = typeof action === 'string' ? action : null;
+    if (next === this.hoverAction) return;
+    this.hoverAction = next;
     this.applyPressed();
   }
 
@@ -768,14 +785,18 @@ class BrowserEngine implements RoseBrowserEngine {
       if (this.pristineState[i] === undefined) this.pristineState[i] = st.state;
       const action = st.actionIdx >= 0 ? scene.strings[st.actionIdx] : '';
       const base = this.pristineState[i] ?? 0;
-      // Disabled wins; a momentary press wins over focus; focus only paints
-      // on Input nodes. All three survive scene rebuilds by action id.
+      // Fixed precedence: disabled > pressed > focus > cursor > hover. Focus only paints on
+      // Input nodes; the cursor and the hover both render as state 1 …
       if (base === 4) st.state = 4;
       else if (action !== '' && action === this.pressedAction) st.state = 2;
       else if (scene.kind[i] === W.Input && action !== '' && action === this.focusAction) st.state = 3;
       // The keyboard cursor is visible on every control, not only on Inputs:
       // a Tab press that changes nothing on screen reads as a broken key.
       else if (action !== '' && action === this.cursorAction) st.state = 1;
+      // Hover is the weakest momentary state: a pointer resting on a control
+      // must never outrank a press, the keyboard cursor or an authored
+      // disabled node.
+      else if (action !== '' && action === this.hoverAction) st.state = 1;
       else st.state = base;
     }
   }

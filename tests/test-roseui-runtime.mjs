@@ -534,6 +534,56 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
         });
         verified.push('web-set-pressed');
       }
+      if (typeof ui.setHover === 'function') {
+        ok('web: pointermove over a real node reaches the engine hover', () => {
+          // The shell's own pointermove handler must land on the ENGINE, not
+          // on a second highlight: hover is a state the painter already knows.
+          const moves = canvasEvents.pointermove || [];
+          assert.ok(moves.length > 0, 'web: no pointermove handler registered');
+          const prevFacade = sandbox.roseui;
+          const prevW = window.innerWidth;
+          const prevH = window.innerHeight;
+          sandbox.roseui = ui;
+          window.innerWidth = 1280;
+          window.innerHeight = 4200;
+          const enc = () => Buffer.from(ui.relayout(1280, 4200)).toString('base64');
+          let relayouts = 0;
+          const realRelayout = ui.relayout;
+          ui.relayout = (w, h) => { relayouts++; return realRelayout.call(ui, w, h); };
+          try {
+            ui.setHover(null);
+            ui.relayout(1280, 4200);
+            const rect = ui.nodeRect('buttons.brand.normal');
+            assert.ok(rect, 'web: showcase lost its brand button');
+            const base = enc();
+            const move = () => {
+              for (const h of moves) h({ offsetX: rect.x + 4, offsetY: rect.y + 4 });
+            };
+            move();
+            const hovered = enc();
+            assert.notEqual(hovered, base,
+              'web: pointermove over a painted control changed no pixels');
+            // A pointer that stays on the same control is not a state change:
+            // repainting every move is what makes a hover feel like a press.
+            const after = relayouts;
+            for (let i = 0; i < 8; i++) move();
+            assert.equal(relayouts, after,
+              `web: a repeated move over one control repainted ${relayouts - after} times`);
+            assert.equal(enc(), hovered, 'web: a repeated move thrashed the frame');
+            // Leaving the canvas is the clear.
+            for (const h of (canvasEvents.pointerleave || [])) h({});
+            assert.equal(enc(), base, 'web: pointerleave did not revert the hover');
+          } finally {
+            ui.relayout = realRelayout;
+            ui.setHover(null);
+            sandbox.roseui = prevFacade;
+            window.innerWidth = prevW;
+            window.innerHeight = prevH;
+            ui.relayout(1280, 800);
+          }
+        });
+        verified.push('web-set-hover');
+      }
       if (typeof ui.toggle === 'function' && typeof ui.select === 'function') {
         ok('web: toggle flips a Switch and select moves a Tabs band', () => {
           // Tall viewport: the whole catalog is visible, so the controls paint.

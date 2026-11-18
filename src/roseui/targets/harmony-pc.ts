@@ -13,7 +13,7 @@ import { roseFrameEts, rosePainterEts } from './harmony.js';
 
 export const CAPABILITIES: readonly string[] = [
   'harmonyos', 'arkts', 'arkui-canvas', '2in1', 'pc', 'tablet',
-  'window-resize', 'adaptive-relayout', 'pointer-hover', 'hover-highlight',
+  'window-resize', 'adaptive-relayout', 'pointer-hover', 'engine-hover-state',
   'keyboard-shortcuts', 'multi-window', 'menu-bar', 'sidebar-layout',
   'decoder-v1', 'touch-actions',
 ];
@@ -23,11 +23,10 @@ function q(value: string): string {
 }
 
 function pcCanvasEts(): string {
-  return String.raw`import { RoseFrame, roseString, roseEmbeddedFrame, roseHit, roseHoverNode, roseDispatchAction } from './RoseTackFrame';
+  return String.raw`import { RoseFrame, roseString, roseEmbeddedFrame, roseHit, roseDispatchAction } from './RoseTackFrame';
 ${rosePainterEts().replace("import { RoseFrame, roseString } from './RoseTackFrame';\n", '')}
 @Component
 export struct RoseTackCanvas {
-  @Link @Watch('onStateChange') hoveredNode: number;
   @Prop @Watch('onStateChange') scaleX: number = 1;
   @Prop @Watch('onStateChange') scaleY: number = 1;
   @Prop @Watch('onStateChange') offsetX: number = 0;
@@ -44,7 +43,7 @@ export struct RoseTackCanvas {
 
   private repaint(): void {
     rosePaintOps(this.ctx, this.frame, this.scaleX, this.scaleY,
-      this.offsetX, this.offsetY, this.hoveredNode);
+      this.offsetX, this.offsetY);
   }
 
   build() {
@@ -54,16 +53,6 @@ export struct RoseTackCanvas {
       .backgroundColor('#FFFFFFFF')
       .onReady(() => {
         this.repaint();
-      })
-      .onHover((isHover: boolean) => {
-        if (!isHover) {
-          this.hoveredNode = -1;
-        }
-      })
-      .onMouse((event: MouseEvent) => {
-        const hx = (event.x - this.offsetX) / this.scaleX;
-        const hy = (event.y - this.offsetY) / this.scaleY;
-        this.hoveredNode = roseHoverNode(this.frame, hx, hy);
       })
       .onClick((event: ClickEvent) => {
         const hx = (event.x - this.offsetX) / this.scaleX;
@@ -371,7 +360,7 @@ ${live ? `import { RoseEngineHost } from '../rosetack/RoseEngineHost';
 ` : ''}import { PcWindowState, pcWindowController, roseKeyToAction } from '../pc/WindowController';
 import { RoseTackCanvas } from '../rosetack/RoseTackCanvas';
 import {
-  RoseFrame, RoseActionSink, roseEmbeddedFrame, roseDecodeFrame, roseHoverNode,
+  RoseFrame, RoseActionSink, roseEmbeddedFrame, roseDecodeFrame, roseHit,
   roseSetActionSink, roseDispatchAction,
 } from '../rosetack/RoseTackFrame';
 
@@ -394,9 +383,11 @@ struct Index {
   @State private scaleX: number = 1;
   @State private scaleY: number = 1;
   @State private canvasH: number = 1;
-  @State private hoveredNode: number = -1;
   @State private status: string = 'ready';
-  private frame: RoseFrame = roseEmbeddedFrame();
+${live ? `  /** The action id the pointer rests on. The hover lives in the engine, so the
+   *  page only remembers the last value it reported to avoid repaint thrash. */
+  private hoverAction: string = '';
+` : ''}  private frame: RoseFrame = roseEmbeddedFrame();
   private sink: RoseActionSink = new PcActionSink();
 ${live ? '  private host: RoseEngineHost = new RoseEngineHost();\n' : ''}
   aboutToAppear(): void {
@@ -438,6 +429,20 @@ ${live ? `    // Live relayout: the host repaints the exact content area; the fr
     this.status = state.width + 'x' + state.height + ' dpr=' + state.dpr;
   }
 ${live ? `
+  /** Pointer hover: the hit test the shell already ran now feeds the engine
+   *  entry instead of drawing a second highlight on top of the frame. */
+  private onCanvasHover(x: number, y: number): void {
+    const hit = roseHit(this.frame, x, y);
+    const action: string = hit.found ? hit.action : '';
+    if (action === this.hoverAction) {
+      return;
+    }
+    this.hoverAction = action;
+    this.host.roseuiSetHover(action.length > 0 ? action : null, () => {
+      this.relayout(pcWindowController().current());
+    });
+  }
+
   /** Canvas clicks reach the engine only through the JSON bridge. */
   private onCanvasTap(action: string, x: number, y: number): void {
     this.host.roseuiHitTest(x, y, (hit) => {
@@ -485,11 +490,6 @@ ${live ? `
       .height(this.menuHeight)
       .padding({ left: 16, right: 16 })
       .backgroundColor('#FFF3F4F6')
-      .onHover((isHover: boolean) => {
-        if (!isHover) {
-          this.hoveredNode = -1;
-        }
-      })
 
       Row() {
         Column() {
@@ -509,7 +509,6 @@ ${live ? `
         Scroll() {
           Stack() {
             RoseTackCanvas({
-              hoveredNode: $hoveredNode,
               scaleX: this.scaleX,
               scaleY: this.scaleY,
               offsetX: 0,
@@ -521,16 +520,20 @@ ${live ? `              onEngineTap: (action: string, x: number, y: number) => {
           }
           .width('100%')
           .height(this.canvasH)
-          .onHover((isHover: boolean) => {
-            if (!isHover) {
-              this.hoveredNode = -1;
+${live ? `          .onHover((isHover: boolean) => {
+            // Leaving the canvas clears the hover; the engine reverts the
+            // frame to the authored state on the next relayout.
+            if (!isHover && this.hoverAction.length > 0) {
+              this.hoverAction = '';
+              this.host.roseuiSetHover(null, () => {
+                this.relayout(pcWindowController().current());
+              });
             }
           })
           .onMouse((event: MouseEvent) => {
-            this.hoveredNode = roseHoverNode(this.frame,
-              event.x / this.scaleX, event.y / this.scaleY);
+            this.onCanvasHover(event.x / this.scaleX, event.y / this.scaleY);
           })
-        }
+` : ''}        }
         .width('100%')
         .height('100%')
         .scrollBar(BarState.Auto)
@@ -567,14 +570,11 @@ ${live ? `      // Hidden ArkWeb host: the JSON bridge lives here; the field abo
 @Entry
 @Component
 struct Secondary {
-  @State private hoveredNode: number = -1;
-
   build() {
     Column() {
       Text('roseui secondary window').fontSize(18).margin(12)
       Stack() {
         RoseTackCanvas({
-          hoveredNode: $hoveredNode,
           scaleX: 1,
           scaleY: 1,
           offsetX: 0,
@@ -630,8 +630,16 @@ jobs:
           test -f entry/src/main/ets/pc/WindowController.ets
           test -f entry/src/main/ets/pages/Secondary.ets
           grep -q '2in1' entry/src/main/module.json5
-          grep -q 'onHover' entry/src/main/ets/pages/Index.ets
           grep -q 'onKeyEvent' entry/src/main/ets/pages/Index.ets
+          # Hover is an engine STATE, not a shell highlight: no shell keeps a
+          # second highlight of its own on top of the painted frame.
+          ! grep -q 'roseHoverNode' entry/src/main/ets/rosetack/RoseTackCanvas.ets
+          ! grep -q 'hoveredNode' entry/src/main/ets/pages/Index.ets
+${live ? `          # The live product routes pointer moves through the JSON bridge, so
+          # the engine paints state 1 exactly like a press.
+          grep -q 'roseuiSetHover' entry/src/main/ets/pages/Index.ets
+          grep -q 'onHover' entry/src/main/ets/pages/Index.ets
+` : ''}
           grep -q 'windowSizeChange' entry/src/main/ets/pc/WindowController.ets
           # The live engine host ships with the shell since 0.3.0.
           test -f entry/src/main/ets/rosetack/RoseEngineHost.ets

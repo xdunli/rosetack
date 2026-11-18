@@ -62,6 +62,7 @@ export function init(options: {
     init: (): void => engine.init(),
     relayout: (width: number, height: number): Uint8Array => engine.relayout(width, height),
     setPressed: (action: string | null): void => engine.setPressed(action),
+    setHover: (action: string | null): void => engine.setHover(action),
     setFocus: (action: string | null): void => engine.setFocus(action),
     focusNext: (backwards?: boolean, wrap?: boolean): string | null =>
       engine.focusNext(backwards, wrap),

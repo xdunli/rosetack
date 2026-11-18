@@ -77,6 +77,7 @@ globalThis.roseuiInit = function (treesJson, themeJson) {
 };
 globalThis.roseuiRelayout = function (w, h) { return globalThis.roseui.relayout(w, h); };
 globalThis.roseuiSetPressed = function (action) { return globalThis.roseui.setPressed(action); };
+globalThis.roseuiSetHover = function (action) { return globalThis.roseui.setHover(action); };
 globalThis.roseuiSetFocus = function (action) { return globalThis.roseui.setFocus(action); };
 globalThis.roseuiFocusNext = function (backwards, wrap) { return globalThis.roseui.focusNext(backwards, wrap); };
 globalThis.roseuiFocusedAction = function () { return globalThis.roseui.focusedAction; };
