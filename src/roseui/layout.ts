@@ -281,14 +281,25 @@ export function layoutScene(
       for (let j = from; j < to; j++) lineMax = Math.max(lineMax, nonNeg(crosses[j]));
       lineHeights.push(lineMax);
     }
+    // A container that keeps everything on ONE line owns the whole content box on the cross
+    // axis, so that line spans it.
+    if (lines === 1) lineHeights[0] = Math.max(crossInner, lineHeights[0] ?? 0);
+
+    // Cross-axis stretch: an auto-cross child fills its line. An authored cross size is a
+    // promise, so only the auto case moves …
+    if (st.align === 3) {
+      for (let j = 0; j < k; j++) {
+        if (autoCross[j] === 0) continue;
+        const target = lineHeights[lineOf[kids[j]]];
+        if (target !== undefined) crosses[j] = Math.max(nonNeg(crosses[j]), target);
+      }
+    }
     const crossBase: number[] = [];
     let crossRun = 0;
     for (const lh of lineHeights) {
       crossBase.push(crossRun);
       crossRun += lh;
     }
-    const rowHeight = crossRun;
-
     for (const ln of perLine.keys()) {
       const { from, to } = perLine[ln];
       let usedMain = 0;

@@ -749,6 +749,98 @@ ok('align stretch fills the cross axis for auto-sized children', () => {
   assert.equal(wrapStretched[1], 40, 'a wrapped line keeps the authored cross size of its tallest child');
 });
 
+ok('stretch fills the content box, not the padded box', () => {
+  // A stretched child fills what the container OFFERS, which is the content box after
+  // padding.
+  const sc = buildScene(roseRow({ width: 300, height: 160, pad: 4, align: 'stretch' },
+    roseText({ text: 'auto', width: 80 }),
+  ), theme);
+  const l = layoutScene(sc, { width: 300, height: 160, density: 1 }, measureText);
+  const parentH = l.box[3]!;
+  const parentY = l.box[1]!;
+  const childY = l.box[1 * 4 + 1]!;
+  const childH = l.box[1 * 4 + 3]!;
+  assert.ok(parentH > 0, 'probe: the container collapsed');
+  assert.ok(childH < parentH, `stretch painted over the container padding (${childH} vs ${parentH})`);
+  assert.equal(childY, parentY + theme.space[4]!, 'stretch must start at the content box top');
+});
+
+ok('stretch leaves a child that authored its own cross size alone', () => {
+  // An authored height is a promise the layout must keep. The stretch switch only moves the
+  // auto case - a fixed child keeps its box to the pixel …
+  const sc = buildScene(roseRow({ width: 300, height: 160, align: 'stretch' },
+    roseText({ text: 'fixed', width: 60, height: 24 }),
+    roseText({ text: 'auto', width: 60 }),
+    roseText({ text: 'floored', width: 60, minHeight: 32 }),
+  ), theme);
+  const l = layoutScene(sc, { width: 300, height: 160, density: 1 }, measureText);
+  assert.equal(l.box[1 * 4 + 3], 24, 'stretch overrode an authored height');
+  assert.equal(l.box[3 * 4 + 3], 160, 'stretch did not fill an auto child');
+});
+
+ok('stretch measures against the tallest sibling, never past it', () => {
+  // A single line is as tall as its tallest child when that child overflows the container,
+  // so a short auto sibling stretches to the tall one and not past it.
+  const sc = buildScene(roseRow({ width: 300, height: 40, align: 'stretch' },
+    roseText({ text: 'tail', width: 60, height: 120 }),
+    roseText({ text: 'short', width: 60 }),
+  ), theme);
+  const l = layoutScene(sc, { width: 300, height: 40, density: 1 }, measureText);
+  assert.equal(l.box[1 * 4 + 3], 120, 'the authored tall child must keep its height');
+  assert.equal(l.box[2 * 4 + 3], 120, 'the auto sibling must stretch to the tallest child, not the container');
+});
+
+ok('stretch keeps cross-axis alignment intact for the children it grows', () => {
+  // Growing a box must not move it: start, center and end still decide where the (now
+  // full-size) child sits …
+  const top = (align: 'start' | 'center' | 'end' | 'stretch') => {
+    const sc = buildScene(roseRow({ width: 300, height: 120, align },
+      roseText({ text: 'auto', width: 60 }),
+    ), theme);
+    const l = layoutScene(sc, { width: 300, height: 120, density: 1 }, measureText);
+    return [l.box[1 * 4 + 1]!, l.box[1 * 4 + 3]!] as [number, number];
+  };
+  assert.equal(top('start')[1], 20, 'a start row must keep the intrinsic cross size');
+  assert.equal(top('center')[0], 50, 'center must place the intrinsic box at the middle');
+  assert.equal(top('end')[0], 100, 'end must place the intrinsic box at the far edge');
+  for (const align of ['start', 'center', 'end', 'stretch'] as const) {
+    const [, h] = top(align);
+    assert.ok(h > 0, `probe: ${align} collapsed the child`);
+  }
+  const stretched = top('stretch');
+  assert.deepEqual(stretched, [0, 120], 'a stretched child must start at the content-box origin');
+});
+
+ok('stretch nests without oscillating', () => {
+  // Two stretched levels. The row stretches its column child on the height axis; the column
+  // stretches its text child on the width axis.
+  const build = () => buildScene(roseRow({ width: 400, height: 200, pad: 2, align: 'stretch' },
+    roseColumn({ width: 120, pad: 3, align: 'stretch' },
+      roseText({ text: 'deep' }),
+    ),
+  ), theme);
+  const l = layoutScene(build(), { width: 400, height: 200, density: 1 }, measureText);
+  const outerH = l.box[1 * 4 + 3]!;
+  assert.equal(outerH, 200 - theme.space[2]! * 2, 'the outer stretch did not reach the content box');
+  assert.equal(l.box[2 * 4 + 2], 120 - theme.space[3]! * 2,
+    'the nested stretch did not reach the inner content box across a column');
+  const again = layoutScene(build(), { width: 400, height: 200, density: 1 }, measureText);
+  assert.deepEqual(Array.from(again.box), Array.from(l.box), 'stretch is not deterministic');
+});
+
+ok('a stretched child answers a hit across the box it now owns', () => {
+  // The visible frame and the hit map come from the same boxes; a stretched
+  // child that paints full height but hit-tests at intrinsic height would be a
+  // dead band at the bottom of every list row. Both must agree.
+  const sc = buildScene(roseRow({ width: 300, height: 160, align: 'stretch' },
+    roseText({ text: 'row', width: 60, action: 'row.tap' }),
+  ), theme);
+  const l = layoutScene(sc, { width: 300, height: 160, density: 1 }, measureText);
+  assert.equal(l.box[1 * 4 + 3], 160, 'probe: the actionable child did not stretch');
+  assert.equal(hitTest(l, sc, 20, 150), 1, 'the stretched part of the box is not hittable');
+  assert.equal(hitTest(l, sc, 20, 170), -1, 'a hit outside the container must still miss');
+});
+
 ok('a different theme changes the frame, deterministically', () => {
   const dark = buildFrame(scene, darkTheme(), viewport);
   const dark2 = buildFrame(scene, darkTheme(), viewport);
