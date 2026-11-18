@@ -82,8 +82,19 @@ export interface RoseBrowserEngine {
   setPressed(action: string | null): void;
   /** Mark the node with this action id as hovered; null clears it. Hover is
    *  momentary like a press: the next relayout paints state 1 on that node,
-   *  and clearing it restores the authored state byte-for-byte. */
+   *  and clearing it restores the authored state byte-for-byte. Prefer
+   *  setPointer: an action id is a snapshot of a moment the geometry may have
+   *  moved past. */
   setHover(action: string | null): void;
+  /** Put the pointer at this viewport position (or lift it with nulls) and
+   *  let the engine resolve the node. The hover is then re-resolved on EVERY
+   *  relayout: scroll or reflow slides a different control under a resting
+   *  cursor, and a tint pinned to the action id would stay on the row that
+   *  scrolled away. Coordinates are viewport px, the same space hitTest takes. */
+  setPointer(x: number | null, y: number | null): void;
+  /** The action id the pointer currently resolves to, or null. Shells read it
+   *  to skip a repaint when the answer did not change. */
+  readonly hoveredAction: string | null;
   /** Flip a Switch by action id. Returns the new value or null. */
   toggle(action: string): number | null;
   /** Set a Tabs' active index by action id. */
@@ -333,6 +344,14 @@ class BrowserEngine implements RoseBrowserEngine {
    *  hover looks the same whether the pointer is a DOM event, an NSEvent or an
    *  ArkUI MouseEvent. */
   private hoverAction: string | null = null;
+  /** The pointer position the hover was resolved from, when the shell gave
+   *  one. It re-resolves on every relayout, so a scroll moves the hover with
+   *  the document instead of leaving it on the row that slid away. */
+  private pointerX: number | null = null;
+  private pointerY: number | null = null;
+  /** True while the hover came from setHover (an explicit action id) rather
+   *  than a position, so a relayout must not overwrite it with a stale point. */
+  private hoverPinned = false;
   private focusAction: string | null = null;
   private pristineState: (number | undefined)[] = [];
   /** The keyboard cursor: the action id a Tab/arrow press moved to. Distinct
@@ -456,13 +475,55 @@ class BrowserEngine implements RoseBrowserEngine {
   }
 
   /** The pointer moved onto (or off) a control. Same mechanism as
-   *  setPressed: one style write, reverted exactly on clear. */
+   *  setPressed: one style write, reverted exactly on clear. An action id is
+   *  only a snapshot - setPointer is the durable form. */
   setHover(action: string | null): void {
     const next = typeof action === 'string' ? action : null;
+    // An explicit action clears the remembered position: the caller knows the
+    // node, and a stale point would immediately overrule it.
+    this.pointerX = null;
+    this.pointerY = null;
+    this.hoverPinned = true;
     if (next === this.hoverAction) return;
     this.hoverAction = next;
     this.applyPressed();
   }
+
+  /** Park the pointer at a viewport point. The node is resolved now and again
+   *  after every layout, so scrolling under a resting cursor keeps the tint on
+   *  whatever is actually beneath it. */
+  setPointer(x: number | null, y: number | null): void {
+    const hasPoint = typeof x === 'number' && Number.isFinite(x)
+      && typeof y === 'number' && Number.isFinite(y);
+    this.pointerX = hasPoint ? x : null;
+    this.pointerY = hasPoint ? y : null;
+    this.hoverPinned = false;
+    this.resolvePointer();
+  }
+
+  /** Re-hit-test the remembered point against the CURRENT layout. Silent when
+   *  no pointer was ever reported, so an authored hover is never disturbed. */
+  private resolvePointer(): void {
+    const x = this.pointerX;
+    const y = this.pointerY;
+    if (x === null || y === null) {
+      // The pointer left with no explicit action to fall back on: clear the
+      // hover instead of letting the last resolved node keep its tint.
+      if (this.hoverAction !== null && !this.hoverPinned) {
+        this.hoverAction = null;
+        this.applyPressed();
+      }
+      return;
+    }
+    const hit = this.hitTest(x, y);
+    const next = hit ? hit.action : null;
+    if (next === this.hoverAction) return;
+    this.hoverAction = next;
+    this.applyPressed();
+  }
+
+  /** The action id the pointer resolves to right now. */
+  get hoveredAction(): string | null { return this.hoverAction; }
 
   /** Flip a Switch (active 0<->1) whose action id matches. Returns the new
    *  value, or null when no such switch exists. */
@@ -805,7 +866,6 @@ class BrowserEngine implements RoseBrowserEngine {
     if (this.trees.length > 0) this.selectTree(width);
     if (!this.scene || !this.theme || !this.measure) this.init();
     this.applyTextInputs();
-    this.applyPressed();
     this.applyInteraction();
     const scene = this.scene!;
     const theme = this.theme!;
@@ -816,27 +876,26 @@ class BrowserEngine implements RoseBrowserEngine {
       density: this.density,
       scrollY: this.scrollY,
     };
-    let clampedViewport = viewport;
     let layout = layoutScene(scene, viewport, measure);
-    let display = paintScene(scene, layout, theme);
-    let bytes = encodeDisplayList(display);
     this.content = layout.count > 0 ? layout.contentH[0] : 0;
     // A breakpoint swap can shrink the document under an existing scroll.
     // Re-clamp and repaint once so a stale offset never leaves a blank window.
     const maxScroll = Math.max(0, Math.ceil(this.content - viewport.height));
     if (this.scrollY > maxScroll) {
       this.scrollY = maxScroll;
-      clampedViewport = { ...viewport, scrollY: maxScroll };
-      layout = layoutScene(scene, clampedViewport, measure);
-      display = paintScene(scene, layout, theme);
-      bytes = encodeDisplayList(display);
+      layout = layoutScene(scene, { ...viewport, scrollY: maxScroll }, measure);
       this.content = layout.count > 0 ? layout.contentH[0] : 0;
     }
+    // The pointer is a position, not a node: resolve it against THIS layout, then paint.
+    this.lastLayout = layout;
+    this.resolvePointer();
+    this.applyPressed();
+    const display = paintScene(scene, layout, theme);
+    const bytes = encodeDisplayList(display);
     this.bytes = bytes.length;
     this.width = display.width;
     this.height = display.height;
     this.ops = display.count;
-    this.lastLayout = layout;
     return bytes;
   }
 

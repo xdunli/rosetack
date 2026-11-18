@@ -1013,19 +1013,81 @@ ok('pointer hover lights a control without a press', () => {
   assert.equal(frameHash(e.relayout(1280, 800)), base, 'releasing both states did not revert');
 });
 
+ok('hover follows the document when it scrolls under the pointer', () => {
+  // The pointer did not move; the DOCUMENT did. A wheel tick slides a different row under a
+  // resting cursor, and the tint has to go with it …
+  const tree = roseColumn({ pad: 0, gap: 0 },
+    roseButton({ action: 'fp.a', text: 'a', width: 300, height: 100 }),
+    roseButton({ action: 'fp.b', text: 'b', width: 300, height: 100 }),
+    roseButton({ action: 'fp.c', text: 'c', width: 300, height: 100 }),
+  );
+  const e = roseBrowserEngine({
+    tree, theme: JSON.parse(JSON.stringify(theme)), measure: measureText,
+  });
+  e.init();
+  const engine = e as unknown as {
+    setPointer(x: number | null, y: number | null): void;
+    readonly hoveredAction: string | null;
+  };
+  assert.equal(typeof engine.setPointer, 'function',
+    'the engine cannot be told where the pointer is, so a scroll leaves the hover behind');
+  const pristine = frameHash(e.relayout(1280, 200));
+  // Point at the second row.
+  engine.setPointer(10, 150);
+  assert.equal(engine.hoveredAction, 'fp.b', 'the pointer did not resolve to the row under it');
+  const overB = frameHash(e.relayout(1280, 200));
+  assert.notEqual(overB, pristine, 'the pointer resolved to the right row but painted nothing');
+  // One wheel tick: the third row is under the same resting point now. The resolution rides
+  // the layout pass - the shell relayouts after setScroll …
+  e.setScroll(100);
+  const overC = frameHash(e.relayout(1280, 200));
+  assert.equal(engine.hoveredAction, 'fp.c',
+    'the hover stuck to the row that scrolled away from the pointer');
+  assert.notEqual(overC, overB, 'the hover moved in the engine but not on screen');
+  // Scrolling back puts the old row under the pointer again, exactly.
+  e.setScroll(0);
+  const backToB = frameHash(e.relayout(1280, 200));
+  assert.equal(engine.hoveredAction, 'fp.b', 'scrolling back lost the hover');
+  assert.equal(backToB, overB, 'scrolling back did not restore the frame byte-for-byte');
+  // A pointer on no control at all clears it, and the frame reverts exactly.
+  engine.setPointer(null, null);
+  assert.equal(engine.hoveredAction, null, 'the pointer left but the hover stayed');
+  assert.equal(frameHash(e.relayout(1280, 200)), pristine,
+    'clearing the pointer did not revert the frame');
+});
+
+ok('every pointer shell reports a position, not a highlight', () => {
+  // Same rule as the hover entry itself: the shell hands the engine the point and lets the
+  // one precedence table decide.
+  const web = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'web.ts'), 'utf8');
+  assert.ok(web.includes('roseui.setPointer('),
+    'web shell still resolves the hover action itself');
+  const mac = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'mac.ts'), 'utf8');
+  assert.ok(mac.includes('engine.setPointer('), 'mac shell never reports the pointer');
+  const pc = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'harmony-pc.ts'), 'utf8');
+  assert.ok(pc.includes('roseuiSetPointer'), 'HarmonyOS PC page never reports the pointer');
+  const iife = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'browserIife.ts'), 'utf8');
+  assert.ok(iife.includes('globalThis.roseuiSetPointer'),
+    'the IIFE bridge has no pointer entry, so no native shell can report one');
+});
+
 ok('every pointer shell routes hover through the one engine entry', () => {
   // Hover is a STATE the painter already resolves (state 1), so a shell must not draw a
   // highlight of its own: one entry point, one precedence table …
   const web = fs.readFileSync(
     path.join(process.cwd(), 'src', 'roseui', 'targets', 'web.ts'), 'utf8');
-  assert.ok(web.includes("roseui.setHover("), 'web shell never calls the engine hover');
+  assert.ok(web.includes('roseui.setPointer('), 'web shell never calls the engine hover');
   assert.ok(web.includes("'pointerleave'"), 'web shell never clears the hover');
-  assert.ok(web.includes('roseui.setHover(next);\n    resize();'),
+  assert.ok(web.includes('if (after !== before) resize();'),
     'web shell writes the hover without repainting it');
   const mac = fs.readFileSync(
     path.join(process.cwd(), 'src', 'roseui', 'targets', 'mac.ts'), 'utf8');
-  assert.ok(mac.includes('engine?.setHover('), 'mac shell never reaches the engine hover');
-  assert.ok(mac.includes('func setHover('), 'mac bridge has no hover entry');
+  assert.ok(mac.includes('engine.setPointer('), 'mac shell never reaches the engine hover');
+  assert.ok(mac.includes('func setPointer('), 'mac bridge has no pointer entry');
   assert.ok(mac.includes('mouseExited'), 'mac shell never clears the hover');
   assert.ok(mac.includes('.mouseEnteredAndExited'),
     'mac tracking area cannot deliver mouseExited without the exit mask');
@@ -1037,10 +1099,10 @@ ok('every pointer shell routes hover through the one engine entry', () => {
     'the shared painter still takes a hovered node (second highlight)');
   assert.ok(!harmony.includes('roseHoverNode'),
     'the bespoke hover scan survived');
-  assert.ok(harmony.includes('roseuiSetHover('), 'the engine host exposes no hover bridge');
+  assert.ok(harmony.includes('roseuiSetPointer('), 'the engine host exposes no pointer bridge');
   const pc = fs.readFileSync(
     path.join(process.cwd(), 'src', 'roseui', 'targets', 'harmony-pc.ts'), 'utf8');
-  assert.ok(pc.includes('roseuiSetHover'), 'HarmonyOS PC page never reports the hover');
+  assert.ok(pc.includes('roseuiSetPointer'), 'HarmonyOS PC page never reports the pointer');
   assert.ok(!pc.includes('roseHoverNode(this.frame'),
     'HarmonyOS PC still hit-tests its own highlight');
 });

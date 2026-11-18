@@ -384,8 +384,8 @@ struct Index {
   @State private scaleY: number = 1;
   @State private canvasH: number = 1;
   @State private status: string = 'ready';
-${live ? `  /** The action id the pointer rests on. The hover lives in the engine, so the
-   *  page only remembers the last value it reported to avoid repaint thrash. */
+${live ? `  /** The action id the pointer last resolved to, so a move inside one control
+   *  does not repaint. The engine owns the resolution. */
   private hoverAction: string = '';
 ` : ''}  private frame: RoseFrame = roseEmbeddedFrame();
   private sink: RoseActionSink = new PcActionSink();
@@ -429,17 +429,24 @@ ${live ? `    // Live relayout: the host repaints the exact content area; the fr
     this.status = state.width + 'x' + state.height + ' dpr=' + state.dpr;
   }
 ${live ? `
-  /** Pointer hover: the hit test the shell already ran now feeds the engine
-   *  entry instead of drawing a second highlight on top of the frame. */
+  /** Pointer hover: report the POSITION and let the engine resolve it. The
+   *  engine re-resolves after every relayout, so a scroll keeps the hover on
+   *  whatever is actually under the cursor - a shell-side hit test would pin
+   *  the tint to the row that scrolled away. */
   private onCanvasHover(x: number, y: number): void {
-    const hit = roseHit(this.frame, x, y);
-    const action: string = hit.found ? hit.action : '';
-    if (action === this.hoverAction) {
-      return;
-    }
-    this.hoverAction = action;
-    this.host.roseuiSetHover(action.length > 0 ? action : null, () => {
-      this.relayout(pcWindowController().current());
+    const hasPoint = Number.isFinite(x) && Number.isFinite(y);
+    this.host.roseuiHoveredAction((before: string | null) => {
+      const was: string = before !== null ? before : '';
+      this.host.roseuiSetPointer(hasPoint ? x : null, hasPoint ? y : null, () => {
+        this.host.roseuiHoveredAction((after: string | null) => {
+          const now: string = after !== null ? after : '';
+          if (now === this.hoverAction && now === was) {
+            return;
+          }
+          this.hoverAction = now;
+          this.relayout(pcWindowController().current());
+        });
+      });
     });
   }
 
@@ -521,13 +528,10 @@ ${live ? `              onEngineTap: (action: string, x: number, y: number) => {
           .width('100%')
           .height(this.canvasH)
 ${live ? `          .onHover((isHover: boolean) => {
-            // Leaving the canvas clears the hover; the engine reverts the
+            // Leaving the canvas lifts the pointer; the engine reverts the
             // frame to the authored state on the next relayout.
             if (!isHover && this.hoverAction.length > 0) {
-              this.hoverAction = '';
-              this.host.roseuiSetHover(null, () => {
-                this.relayout(pcWindowController().current());
-              });
+              this.onCanvasHover(Number.NaN, Number.NaN);
             }
           })
           .onMouse((event: MouseEvent) => {
@@ -635,9 +639,9 @@ jobs:
           # second highlight of its own on top of the painted frame.
           ! grep -q 'roseHoverNode' entry/src/main/ets/rosetack/RoseTackCanvas.ets
           ! grep -q 'hoveredNode' entry/src/main/ets/pages/Index.ets
-${live ? `          # The live product routes pointer moves through the JSON bridge, so
-          # the engine paints state 1 exactly like a press.
-          grep -q 'roseuiSetHover' entry/src/main/ets/pages/Index.ets
+${live ? `          # The live product reports the POINTER, not a node: the engine
+          # re-resolves it after every relayout, so a scroll keeps the hover.
+          grep -q 'roseuiSetPointer' entry/src/main/ets/pages/Index.ets
           grep -q 'onHover' entry/src/main/ets/pages/Index.ets
 ` : ''}
           grep -q 'windowSizeChange' entry/src/main/ets/pc/WindowController.ets

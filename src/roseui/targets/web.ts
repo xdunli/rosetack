@@ -572,23 +572,22 @@ window.addEventListener('pointerup', function () {
     resize();
   }
 });
-// The control under the pointer, as the shell last told the engine. A move
-// that stays on the same node must not repaint: hover changes on enter/leave,
-// not on every pixel, or the frame thrashes under a slow mouse.
-let hoverAction = null;
-function setHover(hit) {
-  const next = hit && hit.action ? hit.action : null;
-  canvas.title = next === null ? '' : next;
-  if (next === hoverAction) return;
-  hoverAction = next;
-  if (roseui && typeof roseui.setHover === 'function') {
-    roseui.setHover(next);
-    resize();
-  }
+// The pointer position, as the shell last told the engine. The ENGINE owns the
+// resolution: it re-hit-tests the point after every layout, so a wheel tick
+// that slides a new row under a resting cursor moves the tint with it. A shell
+// that resolved the action itself would pin the hover to the row that left.
+function reportPointer(px, py) {
+  if (!(roseui && typeof roseui.setPointer === 'function')) return;
+  const before = typeof roseui.hoveredAction === 'function' ? roseui.hoveredAction() : null;
+  roseui.setPointer(px, py);
+  const after = typeof roseui.hoveredAction === 'function' ? roseui.hoveredAction() : null;
+  canvas.title = after === null ? '' : after;
+  // A move that stays on one control is not a state change: repainting every
+  // pixel is what makes a hover feel like a press.
+  if (after !== before) resize();
 }
 canvas.addEventListener('pointermove', function (event) {
-  const hit = hitTest(event.offsetX, event.offsetY);
-  setHover(hit);
+  reportPointer(event.offsetX, event.offsetY);
   if (draggingSlider && roseui && typeof roseui.nodeRect === 'function') {
     const rect = roseui.nodeRect(draggingSlider);
     if (rect) {
@@ -600,7 +599,7 @@ canvas.addEventListener('pointermove', function (event) {
 });
 // The pointer left the canvas: the hover is momentary and must not survive.
 canvas.addEventListener('pointerleave', function () {
-  setHover(null);
+  reportPointer(null, null);
 });
 canvas.addEventListener('touchstart', function (event) {
   // Pointer Events already dispatch the press (and run the live interaction).
@@ -743,6 +742,8 @@ window.addEventListener('wheel', function (event) {
     : event.deltaMode === 2 ? Math.max(1, cssH) : 1;
   scrollY0 += event.deltaY * unit;
   roseui.setScroll(scrollY0);
+  // The engine re-resolves the remembered pointer on relayout, so the hover
+  // follows the document; the frame only needs the repaint.
   resize();
 }, { passive: false });
 let touchScrollStart = null;

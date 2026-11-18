@@ -530,25 +530,37 @@ final class RoseView: NSView {
     }
 
     /// Pointer hover: the tracking area already delivers mouseMoved, so the
-    /// hit test that fed the tooltip now feeds the engine too. One entry, one
-    /// precedence table - a hover must look the same on every shell.
+    /// point that fed the tooltip now feeds the engine. The ENGINE resolves it,
+    /// because only the engine knows the layout a scroll just changed - a shell
+    /// that resolved the action itself would leave the tint on the row that
+    /// slid out from under the cursor.
     override func mouseMoved(with event: NSEvent) {
-        let hitResult = hit(in: event.locationInWindow)
-        toolTip = hitResult?.action
-        setHover(hitResult?.action)
+        let local = convert(event.locationInWindow, from: nil)
+        let scale = pxPerPoint()
+        reportPointer(local.x / max(0.0001, scale.x), local.y / max(0.0001, scale.y))
     }
 
     override func mouseExited(with event: NSEvent) {
-        toolTip = nil
-        setHover(nil)
+        reportPointer(nil, nil)
     }
 
-    /// Tell the engine which node the pointer rests on, and repaint only when
-    /// the answer changed: a move inside one control is not a state change.
-    private func setHover(_ action: String?) {
-        if action == hoverAction { return }
-        hoverAction = action
-        engine?.setHover(action)
+    /// Hand the engine the pointer position and repaint only when the node it
+    /// resolves to changed: a move inside one control is not a state change.
+    private func reportPointer(_ x: Double?, _ y: Double?) {
+        guard let engine = engine else {
+            return
+        }
+        if let px = x, let py = y {
+            engine.setPointer(px, py)
+        } else {
+            engine.setPointer(nil, nil)
+        }
+        let after = engine.hoveredAction()
+        if after == hoverAction {
+            return
+        }
+        hoverAction = after
+        toolTip = after
         relayoutLive()
     }
 
@@ -1247,15 +1259,23 @@ final class RoseEngine {
         }
     }
 
-    /// Hover rides the same bridge shape as setPressed: a string or NSNull.
-    func setHover(_ action: String?) {
-        let fn = context.objectForKeyedSubscript("roseuiSetHover")
+    /// The engine re-resolves the point on every relayout, so a scroll keeps
+    /// the hover on whatever is actually under the cursor.
+    func setPointer(_ x: Double?, _ y: Double?) {
+        let fn = context.objectForKeyedSubscript("roseuiSetPointer")
         if fn == nil || !fn!.isObject { return }
-        if let value = action {
-            fn!.call(withArguments: [value])
+        if let px = x, let py = y {
+            fn!.call(withArguments: [px, py])
         } else {
-            fn!.call(withArguments: [NSNull()])
+            fn!.call(withArguments: [NSNull(), NSNull()])
         }
+    }
+
+    /// The action id the pointer resolves to, or nil when it rests on nothing.
+    func hoveredAction() -> String? {
+        let fn = context.objectForKeyedSubscript("roseuiHoveredAction")
+        if fn == nil || !fn!.isObject { return nil }
+        return fn!.call(withArguments: [])?.toString()
     }
 
     func setFocus(_ action: String?) {

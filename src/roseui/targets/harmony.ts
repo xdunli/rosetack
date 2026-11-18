@@ -710,13 +710,31 @@ export class RoseEngineBridge {
     this.call('roseuiSetText(' + q(action) + ',' + q(text) + ')', () => { onDone(); });
   }
 
-  /** The pointer entered a control: the engine paints the hover state itself,
-   *  so no shell keeps a second highlight of its own. */
-  roseuiSetHover(action: string | null, onDone: () => void): void {
-    const expr = action === null
-      ? 'roseuiSetHover(null)'
-      : 'roseuiSetHover(' + q(action) + ')';
+  /** Report the pointer POSITION, not a node: the engine re-resolves it after
+   *  every relayout, so a scroll keeps the hover on the control actually under
+   *  the cursor. No shell keeps a second highlight of its own. */
+  roseuiSetPointer(x: number | null, y: number | null, onDone: () => void): void {
+    const expr = x === null || y === null
+      ? 'roseuiSetPointer(null, null)'
+      : 'roseuiSetPointer(' + x.toString() + ',' + y.toString() + ')';
     this.call(expr, () => { onDone(); });
+  }
+
+  /** The action id the pointer resolves to, or null. A shell reads it to skip
+   *  a repaint when a move stayed on the same control. */
+  roseuiHoveredAction(onValue: (action: string | null) => void): void {
+    this.call('roseuiHoveredAction()', (raw: string) => {
+      let action: string | null = null;
+      try {
+        const parsed: string | null = JSON.parse(raw) as string | null;
+        if (parsed !== null && parsed !== undefined && parsed.length > 0) {
+          action = parsed;
+        }
+      } catch (e) {
+        // An unparseable answer means "no hover".
+      }
+      onValue(action);
+    });
   }
 
   roseuiSetFocus(action: string | null, onDone: () => void): void {

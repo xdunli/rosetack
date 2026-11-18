@@ -569,7 +569,52 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
             for (let i = 0; i < 8; i++) move();
             assert.equal(relayouts, after,
               `web: a repeated move over one control repainted ${relayouts - after} times`);
+            assert.ok(ui.hoveredAction === 'buttons.brand.normal',
+              'web: the shell resolved the hover itself instead of the engine');
             assert.equal(enc(), hovered, 'web: a repeated move thrashed the frame');
+            // The pointer did not move; the DOCUMENT did. Scrolling must carry the hover
+            // with it - the shell reports a point …
+            window.innerHeight = 700;
+            ui.relayout(1280, 700);
+            // Park the pointer where a scroll really changes the node under it:
+            // a point inside one giant card would prove nothing.
+            const actionAt = (y) => {
+              const h = ui.hitTest(40, y);
+              return h ? h.action : null;
+            };
+            let spotY = -1;
+            for (let y = 4; y < 690 && spotY < 0; y += 4) {
+              const now = actionAt(y);
+              if (now === null) continue;
+              ui.setScroll(240);
+              ui.relayout(1280, 700);
+              const moved = actionAt(y);
+              ui.setScroll(0);
+              ui.relayout(1280, 700);
+              if (moved !== now) spotY = y;
+            }
+            assert.ok(spotY >= 0, 'web: no pointer row changes under a 240px scroll');
+            ui.setPointer(40, spotY);
+            const parked = ui.hoveredAction;
+            assert.ok(parked, 'web: the parked pointer resolved to no control');
+            const beforeScroll = Buffer.from(ui.relayout(1280, 700)).toString('base64');
+            ui.setScroll(240);
+            const scrolled = Buffer.from(ui.relayout(1280, 700)).toString('base64');
+            const afterScroll = ui.hoveredAction;
+            assert.notEqual(scrolled, beforeScroll,
+              'web: scrolling under a resting pointer left the frame untouched');
+            const underAfter = ui.hitTest(40, spotY);
+            assert.equal(afterScroll, underAfter ? underAfter.action : null,
+              'web: the hover is not the node under the pointer after the scroll');
+            assert.notEqual(afterScroll, parked,
+              'web: the hover stuck to the node that scrolled away from the pointer');
+            ui.setScroll(0);
+            ui.relayout(1280, 700);
+            assert.equal(ui.hoveredAction, parked,
+              'web: scrolling back did not restore the hover');
+            ui.setHover(null);
+            window.innerHeight = 4200;
+            ui.relayout(1280, 4200);
             // Leaving the canvas is the clear.
             for (const h of (canvasEvents.pointerleave || [])) h({});
             assert.equal(enc(), base, 'web: pointerleave did not revert the hover');
