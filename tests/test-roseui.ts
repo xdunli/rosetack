@@ -912,6 +912,51 @@ const ALL_TARGETS = [
   'mac', 'linux', 'win', 'weapp', 'alipay', 'qq', 'web', 'host',
 ] as const;
 
+ok('both CI hosts run every suite the repo actually has', () => {
+  // A green check means "the tests passed", and that is only true if the check runs the
+  // tests.
+  const gh = fs.readFileSync(
+    path.join(process.cwd(), '.github', 'workflows', 'ci.yml'), 'utf8');
+  const cnb = fs.readFileSync(path.join(process.cwd(), '.cnb.yml'), 'utf8');
+  const runner = fs.readFileSync(
+    path.join(process.cwd(), 'tests', 'test-all.mjs'), 'utf8');
+  const pkg = JSON.parse(fs.readFileSync(
+    path.join(process.cwd(), 'package.json'), 'utf8')) as {
+      scripts: Record<string, string>;
+    };
+
+  // The runner is the source of truth, so it must know every suite.
+  const listed = [...runner.matchAll(/^\s*\['([^']+)',/gm)].map((m) => m[1]!);
+  assert.ok(listed.length >= 15, `test-all lists only ${listed.length} suites`);
+
+  // CNB invokes the runner itself, so it inherits the whole list by
+  // construction - no second copy to drift.
+  assert.ok(cnb.includes('node tests/test-all.mjs'),
+    'the CNB pipeline never invokes the suite runner');
+  for (const event of ['push:', 'pull_request:']) {
+    assert.ok(cnb.includes(event), `the CNB pipeline has no ${event} trigger`);
+  }
+  // A push to a PR's source branch fires pull_request too, so a push trigger on the `$`
+  // fallback branch ran the whole suite twice per PR commit …
+  const fallback = cnb.slice(cnb.indexOf('\n$:'));
+  assert.ok(fallback.length > 0, 'the CNB pipeline has no $ fallback branch');
+  assert.ok(!/^\s*push:/m.test(fallback),
+    'the $ fallback branch triggers push, so every PR commit runs twice');
+
+  // GitHub names the suites one by one, so every declared test script has to
+  // appear there by name - otherwise the matrix is a gate with holes in it.
+  const unrun: string[] = [];
+  for (const [name, cmd] of Object.entries(pkg.scripts)) {
+    if (!name.startsWith('test')) continue;
+    if (name === 'test' || name === 'test:all') continue;
+    if (!gh.includes('npm run ' + name) && !gh.includes(cmd)) unrun.push(name);
+  }
+  assert.deepEqual(unrun, [], `the GitHub matrix never runs ${unrun.join(', ')}`);
+  for (const suite of ['test:roseui', 'test:roseui:runtime', 'test:e2e']) {
+    assert.ok(gh.includes('npm run ' + suite), `the matrix never runs ${suite}`);
+  }
+});
+
 ok('every one-stop target is registered and emits real files', () => {
   for (const t of ALL_TARGETS) assert.ok(ROSETACK_TARGETS.includes(t as never), `missing target ${t}`);
   assert.equal(ROSETACK_TARGETS.length, ALL_TARGETS.length);
