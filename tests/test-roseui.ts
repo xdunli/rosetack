@@ -634,6 +634,74 @@ ok('textAlign stays inside the content box at both extremes', () => {
   assert.ok(tightLeft >= 0, 'an overflow run started before its content box');
 });
 
+ok('a shrink child gives back its overflow on the main axis', () => {
+  // `RoseStyle.shrink` is resolved from props but no pass reads it, so an overflowing row
+  // used to paint its children straight past the parent's edge.
+  const rowW = 200;
+  const childW = 150;
+  // A Row resolves `gap` from the spacing scale (index 3 = 8px). The gap takes main space
+  // but never gives it back, so the children must fit inside rowW - gap, not rowW.
+  const lineGap = 8;
+  const fits = rowW - lineGap;
+  const row = (propsFor: (i: number) => Record<string, unknown>) => {
+    const sc = buildScene(roseRow({ width: rowW, height: 60 },
+      roseText({ text: 'A', width: childW, height: 30, ...propsFor(0) }),
+      roseText({ text: 'B', width: childW, height: 30, ...propsFor(1) })), theme);
+    return layoutScene(sc, { width: rowW, height: 60, density: 1 }, measureText);
+  };
+  const widths = (l: ReturnType<typeof row>): [number, number] =>
+    [l.box[1 * 4 + 2]!, l.box[2 * 4 + 2]!];
+
+  // Baseline: no shrink authored, so the overflow is preserved verbatim. This
+  // is the behaviour every existing frame depends on.
+  const overflow = widths(row(() => ({})));
+  assert.deepEqual(overflow, [childW, childW], 'an unshrunk row must keep its authored widths');
+
+  // Both children shrink equally: the 100px excess is split 50/50.
+  const even = widths(row(() => ({ shrink: 1 })));
+  assert.ok(even[0] < childW && even[1] < childW, 'shrink did not reduce either child');
+  assert.ok(Math.abs(even[0] - even[1]) <= 1,
+    `equal shrink factors must shrink equally (${even[0]} vs ${even[1]})`);
+  assert.ok(Math.abs(even[0] + even[1] - fits) <= 2,
+    `a shrunk row must fit its content box (${even[0] + even[1]} != ${fits})`);
+
+  // Weighted: the child that asked twice as hard gives back twice as much.
+  const weighted = widths(row((i) => ({ shrink: i === 0 ? 2 : 1 })));
+  assert.ok(weighted[0] < weighted[1], 'a larger shrink factor must yield less width');
+  assert.ok(Math.abs(weighted[0] + weighted[1] - fits) <= 2,
+    `a weighted shrink must still fit the box (${weighted[0] + weighted[1]} != ${fits})`);
+
+  // Only the child that asked shrinks; the other keeps its authored width.
+  const partial = widths(row((i) => (i === 1 ? { shrink: 1 } : {})));
+  assert.equal(partial[0], childW, 'a child without shrink must not be reduced');
+  assert.ok(Math.abs(partial[1] - (fits - childW)) <= 2,
+    `the shrinking child must absorb the whole excess (${partial[1]})`);
+
+  // A floor wins over the weight: minWidth is never violated.
+  const floored = widths(row((i) => ({ shrink: 1, minWidth: i === 0 ? 120 : 0 })));
+  assert.ok(floored[0] >= 120, `shrink went below minWidth (${floored[0]})`);
+  assert.ok(Math.abs(floored[0] + floored[1] - fits) <= 2,
+    `a floored child hands its leftover deficit to its sibling (${floored[0] + floored[1]} != ${fits})`);
+
+  // The main axis is direction-dependent: a Column shrinks on height and is
+  // floored by minHeight, with the same weights and the same gap arithmetic.
+  const heights = (propsFor: (i: number) => Record<string, unknown>) => {
+    const sc = buildScene(roseColumn({ width: 80, height: 100 },
+      roseText({ text: 'A', width: 60, height: 90, ...propsFor(0) }),
+      roseText({ text: 'B', width: 60, height: 90, ...propsFor(1) })), theme);
+    const l = layoutScene(sc, { width: 80, height: 100, density: 1 }, measureText);
+    return [l.box[1 * 4 + 3]!, l.box[2 * 4 + 3]!] as [number, number];
+  };
+  assert.deepEqual(heights(() => ({})), [90, 90], 'an unshrunk column must keep its authored heights');
+  const colEven = heights(() => ({ shrink: 1 }));
+  assert.ok(colEven[0] + colEven[1] <= 100 - 8 + 2,
+    `a shrunk column must fit its content box (${colEven[0] + colEven[1]})`);
+  assert.ok(Math.abs(colEven[0] - colEven[1]) <= 1,
+    `equal shrink factors must shrink a column equally (${colEven[0]} vs ${colEven[1]})`);
+  const colFloor = heights((i) => ({ shrink: 1, minHeight: i === 0 ? 60 : 0 }));
+  assert.ok(colFloor[0] >= 60, `column shrink went below minHeight (${colFloor[0]})`);
+});
+
 ok('a different theme changes the frame, deterministically', () => {
   const dark = buildFrame(scene, darkTheme(), viewport);
   const dark2 = buildFrame(scene, darkTheme(), viewport);

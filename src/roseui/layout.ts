@@ -51,6 +51,9 @@ export function layoutScene(
   const intrinsicW = new Float64Array(n);
   const intrinsicH = new Float64Array(n);
   const lineOf = new Int32Array(n);
+  // Per-line shrink bookkeeping: a child that reached its min size stops absorbing the
+  // deficit, and the leftover moves to the children still able to give.
+  const shrunk = new Uint8Array(n);
 
   // ---- pass 1: bottom-up intrinsic measurement ------------------------- Reverse preorder
   // visits children before their parent, so one linear scan is enough - no stack …
@@ -218,13 +221,50 @@ export function layoutScene(
       let usedMain = 0;
       for (let j = from; j < to; j++) usedMain += nonNeg(sizes[j]);
       const gapTotal = to - from > 1 ? gap * (to - from - 1) : 0;
-      const free = nonNeg(mainInner - gapTotal - usedMain);
-      let growSum = 0;
-      for (let j = from; j < to; j++) growSum += Math.max(0, f(styles[kids[j]].grow));
-      const perGrow = growSum > 0 ? free / growSum : 0;
+      // Free space is either positive (grow) or negative (shrink) on one line,
+      // never both, so exactly one branch below may touch `sizes`.
+      const slack = mainInner - gapTotal - usedMain;
+      if (slack < 0) {
+        // Shrink: the children that authored a shrink factor give the overflow back,
+        // weighted by their own factor and floored at their min size.
+        let deficit = -slack;
+        for (let pass = 0; pass <= to - from && deficit > 0; pass++) {
+          let shrinkSum = 0;
+          for (let j = from; j < to; j++) {
+            if (shrunk[j] !== 0) continue;
+            shrinkSum += Math.max(0, f(styles[kids[j]].shrink));
+          }
+          if (shrinkSum <= 0) break;
+          const perShrink = deficit / shrinkSum;
+          let given = 0;
+          for (let j = from; j < to; j++) {
+            if (shrunk[j] !== 0) continue;
+            const factor = Math.max(0, f(styles[kids[j]].shrink));
+            if (factor <= 0) continue;
+            const floor = horizontal ? styles[kids[j]].minW : styles[kids[j]].minH;
+            const room = nonNeg(sizes[j] - nonNeg(floor));
+            const take = Math.min(perShrink * factor, room);
+            sizes[j] -= take;
+            given += take;
+            // A child that spent its whole room stops competing; one that was
+            // only partially spent keeps absorbing on the next pass.
+            if (take >= room) shrunk[j] = 1;
+          }
+          if (given <= 0) break;
+          deficit -= given;
+        }
+        // Deficit this line could not return (every shrink child floored) is
+        // simply left as overflow - the node still paints past its parent,
+        // which is the documented floor behaviour, not a silent clip.
+      } else {
+        let growSum = 0;
+        for (let j = from; j < to; j++) growSum += Math.max(0, f(styles[kids[j]].grow));
+        const perGrow = growSum > 0 ? slack / growSum : 0;
+        for (let j = from; j < to; j++) {
+          sizes[j] += perGrow * Math.max(0, f(styles[kids[j]].grow));
+        }
+      }
       for (let j = from; j < to; j++) {
-        const growExtra = perGrow * Math.max(0, f(styles[kids[j]].grow));
-        sizes[j] += growExtra;
         // autoCross was seeded with the direction-correct intrinsic size above. Wrapping
         // only changes line membership …
         if (autoCross[j] === 1) {
@@ -232,6 +272,9 @@ export function layoutScene(
         }
       }
     }
+    // Sizes are final for this node, so the per-line shrink flags are reset
+    // for the next node that reuses the buffer.
+    for (let j = 0; j < k; j++) shrunk[j] = 0;
     const lineHeights: number[] = [];
     for (const { from, to } of perLine) {
       let lineMax = 0;

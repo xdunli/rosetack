@@ -311,10 +311,15 @@ export interface RosePatch {
  *   (0,0,viewport.width,viewport.height) minus its margin. A container's inner
  *   box = its box minus padding. Children with w/h >= 0 get that exact size on
  *   that axis (percentages are NOT supported); w/h = -1 uses the node's measured
- *   intrinsic size, and ONLY grow children absorb leftover main space. Rows with
- *   wrap=1 flow onto extra lines when the main axis runs out. justify and align
- *   place children on main/cross axes; gap is space[3] * (props.gap/3) when
- *   gap is a scale index (i.e. style.gap holds the resolved pixel value).
+ *   intrinsic size. Leftover main space goes ONLY to grow children; when a line
+ *   needs MORE main space than its content box has, the deficit is given back
+ *   by the children that authored `shrink`, weighted by their own factor and
+ *   floored at minW/minH, with an unfilled remainder redistributed to the
+ *   siblings that can still give. One line is either a grow line or a shrink
+ *   line, never both. Rows with wrap=1 flow onto extra lines when the main
+ *   axis runs out. justify and align place children on main/cross axes; gap is
+ *   space[3] * (props.gap/3) when gap is a scale index (i.e. style.gap holds
+ *   the resolved pixel value).
  *   Absolute children use style.x/y inside the parent's box and take no flow
  *   space. A child outside the parent's clip is visible=0 but still boxed.
  *   measure(text, fontSize, fontWeight) must be the host renderer's function,
