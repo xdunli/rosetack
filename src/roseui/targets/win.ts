@@ -93,7 +93,16 @@ function embeddedFrames(opts: RoseShellOptions): EmbeddedFrame[] {
   }];
 }
 
-function csproj(opts: RoseShellOptions): string {
+function csproj(opts: RoseShellOptions, live: boolean): string {
+  const engine = live
+    ? `  <ItemGroup>
+    <!-- The live engine host. A pure managed JavaScript interpreter, so the
+         shell runs the same ROSE engine bundle as every other surface without
+         a native runtime, a second process or a second layout implementation. -->
+    <PackageReference Include="Jint" Version="4.18.0" />
+  </ItemGroup>
+`
+    : '';
   return String.raw`<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
@@ -106,8 +115,11 @@ function csproj(opts: RoseShellOptions): string {
     <InformationalVersion>${xml(opts.version)}</InformationalVersion>
     <EnableDefaultApplicationDefinition>true</EnableDefaultApplicationDefinition>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <!-- The shell targets Windows; this lets every host compile it too, so a
+         CI run on Linux can still prove the generated project builds. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
-</Project>
+` + engine + String.raw`</Project>
 `;
 }
 
@@ -386,6 +398,16 @@ using System.Windows.Media.Imaging;
 
 namespace RoseApp;
 
+/// A drop shadow as the op stream describes it: a color, an opacity, a blur
+/// radius and a signed depth. Kept a plain record so the painter can draw it
+/// with plain drawing calls - the framework has no effect stack to push onto.
+public readonly record struct RoseShadow(
+    System.Windows.Media.Color Color,
+    double Opacity,
+    double Blur,
+    double Depth,
+    int Direction);
+
 public static class RosePainter
 {
     private static readonly FontFamily UiFont = new("Segoe UI");
@@ -410,7 +432,7 @@ public static class RosePainter
         dc.DrawRectangle(background, null, new Rect(0, 0, w, h));
 
         int clipDepth = 0;
-        DropShadowEffect? shadow = null;
+        RoseShadow? shadow = null;
         foreach (RoseOp op in frame.Ops)
         {
             double x = op.X * sx;
@@ -421,13 +443,13 @@ public static class RosePainter
             switch (op.Op)
             {
                 case 1:
-                    WithShadow(dc, shadow, () => dc.DrawRectangle(BrushOf(op.Color), null, rect));
+                    WithShadow(dc, shadow, rect, 0, target => target.DrawRectangle(BrushOf(op.Color), null, rect));
                     break;
                 case 2:
                 {
                     double radius = ClampRadius(op.Param0 * Math.Min(sx, sy), rect);
-                    WithShadow(dc, shadow,
-                        () => dc.DrawRoundedRectangle(BrushOf(op.Color), null, rect, radius, radius));
+                    WithShadow(dc, shadow, rect, radius,
+                        target => target.DrawRoundedRectangle(BrushOf(op.Color), null, rect, radius, radius));
                     break;
                 }
                 case 3:
@@ -440,8 +462,8 @@ public static class RosePainter
                 case 4:
                 {
                     var center = new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
-                    WithShadow(dc, shadow,
-                        () => dc.DrawEllipse(BrushOf(op.Color), null, center,
+                    WithShadow(dc, shadow, rect, Math.Min(rect.Width, rect.Height) / 2,
+                        target => target.DrawEllipse(BrushOf(op.Color), null, center,
                             Math.Max(0, rect.Width / 2), Math.Max(0, rect.Height / 2)));
                     break;
                 }
@@ -450,7 +472,7 @@ public static class RosePainter
                     var pen = FrozenPen(BrushOf(op.Color), Math.Max(0.5, op.Param0 * Math.Min(sx, sy)));
                     var start = new Point(x, y);
                     var end = new Point(op.W * sx, op.H * sy);
-                    WithShadow(dc, shadow, () => dc.DrawLine(pen, start, end));
+                    WithShadow(dc, shadow, rect, 0, target => target.DrawLine(pen, start, end));
                     break;
                 }
                 case 6:
@@ -464,7 +486,7 @@ public static class RosePainter
                     var gradient = new LinearGradientBrush(
                         FromArgb(op.Color), FromArgb(op.EndColor), op.Param0);
                     gradient.Freeze();
-                    WithShadow(dc, shadow, () => dc.DrawRectangle(gradient, null, rect));
+                    WithShadow(dc, shadow, rect, 0, target => target.DrawRectangle(gradient, null, rect));
                     break;
                 }
                 case 9:
@@ -488,10 +510,10 @@ public static class RosePainter
                     double radius = ClampRadius(op.Param0 * Math.Min(sx, sy), rect);
                     var pen = FrozenPen(BrushOf(op.Color), Math.Max(0.5, op.Param1 * Math.Min(sx, sy)));
                     if (radius > 0)
-                        WithShadow(dc, shadow,
-                            () => dc.DrawRoundedRectangle(null, pen, rect, radius, radius));
+                        WithShadow(dc, shadow, rect, radius,
+                            target => target.DrawRoundedRectangle(null, pen, rect, radius, radius));
                     else
-                        WithShadow(dc, shadow, () => dc.DrawRectangle(null, pen, rect));
+                        WithShadow(dc, shadow, rect, 0, target => target.DrawRectangle(null, pen, rect));
                     break;
                 }
                 default:
@@ -539,38 +561,51 @@ public static class RosePainter
         return pen;
     }
 
-    private static DropShadowEffect MakeShadow(RoseOp op, double sx, double sy)
+    private static RoseShadow MakeShadow(RoseOp op, double sx, double sy)
     {
-        System.Windows.Media.Color color = FromArgb(op.Color);
-        var effect = new DropShadowEffect
-        {
-            Color = color,
-            Opacity = color.A / 255.0,
-            BlurRadius = Math.Max(0, op.Param0 * Math.Min(sx, sy)),
-            ShadowDepth = Math.Abs(op.Param1 * sy),
-            Direction = op.Param1 < 0 ? 90 : 270,
-            RenderingBias = RenderingBias.Performance,
-        };
-        effect.Freeze();
-        return effect;
+        return new RoseShadow(
+            FromArgb(op.Color),
+            FromArgb(op.Color).A / 255.0,
+            Math.Max(0, op.Param0 * Math.Min(sx, sy)),
+            Math.Abs(op.Param1 * sy),
+            op.Param1 < 0 ? -1 : 1);
     }
 
-    private static void WithShadow(DrawingContext dc, DropShadowEffect? shadow, Action draw)
+    /// Paint one op under the active drop shadow.
+    /// DrawingContext has no effect stack on this framework: PushEffect takes a
+    /// legacy BitmapEffect, and neither DrawingGroup nor DrawingVisual can carry
+    /// a DropShadowEffect through a recording context. So the shadow is drawn
+    /// the way a drawing context CAN draw one: a stack of increasingly large,
+    /// increasingly faint copies of the op's box, offset by the shadow depth.
+    /// The geometry is what a shadow is; the blur is what it costs.
+    private static void WithShadow(
+        DrawingContext dc, RoseShadow? shadow, Rect rect, double radius, Action<DrawingContext> draw)
     {
-        if (shadow is null)
+        if (shadow is null || shadow.Value.Opacity <= 0)
         {
-            draw();
+            draw(dc);
             return;
         }
-        dc.PushEffect(shadow);
-        try
+        RoseShadow spec = shadow.Value;
+        var color = System.Windows.Media.Color.FromArgb(
+            (byte)Math.Clamp(spec.Opacity * 255.0, 0, 255), spec.Color.R, spec.Color.G, spec.Color.B);
+        int layers = spec.Blur > 0.5 ? 4 : 1;
+        for (int i = layers; i >= 1; i--)
         {
-            draw();
+            double spread = spec.Blur * i / layers;
+            var box = new Rect(
+                rect.X - spread, rect.Y - spread + spec.Depth * spec.Direction,
+                rect.Width + spread * 2, rect.Height + spread * 2);
+            var brush = new SolidColorBrush(System.Windows.Media.Color.FromArgb(
+                (byte)Math.Clamp(color.A / (double)(layers + 1), 0, 255), color.R, color.G, color.B));
+            brush.Freeze();
+            double r = radius > 0 ? radius + spread : 0;
+            if (r > 0)
+                dc.DrawRoundedRectangle(brush, null, box, r, r);
+            else
+                dc.DrawRectangle(brush, null, box);
         }
-        finally
-        {
-            dc.Pop();
-        }
+        draw(dc);
     }
 
     private static FormattedText Formatted(
@@ -601,7 +636,7 @@ public static class RosePainter
         double weight,
         uint color,
         double pixelsPerDip,
-        DropShadowEffect? shadow)
+        RoseShadow? shadow)
     {
         FormattedText formatted = Formatted(text, fontSize, weight, color, pixelsPerDip);
         formatted.MaxTextWidth = Math.Max(1, rect.Width);
@@ -609,13 +644,13 @@ public static class RosePainter
         formatted.Trimming = TextTrimming.CharacterEllipsis;
         double baseline = rect.Y + (rect.Height + fontSize * 0.72) / 2.0;
         var origin = new Point(rect.X, baseline - formatted.Baseline);
-        WithShadow(dc, shadow, () =>
+        WithShadow(dc, shadow, rect, 0, target =>
         {
             var clip = new RectangleGeometry(rect);
             clip.Freeze();
-            dc.PushClip(clip);
-            dc.DrawText(formatted, origin);
-            dc.Pop();
+            target.PushClip(clip);
+            target.DrawText(formatted, origin);
+            target.Pop();
         });
     }
 
@@ -638,21 +673,21 @@ public static class RosePainter
         Rect rect,
         uint color,
         double pixelsPerDip,
-        DropShadowEffect? shadow)
+        RoseShadow? shadow)
     {
         ImageSource? image = GetImage(source);
         if (image is not null)
         {
-            WithShadow(dc, shadow, () => dc.DrawImage(image, rect));
+            WithShadow(dc, shadow, rect, 0, target => target.DrawImage(image, rect));
             return;
         }
-        WithShadow(dc, shadow, () =>
+        WithShadow(dc, shadow, rect, 0, target =>
         {
             var wash = new SolidColorBrush(System.Windows.Media.Color.FromArgb(32, 0, 0, 0));
             wash.Freeze();
-            dc.DrawRectangle(wash, null, rect);
-            dc.DrawRectangle(null, FrozenPen(BrushOf(color), 1), rect);
-            DrawLabel(dc, source, new Point(rect.X + 4, rect.Y + 4), color, pixelsPerDip);
+            target.DrawRectangle(wash, null, rect);
+            target.DrawRectangle(null, FrozenPen(BrushOf(color), 1), rect);
+            DrawLabel(target, source, new Point(rect.X + 4, rect.Y + 4), color, pixelsPerDip);
         });
     }
 
@@ -715,7 +750,28 @@ public static class RosePainter
 `;
 }
 
-function mainWindowXaml(opts: RoseShellOptions, width: number, height: number): string {
+/** C# string literal, chunked so no single literal exceeds what the compiler
+ *  will happily hold (the engine bundle is ~85 KB of minified JS, the trees
+ *  can reach a few hundred KB, and csc rejects a single literal past ~16 MB
+ *  with a much worse error than a chunk list would). */
+function csChunks(varName: string, value: string, chunk = 8000): string {
+  const parts: string[] = [];
+  for (let i = 0; i < value.length; i += chunk) {
+    parts.push('        ' + cs(value.slice(i, i + chunk)) + ',');
+  }
+  if (parts.length === 0) parts.push('        "",');
+  return '    private static readonly string[] ' + varName + ' =\n    {\n'
+    + parts.join('\n') + '\n    };\n';
+}
+
+function mainWindowXaml(opts: RoseShellOptions, width: number, height: number, live: boolean): string {
+  // Live: the engine paints the window and owns the document offset, so the surface fills
+  // the panel instead of scrolling inside a ScrollViewer.
+  const surface = live
+    ? '    <local:RoseSurface x:Name="Surface" />'
+    : '    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">\n'
+      + '      <local:RoseSurface x:Name="Surface" />\n'
+      + '    </ScrollViewer>';
   return String.raw`<Window x:Class="RoseApp.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -737,15 +793,244 @@ function mainWindowXaml(opts: RoseShellOptions, width: number, height: number): 
         <MenuItem Header="Toggle _dark" InputGestureText="Ctrl+D" Click="OnToggleDark" />
       </MenuItem>
     </Menu>
-    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-      <local:RoseSurface x:Name="Surface" />
-    </ScrollViewer>
+` + surface + String.raw`
   </DockPanel>
 </Window>
 `;
 }
 
-function mainWindowXamlCs(opts: RoseShellOptions, width: number, height: number): string {
+/** RoseEngine.cs: the live engine host. Jint is a pure managed JavaScript
+ *  interpreter, so the shell runs the SAME engine bundle the web, mac, Android
+ *  and HarmonyOS shells run - no second layout implementation, no native
+ *  runtime, no child process. The bridge is synchronous and in-process, which
+ *  is what a 60 Hz pointer needs. */
+function engineCs(bundle: string, trees: string, theme: string): string {
+  return `using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using Jint;
+using Jint.Native;
+
+// Generated by rosetack ui - the ROSE engine (the same TypeScript pipeline every
+// other shell runs), bundled by esbuild, plus the breakpoint trees and theme.
+// Layout happens in JavaScript; this class only moves bytes across the bridge.
+public sealed class RoseEngine
+{
+${csChunks('ENGINE_CHUNKS', bundle)}
+${csChunks('ROSE_TREES_CHUNKS', trees)}
+${csChunks('ROSE_THEME_CHUNKS', theme)}
+
+    private static readonly string Bundle = string.Concat(ENGINE_CHUNKS);
+    private static readonly string Trees = string.Concat(ROSE_TREES_CHUNKS);
+    private static readonly string Theme = string.Concat(ROSE_THEME_CHUNKS);
+
+    private readonly Engine _js = new();
+
+    private RoseEngine()
+    {
+        _js.Execute(Bundle);
+        // The bundle sets ROSE_AUTORUN=false, so nothing self-starts: the host
+        // owns initialization and hands roseuiInit the JSON strings.
+        _js.SetValue("__roseTrees", Trees);
+        _js.SetValue("__roseTheme", Theme);
+        _js.Execute("roseuiInit(__roseTrees, __roseTheme)");
+    }
+
+    /// Build the engine, or null when the bundle is absent or refused to run.
+    /// Callers then keep painting the embedded frame, which is the floor.
+    public static RoseEngine? TryStart()
+    {
+        if (Bundle.Length == 0)
+            return null;
+        try
+        {
+            return new RoseEngine();
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: live engine unavailable - " + error.Message);
+            return null;
+        }
+    }
+
+    /// ROSE FRAME v1 bytes for this exact content size, or null when the
+    /// engine declined (the caller keeps the last good frame).
+    public byte[]? Relayout(double width, double height)
+    {
+        if (!(width > 0) || !(height > 0) || double.IsNaN(width) || double.IsNaN(height))
+            return null;
+        try
+        {
+            string csv = _js.Evaluate("roseuiRelayout("
+                + Number(width) + ", " + Number(height) + ").join(',')").ToString();
+            return Bytes(csv);
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: relayout failed - " + error.Message);
+            return null;
+        }
+    }
+
+    /// Report the pointer POSITION, not a node. The engine re-resolves it after
+    /// every layout, so a scroll keeps the tint on the control that is actually
+    /// under the cursor instead of the row that scrolled away.
+    public void SetPointer(double? x, double? y)
+    {
+        string expr = x.HasValue && y.HasValue
+            ? "roseuiSetPointer(" + Number(x.Value) + ", " + Number(y.Value) + ")"
+            : "roseuiSetPointer(null, null)";
+        try
+        {
+            _js.Execute(expr);
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: setPointer failed - " + error.Message);
+        }
+    }
+
+    /// The action id the pointer resolves to, or null when it rests on nothing.
+    /// A shell reads it to skip a repaint when a move stayed on one control.
+    public string? HoveredAction()
+    {
+        try
+        {
+            JsValue value = _js.Evaluate("roseuiHoveredAction()");
+            if (value.IsNull() || value.IsUndefined())
+                return null;
+            string text = value.ToString();
+            return text.Length == 0 ? null : text;
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: hoveredAction failed - " + error.Message);
+            return null;
+        }
+    }
+
+    /// Deepest interactive node at this point, or null. Jint hands the engine's
+    /// own object back, so nothing is re-parsed out of JSON text.
+    public RoseHit? HitTest(double x, double y)
+    {
+        try
+        {
+            JsValue value = _js.Evaluate("roseuiHitTest(" + Number(x) + ", " + Number(y) + ")");
+            if (value.IsNull() || value.IsUndefined() || !value.IsObject())
+                return null;
+            JsValue action = value.AsObject().Get("action");
+            if (action.IsNull() || action.IsUndefined())
+                return null;
+            string text = action.ToString();
+            if (text.Length == 0)
+                return null;
+            return new RoseHit
+            {
+                Action = text,
+                Kind = Long(value.AsObject().Get("kind")),
+                Node = Long(value.AsObject().Get("node")),
+            };
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: hitTest failed - " + error.Message);
+            return null;
+        }
+    }
+
+    public double ContentHeight()
+    {
+        try
+        {
+            return _js.Evaluate("roseuiContentHeight()").AsNumber();
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: contentHeight failed - " + error.Message);
+            return 0;
+        }
+    }
+
+    public double CurrentScrollY()
+    {
+        try
+        {
+            return _js.Evaluate("roseuiCurrentScrollY()").AsNumber();
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: currentScrollY failed - " + error.Message);
+            return 0;
+        }
+    }
+
+    public void SetScroll(double offset)
+    {
+        try
+        {
+            _js.Execute("roseuiSetScroll(" + Number(offset) + ")");
+        }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine("roseui: setScroll failed - " + error.Message);
+        }
+    }
+
+    private static string Number(double value) =>
+        value.ToString("0.###", CultureInfo.InvariantCulture);
+
+    /// A JS number as an integer. Anything unreadable is 0, never an exception:
+    /// a malformed hit must not take the window down.
+    private static long Long(JsValue value)
+    {
+        if (value.IsNull() || value.IsUndefined())
+            return 0;
+        try
+        {
+            return (long)value.AsNumber();
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
+
+    /// The engine answers with a comma-joined byte list: no JSON bridge, no
+    /// quoting layer, and a 5 KB frame stays 5 KB.
+    private static byte[]? Bytes(string csv)
+    {
+        if (csv.Length == 0)
+            return null;
+        var bytes = new List<byte>(csv.Length / 3 + 1);
+        int start = 0;
+        while (start < csv.Length)
+        {
+            int end = csv.IndexOf(',', start);
+            if (end < 0)
+                end = csv.Length;
+            if (!byte.TryParse(csv.AsSpan(start, end - start), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out byte value))
+                return null;
+            bytes.Add(value);
+            start = end + 1;
+        }
+        return bytes.ToArray();
+    }
+}
+
+/// One hit-test answer, straight from the engine's own resolution.
+public sealed class RoseHit
+{
+    public string Action { get; init; } = string.Empty;
+    public long Kind { get; init; }
+    public long Node { get; init; }
+}
+
+`;
+}
+
+function mainWindowXamlCs(opts: RoseShellOptions, width: number, height: number, live: boolean): string {
   return String.raw`using System;
 using System.Diagnostics;
 using System.Windows;
@@ -820,18 +1105,44 @@ public sealed class RoseSurface : FrameworkElement
     private int _frameIndex;
     private double _pixelsPerDip = 1.0;
     private bool? _darkOverride;
+    // Live relayout: set when the engine bundle started, null otherwise. A
+    // missing engine is not an error - the embedded frames are the floor.
+    private readonly RoseEngine? _engine = ${live ? 'RoseEngine.TryStart()' : 'null'};
+    private RoseFrame _liveFrame;
+    /// The action id the pointer rests on, so a move inside one control does
+    /// not ask the engine for a repaint.
+    private string? _hoverAction;
 
     public RoseSurface()
     {
         _frameIndex = FrameCatalog.SelectIndex(MainWindow.InitialWidth);
+        _liveFrame = FrameCatalog.Get(_frameIndex);
         UseLayoutRounding = true;
         SnapsToDevicePixels = true;
         Focusable = true;
         FocusVisualStyle = null;
+        MouseMove += OnSurfaceMouseMove;
+        MouseLeave += OnSurfaceMouseLeave;
+        MouseWheel += OnSurfaceWheel;
+        MouseLeftButtonDown += OnSurfaceLeftDown;
     }
+
+    /// The frame on screen: the engine's when it is live, the embedded one
+    /// otherwise. Every other method reads THIS, so the two paths differ only
+    /// in where their pixels come from.
+    private RoseFrame Frame => _engine is null ? FrameCatalog.Get(_frameIndex) : _liveFrame;
 
     protected override Size MeasureOverride(Size availableSize)
     {
+        if (_engine is not null)
+        {
+            // Viewport mode: the engine paints the window, so the surface is
+            // the window and the document offset lives in the engine.
+            double vw = double.IsInfinity(availableSize.Width) ? MainWindow.InitialWidth : availableSize.Width;
+            double vh = double.IsInfinity(availableSize.Height) ? MainWindow.InitialHeight : availableSize.Height;
+            RelayoutLive(vw, vh);
+            return new Size(Math.Max(1, vw), Math.Max(1, vh));
+        }
         // Fit the authored width; let the ScrollViewer own the full document
         // height. Painting at the window height squashed every glyph.
         double width = double.IsInfinity(availableSize.Width)
@@ -844,6 +1155,11 @@ public sealed class RoseSurface : FrameworkElement
 
     public void SelectFrame(double logicalWidth)
     {
+        if (_engine is not null)
+        {
+            RelayoutLive(logicalWidth, RenderSize.Height > 0 ? RenderSize.Height : MainWindow.InitialHeight);
+            return;
+        }
         int next = FrameCatalog.SelectIndex(logicalWidth);
         if (next != _frameIndex)
         {
@@ -856,6 +1172,11 @@ public sealed class RoseSurface : FrameworkElement
 
     public void Refresh()
     {
+        if (_engine is not null)
+        {
+            RelayoutLive(RenderSize.Width, RenderSize.Height);
+            return;
+        }
         FrameCatalog.Clear();
         FrameCatalog.VerifyAll();
         InvalidateVisual();
@@ -873,6 +1194,80 @@ public sealed class RoseSurface : FrameworkElement
         InvalidateVisual();
     }
 
+    /// Ask the engine for a frame at this exact size. A null answer keeps the
+    /// last good frame on screen: a dropped relayout must not blank the window.
+    private void RelayoutLive(double width, double height)
+    {
+        if (_engine is null)
+            return;
+        if (!(width > 0) || !(height > 0))
+            return;
+        byte[]? bytes = _engine.Relayout(width, height);
+        if (bytes is null)
+            return;
+        try
+        {
+            _liveFrame = RoseFrameDecoder.Decode(bytes);
+            InvalidateMeasure();
+            InvalidateVisual();
+        }
+        catch (System.IO.InvalidDataException error)
+        {
+            Debug.WriteLine("roseui: undecodable live frame - " + error.Message);
+        }
+    }
+
+    /// Report the pointer POSITION and let the engine resolve it. The engine
+    /// re-resolves the point after every layout, so a scroll keeps the tint on
+    /// the control under the cursor instead of the row that scrolled away.
+    private void ReportPointer(double? x, double? y)
+    {
+        if (_engine is null)
+            return;
+        _engine.SetPointer(x, y);
+        string? after = _engine.HoveredAction();
+        if (after == _hoverAction)
+            return;
+        _hoverAction = after;
+        ToolTip = after;
+        RelayoutLive(RenderSize.Width, RenderSize.Height);
+    }
+
+    private void OnSurfaceMouseMove(object sender, MouseEventArgs e)
+    {
+        Point at = e.GetPosition(this);
+        ReportPointer(at.X, at.Y);
+    }
+
+    private void OnSurfaceMouseLeave(object sender, MouseEventArgs e) => ReportPointer(null, null);
+
+    /// A click resolves through the engine's own hit test, so it lands on the
+    /// action id the scene carries rather than on whatever the wire painted.
+    private void OnSurfaceLeftDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_engine is null)
+            return;
+        Point at = e.GetPosition(this);
+        RoseHit? hit = _engine.HitTest(at.X, at.Y);
+        if (hit is null)
+            return;
+        Debug.WriteLine("roseui action " + hit.Action + " node=" + hit.Node + " kind=" + hit.Kind);
+        e.Handled = true;
+    }
+
+    private void OnSurfaceWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (_engine is null)
+            return;
+        // Base the next offset on the engine's ACTUAL clamped value: over-scroll
+        // at the document end desyncs a local accumulator, and users cannot
+        // scroll back to the top.
+        double next = _engine.CurrentScrollY() - e.Delta;
+        _engine.SetScroll(next);
+        RelayoutLive(RenderSize.Width, RenderSize.Height);
+        e.Handled = true;
+    }
+
     protected override void OnRenderSizeChanged(SizeChangedInfo sizeInfo)
     {
         base.OnRenderSizeChanged(sizeInfo);
@@ -884,7 +1279,7 @@ public sealed class RoseSurface : FrameworkElement
         base.OnRender(drawingContext);
         DpiScale dpi = VisualTreeHelper.GetDpi(this);
         _pixelsPerDip = Math.Max(0.5, dpi.PixelsPerDip);
-        RoseFrame frame = FrameCatalog.Get(_frameIndex);
+        RoseFrame frame = Frame;
         bool dark = _darkOverride ?? ((frame.Flags & 2) != 0);
         RosePainter.Paint(drawingContext, frame, RenderSize.Width, RenderSize.Height,
             _pixelsPerDip, dark);
@@ -933,16 +1328,28 @@ export function emitShell(opts: RoseShellOptions): RoseShell {
   const frames = embeddedFrames(opts);
   const width = clampWindow(opts.viewport.width, 640, 1920, 1100);
   const height = clampWindow(opts.viewport.height, 400, 1080, 720);
+  // Live relayout: the engine bundle plus the breakpoint trees and the theme ride into a
+  // managed JS interpreter …
+  const live = typeof opts.engineIife === 'string' && opts.engineIife.length > 0
+    && Array.isArray(opts.sceneTrees) && opts.sceneTrees.length > 0
+    && opts.theme !== undefined;
   const files: Record<string, string> = {
-    'RoseApp.csproj': csproj(opts),
+    'RoseApp.csproj': csproj(opts, live),
     'App.xaml': appXaml(),
     'App.xaml.cs': appXamlCs(),
-    'MainWindow.xaml': mainWindowXaml(opts, width, height),
-    'MainWindow.xaml.cs': mainWindowXamlCs(opts, width, height),
+    'MainWindow.xaml': mainWindowXaml(opts, width, height, live),
+    'MainWindow.xaml.cs': mainWindowXamlCs(opts, width, height, live),
     'RoseFrame.cs': frameCs(frames),
     'RosePainter.cs': painterCs(),
     '.github/workflows/win.yml': winWorkflow(),
   };
+  if (live) {
+    files['RoseEngine.cs'] = engineCs(
+      opts.engineIife as string,
+      JSON.stringify(opts.sceneTrees),
+      JSON.stringify(opts.theme),
+    );
+  }
   return {
     files,
     entry: 'App.xaml',

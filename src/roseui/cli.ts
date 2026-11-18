@@ -232,9 +232,12 @@ export async function roseuiCmd(args: string[]): Promise<void> {
       sceneTrees: trees,
       theme: themeJson,
       engineJs: target === 'web' ? engineJs : undefined,
+      // Every surface that can run the engine gets it: the same IIFE, the same trees, the
+      // same theme.
       engineIife: target === 'mac' || target === 'ios' || target === 'weapp'
         || target === 'alipay' || target === 'qq' || target === 'android'
         || target === 'harmony' || target === 'harmony-pc'
+        || target === 'win' || target === 'linux' || target === 'desktop'
         ? engineIife : undefined,
     });
     const dir = path.join(opts.out, target);

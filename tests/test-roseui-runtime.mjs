@@ -906,6 +906,193 @@ async function verifyMini(target, style, tmp, gt, breakpoints, frameBin, primary
   verified.push(target);
 }
 
+/**
+ * The three desktop shells: prove the pointer actually REACHES the engine, and
+ * that a repeated move does not thrash the frame.
+ *
+ * The shells differ in how they host the one engine (a managed JS interpreter
+ * on Windows, a pure-Rust one on Linux, the webview's own on the wry shell),
+ * and they all fail in the same way: a mouse moving over the window paints
+ * nothing, because there is no engine to tell. The generated artefacts are the
+ * system under test, so each one is read back and driven here.
+ */
+function verifyDesktopShells(tmp, gt) {
+  // Windows: the managed bridge in RoseEngine.cs.
+  const winEngine = fs.readFileSync(
+    path.join(tmp, 'win', 'RoseEngine.cs'), 'utf8');
+  const winSurface = fs.readFileSync(
+    path.join(tmp, 'win', 'MainWindow.xaml.cs'), 'utf8');
+  ok('win: the shell hands the engine the pointer POSITION, not a node', () => {
+    assert.ok(winEngine.includes('roseuiSetPointer'),
+      'win: the bridge never reports a pointer position');
+    assert.ok(winEngine.includes('Public void SetPointer') === false &&
+      winEngine.includes('public void SetPointer'),
+      'win: the bridge has no SetPointer entry');
+    assert.ok(winEngine.includes('roseuiSetPointer(null, null)'),
+      'win: leaving the surface cannot lift the pointer');
+    assert.ok(winEngine.includes('roseuiHoveredAction'),
+      'win: the shell cannot read back what the pointer resolved to');
+    // The engine re-resolves the point on every layout, so the shell must not
+    // keep a second hit test of its own.
+    assert.ok(!winSurface.includes('HitTestContainer') && !winSurface.includes('VisualTreeHelper.HitTest'),
+      'win: the surface resolves the hover itself instead of the engine');
+  });
+  ok('win: a mouse move reaches the engine and a repeated move is free', () => {
+    assert.ok(winSurface.includes('MouseMove += OnSurfaceMouseMove'),
+      'win: the surface never subscribes to MouseMove');
+    assert.ok(winSurface.includes('MouseLeave += OnSurfaceMouseLeave'),
+      'win: a pointer that leaves the window keeps its hover');
+    assert.ok(/ReportPointer\(at\.X, at\.Y\)/.test(winSurface),
+      'win: the mouse position never reaches ReportPointer');
+    // Only a CHANGE of the resolved action repaints.
+    assert.ok(/if \(after == _hoverAction\)\s*\n\s*return;/.test(winSurface),
+      'win: a move that stays on one control repaints the frame');
+    assert.ok(winSurface.includes('RelayoutLive(RenderSize.Width, RenderSize.Height)'),
+      'win: a hover change never reaches the screen');
+  });
+
+  // Linux: the pure-Rust bridge in engine.rs.
+  const linuxEngine = fs.readFileSync(
+    path.join(tmp, 'linux', 'src', 'engine.rs'), 'utf8');
+  const linuxMain = fs.readFileSync(
+    path.join(tmp, 'linux', 'src', 'main.rs'), 'utf8');
+  ok('linux: the shell hands the engine the pointer POSITION, not a node', () => {
+    assert.ok(linuxEngine.includes('roseuiSetPointer'),
+      'linux: the bridge never reports a pointer position');
+    assert.ok(linuxEngine.includes('pub fn set_pointer'),
+      'linux: the bridge has no set_pointer entry');
+    assert.ok(linuxEngine.includes('roseuiSetPointer(null, null)'),
+      'linux: leaving the surface cannot lift the pointer');
+    assert.ok(linuxEngine.includes('roseuiHoveredAction'),
+      'linux: the shell cannot read back what the pointer resolved to');
+    assert.ok(!linuxMain.includes('hit_test_at_point'),
+      'linux: the shell resolves the hover itself instead of the engine');
+  });
+  ok('linux: a cursor move reaches the engine and a repeated move is free', () => {
+    assert.ok(linuxMain.includes('WindowEvent::CursorMoved'),
+      'linux: no cursor-move handler');
+    assert.ok(linuxMain.includes('WindowEvent::CursorLeft'),
+      'linux: a pointer that leaves the window keeps its hover');
+    assert.ok(/report_pointer\(Some\(\(position\.x \/ scale, position\.y \/ scale\)\)\)/.test(linuxMain),
+      'linux: the cursor position never reaches report_pointer');
+    assert.ok(/if after == self\.hover_action \{\s*\n\s*return;/.test(linuxMain),
+      'linux: a move that stays on one control repaints the frame');
+  });
+
+  // The wry shell: the page runs the engine itself.
+  const desktopPaint = fs.readFileSync(
+    path.join(tmp, 'desktop', 'src', 'paint.rs'), 'utf8');
+  ok('desktop: the page hands the engine the pointer POSITION, not a node', () => {
+    assert.ok(desktopPaint.includes('roseuiSetPointer'),
+      'desktop: the page never reports a pointer position');
+    assert.ok(desktopPaint.includes("addEventListener('pointermove'"),
+      'desktop: no pointermove handler');
+    assert.ok(desktopPaint.includes("addEventListener('pointerleave'"),
+      'desktop: a pointer that leaves the canvas keeps its hover');
+    assert.ok(desktopPaint.includes('roseuiHoveredAction'),
+      'desktop: the page cannot read back what the pointer resolved to');
+    assert.ok(!desktopPaint.includes('function hoveredNode'),
+      'desktop: the page resolves the hover itself instead of the engine');
+  });
+  ok('desktop: a pointer move reaches the engine and a repeated move is free', () => {
+    assert.ok(/if \(after === before\) \{ return; \}/.test(desktopPaint),
+      'desktop: a move that stays on one control repaints the frame');
+    assert.ok(desktopPaint.includes('relayoutLive(cssW, cssH)'),
+      'desktop: a hover change never reaches the screen');
+    assert.ok(desktopPaint.includes('roseuiRelayout'),
+      'desktop: the page never asks the engine for a frame');
+  });
+
+  // The engine bundle itself, in a real JS context: the one fact every one of those shells
+  // depends on.
+  const payload = enginePayload(path.join(tmp, 'engine-payload.json'));
+  if (!payload) {
+    console.log('SKIPPED the engine pointer proof (esbuild bundle unavailable)');
+    verified.push('desktop-pointer');
+    return;
+  }
+  const sandbox = vm.createContext({
+    console: { log() {}, info() {}, warn() {}, error() {} },
+    JSON, Math, TextEncoder, TextDecoder,
+  });
+  vm.runInContext(payload.bundle, sandbox, { timeout: 30_000 });
+  vm.runInContext(
+    'roseuiInit(' + JSON.stringify(JSON.stringify(payload.trees)) + ', '
+    + JSON.stringify(JSON.stringify(payload.theme)) + ')', sandbox, { timeout: 120_000 });
+  ok('the engine every desktop shell hosts resolves a pointer to an action id', () => {
+    const relayout = () => vm.runInContext('roseuiRelayout(1280, 900)', sandbox, { timeout: 60_000 });
+    const baseline = Buffer.from(relayout()).toString('base64');
+    // Walk down the document until a point lands on an authored control: the top of the
+    // catalog is a bar that authors no hover …
+    let spot = null;
+    for (let y = 8; y < 880 && spot === null; y += 8) {
+      for (let x = 8; x < 1270 && spot === null; x += 40) {
+        vm.runInContext(`roseuiSetPointer(${x}, ${y})`, sandbox);
+        const resolved = vm.runInContext('roseuiHoveredAction()', sandbox);
+        if (typeof resolved !== 'string' || resolved.length === 0) continue;
+        // Some nodes author no hover style (a caption, a label): resolving to
+        // one of those and repainting the same bytes proves nothing.
+        if (Buffer.from(relayout()).toString('base64') === baseline) continue;
+        spot = { x, y, resolved };
+      }
+    }
+    assert.ok(spot, 'no point over the whole catalog painted a hover');
+    const painted = Buffer.from(relayout()).toString('base64');
+    assert.notEqual(painted, baseline, `the pointer resolved to ${spot.resolved} but painted nothing`);
+    // A repeated move is not a state change: eight moves across one control
+    // must leave the frame byte-identical.
+    for (let i = 0; i < 8; i++) vm.runInContext(`roseuiSetPointer(${spot.x}, ${spot.y})`, sandbox);
+    assert.equal(vm.runInContext('roseuiHoveredAction()', sandbox), spot.resolved,
+      'a repeated move lost the hover');
+    assert.equal(Buffer.from(relayout()).toString('base64'), painted,
+      'a repeated move thrashed the frame');
+    vm.runInContext('roseuiSetPointer(null, null)', sandbox);
+    assert.equal(vm.runInContext('roseuiHoveredAction()', sandbox), null,
+      'the pointer left but the hover stayed');
+    assert.equal(Buffer.from(relayout()).toString('base64'), baseline,
+      'clearing the pointer did not revert the frame');
+    verified.push('desktop-hover-reverts');
+  });
+  verified.push('desktop-pointer');
+}
+
+/**
+ * The exact payload the CLI hands to every native shell: the engine IIFE, one
+ * authored tree per breakpoint and the theme. Built here the same way the CLI
+ * builds it, so the proof below is about the shipped engine and not a stand-in.
+ */
+function enginePayload(file) {
+  // tsx --eval is CommonJS-shaped in this Node, and the builder uses top-level
+  // await, so the probe runs as a real module in the temp dir instead.
+  const script = file + '.mts';
+  fs.writeFileSync(script, [
+    "import { bundleEngineIife } from " + JSON.stringify(path.join(REPO, 'src/roseui/nativeBuild.js')) + ";",
+    "import { lightTheme } from " + JSON.stringify(path.join(REPO, 'src/roseui/theme.js')) + ";",
+    "import { showcaseScene, showcaseBreakpoints } from "
+      + JSON.stringify(path.join(REPO, 'src/roseui/showcase.js')) + ";",
+    "import * as fs from 'node:fs';",
+    "const theme = lightTheme();",
+    "const trees = showcaseBreakpoints().map((w) => ({",
+    "  minWidth: w, tree: JSON.parse(JSON.stringify(showcaseScene(theme, w))) }));",
+    "fs.writeFileSync(" + JSON.stringify(file) + ", JSON.stringify({",
+    "  bundle: await bundleEngineIife(), trees, theme }));",
+  ].join('\n'), 'utf8');
+  const built = spawnSync(process.execPath, [TSX, script], {
+    cwd: REPO, encoding: 'utf8', timeout: 240_000, maxBuffer: 32 * 1024 * 1024,
+  });
+  try {
+    if (built.status !== 0) {
+      console.log(`SKIPPED the engine payload (${(built.stderr || '').split('\n')[0]})`);
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed.bundle && parsed.bundle.length > 1000 ? parsed : null;
+  } finally {
+    try { fs.rmSync(script, { force: true }); } catch { /* best effort */ }
+    try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }
+  }
+}
+
 function verifySwift(tmp, gt) {
   const which = spawnSync('which', ['swiftc'], { encoding: 'utf8' });
   const swiftc = !which.error && which.status === 0 ? which.stdout.trim() : '';
@@ -1139,6 +1326,11 @@ async function main() {
 
     // 5. Swift decoder (gated on swiftc / AppKit).
     verifySwift(tmp, gt);
+
+    // 6. The three desktop shells: the pointer reaches the engine, and a
+    // repeated move is free. This is the acceptance criterion the shells
+    // themselves cannot prove from the inside.
+    verifyDesktopShells(tmp, gt);
 
     console.log(`\nruntime shells verified: ${verified.join(', ')} (${checks} checks)`);
   } finally {

@@ -13,7 +13,7 @@ export const CAPABILITIES: readonly string[] = [
   'linux', 'rust', 'winit', 'softbuffer', 'software-rgba-framebuffer',
   'wayland', 'x11', 'window-resize', 'adaptive-frames', 'dpi-scaling',
   'keyboard-shortcuts', 'f32-from-bits', 'base64-embedded-frame',
-  'data-uri-images', 'bitmap-text', 'decoder-v1',
+  'data-uri-images', 'bitmap-text', 'decoder-v1', 'live-engine', 'pointer',
 ];
 
 interface EmbeddedFrame {
@@ -77,6 +77,27 @@ publish = false
 winit = "0.30"
 softbuffer = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
+
+[profile.release]
+opt-level = 2
+`;
+}
+
+function cargoTomlLive(opts: RoseShellOptions): string {
+  return String.raw`[package]
+name = "roseui-linux"
+version = "${cargoVersion(opts.version)}"
+edition = "2021"
+publish = false
+
+[dependencies]
+winit = "0.30"
+softbuffer = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }
+# The live engine host. boa is a pure Rust JavaScript engine, so the shell runs
+# the SAME ROSE engine bundle every other surface runs without a C dependency,
+# a system webview or a child process.
+boa_engine = { version = "0.19", default-features = false, features = ["annex-b"] }
 
 [profile.release]
 opt-level = 2
@@ -896,7 +917,7 @@ mod tests {
             ops,
             strings: vec!["rose".to_string()],
         };
-        let pixels = render(&frame, 80, 60, false);
+        let pixels = render(&frame, 80, 60, false, 0.0);
         assert_eq!(pixels.len(), 80 * 60);
         assert!(pixels.iter().any(|pixel| *pixel != 0xffff_ffff));
     }
@@ -904,11 +925,205 @@ mod tests {
 `;
 }
 
-function mainRs(opts: RoseShellOptions, frames: readonly EmbeddedFrame[]): string {
+/** Rust raw string literal: minified JS and JSON are full of backslashes, and
+ *  a raw literal keeps them byte for byte. The delimiter grows until the
+ *  payload cannot close it. */
+function rustRawLiteral(value: string): string {
+  let hashes = '#';
+  while (value.includes('"' + hashes)) hashes += '#';
+  return 'r' + hashes + '"' + value + '"' + hashes;
+}
+
+/** engine.rs: the live engine host. boa is a pure Rust JavaScript engine, so
+ *  the shell runs the SAME engine bundle the web, mac, Android, iOS, HarmonyOS
+ *  and Windows shells run. Layout happens in JavaScript; this module only moves
+ *  bytes across the bridge, which keeps one layout implementation for every
+ *  surface. */
+function engineRs(bundle: string, trees: string, theme: string): string {
+  return '//! The ROSE engine host. The same TypeScript pipeline every other shell\n'
+    + '//! runs, bundled by esbuild, evaluated here by boa.\nuse boa_engine::{Context, Source};\n\n'
+    + 'const ENGINE_JS: &str = ' + rustRawLiteral(bundle) + ';\n\n'
+    + '/// One authored tree per breakpoint and the theme, as JSON.\n'
+    + 'const ROSE_TREES_JSON: &str = ' + rustRawLiteral(trees) + ';\n\n'
+    + 'const ROSE_THEME_JSON: &str = ' + rustRawLiteral(theme) + ';\n'
+    + engineRsBody();
+}
+
+function engineRsBody(): string {
+  return String.raw`
+/// The bridge. Every call is synchronous and in-process, which is what a 60 Hz
+/// pointer needs: the engine resolves the point and hands back the frame in the
+/// same event.
+pub struct RoseEngine {
+    ctx: Context,
+}
+
+impl RoseEngine {
+    /// Build the engine and hand it the trees and theme. None when the bundle
+    /// is absent or refuses to run - the caller then keeps painting the
+    /// embedded frames, which are the floor, not a failure.
+    pub fn start() -> Option<Self> {
+        if ENGINE_JS.is_empty() {
+            return None;
+        }
+        let mut ctx = Context::default();
+        ctx.eval(Source::from_bytes(ENGINE_JS.as_bytes())).ok()?;
+        // roseuiInit takes JSON STRINGS and parses them itself, so the payloads
+        // travel as JS string literals exactly as they are.
+        let init = format!(
+            "roseuiInit({}, {})",
+            json_literal(ROSE_TREES_JSON),
+            json_literal(ROSE_THEME_JSON),
+        );
+        ctx.eval(Source::from_bytes(init.as_bytes())).ok()?;
+        Some(Self { ctx })
+    }
+
+    /// ROSE FRAME v1 bytes for this exact content size, or None when the engine
+    /// declined. The caller keeps the last good frame on a None.
+    pub fn relayout(&mut self, width: f64, height: f64) -> Option<Vec<u8>> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let expr = format!(
+            "roseuiRelayout({}, {}).join(',')",
+            number(width),
+            number(height),
+        );
+        let answer = self.eval_text(&expr)?;
+        parse_csv(&answer)
+    }
+
+    /// Report the pointer POSITION, not a node. The engine re-resolves the point
+    /// after every layout, so a scroll keeps the tint on the control actually
+    /// under the cursor instead of the row that scrolled away.
+    pub fn set_pointer(&mut self, x: Option<f64>, y: Option<f64>) {
+        let expr = match (x, y) {
+            (Some(px), Some(py)) => format!("roseuiSetPointer({}, {})", number(px), number(py)),
+            _ => "roseuiSetPointer(null, null)".to_string(),
+        };
+        let _ = self.eval_text(&expr);
+    }
+
+    /// The action id the pointer resolves to, or None when it rests on nothing.
+    /// A shell reads it to skip a repaint when a move stayed on one control.
+    pub fn hovered_action(&mut self) -> Option<String> {
+        let text = self.eval_text("roseuiHoveredAction()")?;
+        if text.is_empty() || text == "null" || text == "undefined" {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    /// The scroll offset the engine actually rendered at (it clamps).
+    pub fn current_scroll_y(&mut self) -> f64 {
+        self.eval_number("roseuiCurrentScrollY()").unwrap_or(0.0)
+    }
+
+    pub fn set_scroll(&mut self, offset: f64) {
+        let _ = self.eval_text(&format!("roseuiSetScroll({})", number(offset)));
+    }
+
+    pub fn content_height(&mut self) -> f64 {
+        self.eval_number("roseuiContentHeight()").unwrap_or(0.0)
+    }
+
+    fn eval_text(&mut self, expr: &str) -> Option<String> {
+        let value = self.ctx.eval(Source::from_bytes(expr.as_bytes())).ok()?;
+        let text = value.to_string(&mut self.ctx).ok()?;
+        Some(text.to_std_string_escaped())
+    }
+
+    fn eval_number(&mut self, expr: &str) -> Option<f64> {
+        let value = self.ctx.eval(Source::from_bytes(expr.as_bytes())).ok()?;
+        value.to_number(&mut self.ctx).ok()
+    }
+}
+
+/// A JSON payload as a JS string literal. Quotes and backslashes are escaped;
+/// control characters are the only other thing JSON forbids raw.
+fn json_literal(value: &str) -> String {
+    let mut out = String::from("'");
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Rust's Display for f64 prints 1e300 as "1e300", which JS also parses, but it
+/// prints NaN and inf as words. Those never reach the engine (checked above);
+/// this only keeps the format stable for the normal path.
+fn number(value: f64) -> String {
+    if value.is_finite() {
+        format!("{}", value)
+    } else {
+        "0".to_string()
+    }
+}
+
+/// The engine answers a byte array as a comma-joined list: no JSON bridge, no
+/// quoting layer, and a 5 KB frame stays 5 KB.
+fn parse_csv(csv: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(csv.len() / 3 + 1);
+    for part in csv.split(',') {
+        let value: u16 = part.trim().parse().ok()?;
+        if value > 255 {
+            return None;
+        }
+        out.push(value as u8);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_parsing_rejects_anything_that_is_not_a_byte() {
+        assert_eq!(parse_csv("1,2,255"), Some(vec![1, 2, 255]));
+        assert_eq!(parse_csv("1,256"), None);
+        assert_eq!(parse_csv(""), None);
+        assert_eq!(parse_csv("x"), None);
+    }
+
+    #[test]
+    fn the_engine_lays_the_scene_out_and_resolves_the_pointer() {
+        // The embedded payload is the real bundle: if this test passes, the
+        // shell runs the same layout every other surface runs.
+        let mut engine = RoseEngine::start().expect("engine starts");
+        let bytes = engine.relayout(1280.0, 900.0).expect("relayout answers");
+        assert!(bytes.len() > 500);
+        assert_eq!(&bytes[..4], b"ESOR");
+        engine.set_pointer(Some(40.0), Some(40.0));
+        assert!(engine.hovered_action().is_some());
+        engine.set_pointer(None, None);
+        assert_eq!(engine.hovered_action(), None);
+    }
+}
+`;
+}
+
+function mainRs(opts: RoseShellOptions, frames: readonly EmbeddedFrame[], live: boolean): string {
   const base = frames[0]!;
   const adaptive = frames.slice(1).map((frame) =>
     `    (${f64(frame.minWidth)}, ${f64(frame.width)}, ${f64(frame.height)}, ${rust(frame.base64)}),`).join('\n');
-  return String.raw`mod frame;
+  return String.raw`mod engine;
+mod frame;
 mod paint;
 
 use softbuffer::{Context, Surface};
@@ -935,6 +1150,8 @@ const BASE_B64: &str = ${rust(base.base64)};
 const ADAPTIVE: &[(f64, f64, f64, &str)] = &[
 ${adaptive}
 ];
+/// True when the live engine bundle was embedded in this build.
+const LIVE: bool = ${live ? 'true' : 'false'};
 
 fn decode_one(encoded: &str) -> frame::Frame {
     let bytes = frame::decode_base64(encoded).expect("embedded ROSE FRAME base64");
@@ -993,11 +1210,21 @@ struct App {
     active: usize,
     dark_override: Option<bool>,
     scroll: f64,
+    /// The live engine. None when this build carries no bundle or the bundle
+    /// refused to run; the embedded adaptive frames are then the whole app.
+    engine: Option<engine::RoseEngine>,
+    /// The action id the pointer rests on, so a move inside one control does
+    /// not ask the engine for a repaint.
+    hover_action: Option<String>,
 }
 
 impl App {
     fn new() -> Self {
         println!("roseui {} {}", APP_ID, APP_VERSION);
+        let engine = if LIVE { engine::RoseEngine::start() } else { None };
+        if LIVE && engine.is_none() {
+            println!("roseui: live engine unavailable, painting the embedded frames");
+        }
         Self {
             window: None,
             context: None,
@@ -1007,12 +1234,56 @@ impl App {
             active: select_index(INITIAL_W),
             dark_override: None,
             scroll: 0.0,
+            engine,
+            hover_action: None,
+        }
+    }
+
+    /// Ask the engine for a frame at this exact size and adopt it. The engine
+    /// paints the WINDOW, so the surface is the window and the scroll offset is
+    /// the engine's own. A refused relayout keeps the last good frame.
+    fn relayout_live(&mut self, width: u32, height: u32) {
+        let Some(engine) = self.engine.as_mut() else { return; };
+        let Some(bytes) = engine.relayout(width.max(1) as f64, height.max(1) as f64) else {
+            return;
+        };
+        match frame::decode(&bytes) {
+            Ok(decoded) => self.frames[self.active] = decoded,
+            Err(error) => println!("roseui: undecodable live frame - {}", error),
+        }
+    }
+
+    /// Report the pointer POSITION and let the engine resolve it. The engine
+    /// re-resolves the point after every layout, so a scroll keeps the tint on
+    /// the control under the cursor instead of the row that scrolled away.
+    fn report_pointer(&mut self, point: Option<(f64, f64)>) {
+        let Some(engine) = self.engine.as_mut() else { return; };
+        match point {
+            Some((x, y)) => engine.set_pointer(Some(x), Some(y)),
+            None => engine.set_pointer(None, None),
+        }
+        let after = engine.hovered_action();
+        if after == self.hover_action {
+            return;
+        }
+        self.hover_action = after;
+        // A state change is the only thing worth a repaint: eight moves across
+        // one button must not cost eight frames.
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
         }
     }
 
     fn clamp_scroll(&mut self) {
         let Some(window) = self.window.as_ref() else { return; };
         let size = window.inner_size();
+        if self.engine.is_some() {
+            // The engine clamps against its own content height.
+            let engine = self.engine.as_mut().expect("live engine");
+            let current = engine.current_scroll_y();
+            self.scroll = current;
+            return;
+        }
         let frame = &self.frames[self.active];
         let scale = size.width.max(1) as f64 / frame.width.max(1.0) as f64;
         let visible = size.height.max(1) as f64 / scale.max(0.0001);
@@ -1020,11 +1291,34 @@ impl App {
         self.scroll = self.scroll.clamp(0.0, max);
     }
 
+    fn scroll_by(&mut self, delta: f64) {
+        if let Some(engine) = self.engine.as_mut() {
+            let next = engine.current_scroll_y() + delta;
+            engine.set_scroll(next);
+            self.scroll = engine.current_scroll_y();
+        } else {
+            self.scroll += delta;
+            self.clamp_scroll();
+        }
+    }
+
     fn refresh(&mut self) {
+        if self.engine.is_some() {
+            if let Some(window) = self.window.as_ref() {
+                let size = window.inner_size();
+                self.relayout_live(size.width, size.height);
+            }
+            return;
+        }
         self.frames = decode_all();
     }
 
     fn update_adaptive(&mut self, logical_width: f64) {
+        if self.engine.is_some() {
+            // Viewport mode: no breakpoint frame to pick, the engine lays the
+            // right tree out at this exact width.
+            return;
+        }
         let next = select_index(logical_width);
         if next != self.active {
             self.active = next;
@@ -1051,7 +1345,9 @@ impl ApplicationHandler for App {
         self.window = Some(window);
         self.context = Some(context);
         self.surface = Some(surface);
-        if let Some(window) = &self.window {
+        if let Some(window) = self.window.clone() {
+            let size = window.inner_size();
+            self.relayout_live(size.width, size.height);
             window.request_redraw();
         }
     }
@@ -1072,6 +1368,9 @@ impl ApplicationHandler for App {
                 // softbuffer uses physical pixels; adaptive breakpoints are logical points.
                 let logical_width = size.width as f64 / self.scale_factor.max(0.01);
                 self.update_adaptive(logical_width);
+                if self.engine.is_some() {
+                    self.relayout_live(size.width, size.height);
+                }
                 self.clamp_scroll();
                 window.request_redraw();
             }
@@ -1079,8 +1378,23 @@ impl ApplicationHandler for App {
                 self.scale_factor = scale_factor;
                 let logical_width = window.inner_size().width as f64 / self.scale_factor.max(0.01);
                 self.update_adaptive(logical_width);
+                let size = window.inner_size();
+                if self.engine.is_some() {
+                    self.relayout_live(size.width, size.height);
+                }
                 self.clamp_scroll();
                 window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                // Physical pixels in, logical points out: the engine's layout
+                // space is the one the frame carries.
+                let scale = self.scale_factor.max(0.01);
+                self.report_pointer(Some((position.x / scale, position.y / scale)));
+            }
+            WindowEvent::CursorLeft { .. } => {
+                // The pointer left the window: the hover is momentary and must
+                // not survive it.
+                self.report_pointer(None);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match event.physical_key {
@@ -1094,22 +1408,29 @@ impl ApplicationHandler for App {
                         window.request_redraw();
                     }
                     PhysicalKey::Code(KeyCode::PageDown) => {
-                        self.scroll += 400.0;
-                        self.clamp_scroll();
+                        self.scroll_by(400.0);
                         window.request_redraw();
                     }
                     PhysicalKey::Code(KeyCode::PageUp) => {
-                        self.scroll -= 400.0;
-                        self.clamp_scroll();
+                        self.scroll_by(-400.0);
                         window.request_redraw();
                     }
                     PhysicalKey::Code(KeyCode::Home) => {
+                        if let Some(engine) = self.engine.as_mut() {
+                            engine.set_scroll(0.0);
+                        }
                         self.scroll = 0.0;
                         window.request_redraw();
                     }
                     PhysicalKey::Code(KeyCode::End) => {
-                        self.scroll = f64::MAX;
-                        self.clamp_scroll();
+                        if let Some(engine) = self.engine.as_mut() {
+                            let height = engine.content_height();
+                            engine.set_scroll(height);
+                            self.scroll = engine.current_scroll_y();
+                        } else {
+                            self.scroll = f64::MAX;
+                            self.clamp_scroll();
+                        }
                         window.request_redraw();
                     }
                     key => {
@@ -1124,8 +1445,7 @@ impl ApplicationHandler for App {
                     MouseScrollDelta::LineDelta(_, y) => y as f64 * 40.0,
                     MouseScrollDelta::PixelDelta(p) => p.y as f64,
                 };
-                self.scroll += dy;
-                self.clamp_scroll();
+                self.scroll_by(dy);
                 window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
@@ -1133,9 +1453,14 @@ impl ApplicationHandler for App {
                 let size = window.inner_size();
                 let width = size.width.max(1);
                 let height = size.height.max(1);
+                let live_frame = self.engine.is_some();
                 let frame = self.frames[self.active].clone();
                 let dark = self.dark_override.unwrap_or((frame.flags & 2) != 0);
-                let pixels = paint::render(&frame, width, height, dark, self.scroll as f32);
+                // The engine already painted the visible window at this offset,
+                // so its frame must NOT be shifted again - that would scroll
+                // the document twice per wheel tick.
+                let shift = if live_frame { 0.0 } else { self.scroll as f32 };
+                let pixels = paint::render(&frame, width, height, dark, shift);
                 surface.resize(
                     NonZeroU32::new(width).expect("nonzero width"),
                     NonZeroU32::new(height).expect("nonzero height"),
@@ -1182,13 +1507,25 @@ jobs:
 
 export function emitShell(opts: RoseShellOptions): RoseShell {
   const frames = embeddedFrames(opts);
+  // Live relayout: the engine bundle plus the breakpoint trees and the theme ride into a
+  // pure-Rust JS engine …
+  const live = typeof opts.engineIife === 'string' && opts.engineIife.length > 0
+    && Array.isArray(opts.sceneTrees) && opts.sceneTrees.length > 0
+    && opts.theme !== undefined;
   const files: Record<string, string> = {
-    'Cargo.toml': cargoToml(opts),
-    'src/main.rs': mainRs(opts, frames),
+    'Cargo.toml': live ? cargoTomlLive(opts) : cargoToml(opts),
+    'src/main.rs': mainRs(opts, frames, live),
     'src/frame.rs': frameRs(),
     'src/paint.rs': paintRs(),
     '.github/workflows/linux.yml': linuxWorkflow(),
   };
+  if (live) {
+    files['src/engine.rs'] = engineRs(
+      opts.engineIife as string,
+      JSON.stringify(opts.sceneTrees),
+      JSON.stringify(opts.theme),
+    );
+  }
   return {
     files,
     entry: 'src/main.rs',

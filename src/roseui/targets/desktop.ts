@@ -215,7 +215,38 @@ mod tests {
 `;
 }
 
-function paintRs(): string {
+/** Rust raw string literal: minified JS and JSON are full of backslashes, and
+ *  a raw literal keeps them byte for byte. The delimiter grows until it cannot
+ *  appear inside the payload. */
+function rustRawLiteral(value: string): string {
+  let hashes = '#';
+  while (value.includes('"' + hashes)) hashes += '#';
+  return 'r' + hashes + '"' + value + '"' + hashes;
+}
+
+function paintRs(engineJs: string, treesJson: string, themeJson: string): string {
+  // The live prelude is the engine bundle plus the breakpoint trees and the theme, as one
+  // Rust literal the document evaluates before its paint script.
+  const live = engineJs.length > 0 && treesJson.length > 0 && themeJson.length > 0;
+  const prelude = live
+    ? engineJs + '\n;globalThis.ROSE_TREES = ' + treesJson
+      + ';\n;globalThis.ROSE_THEME = ' + themeJson + ';\n'
+    : '';
+  const payload = '/// The live prelude: the ROSE engine bundle, its breakpoint trees and the\n'
+    + '/// theme. Empty when no engine was handed over, and then the page paints the\n'
+    + '/// embedded frame.\n'
+    + 'pub const ENGINE_JS: &str = '
+    + (prelude === '' ? '""' : rustRawLiteral(prelude)) + ';\n\n';
+  const body = paintRsBody();
+  // The module doc comment has to be the first thing in the file, so the
+  // payload lands after it - not before.
+  const docEnd = body.indexOf('\n\n');
+  return body.slice(0, docEnd + 2) + payload + body.slice(docEnd + 2);
+}
+
+/** The emitter + the document. Split out so the payload constant above reads
+ *  as what it is: one literal, then the unchanged op-stream machinery. */
+function paintRsBody(): string {
   return String.raw`//! Op-stream emitter for the wry webview canvas painter.
 use crate::frame::Frame;
 
@@ -251,20 +282,21 @@ pub fn js_quote(s: &str) -> String {
 /// records back into ops and paints them; no DOM/CSS layout is involved.
 pub fn to_js(frame: &Frame) -> String {
     let mut out = String::new();
-    out.push_str("const ROSE_W = ");
+    // let, not const: the live engine replaces the whole frame at runtime.
+    out.push_str("let ROSE_W = ");
     out.push_str(&num(frame.width));
-    out.push_str(";\nconst ROSE_H = ");
+    out.push_str(";\nlet ROSE_H = ");
     out.push_str(&num(frame.height));
-    out.push_str(";\nconst ROSE_DARK = ");
+    out.push_str(";\nlet ROSE_DARK = ");
     out.push_str(if (frame.flags & 2) != 0 { "true" } else { "false" });
-    out.push_str(";\nconst ROSE_STRINGS = [");
+    out.push_str(";\nlet ROSE_STRINGS = [");
     for (i, s) in frame.strings.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str(&js_quote(s));
     }
-    out.push_str("];\nconst ROSE_OPS = [\n");
+    out.push_str("];\nlet ROSE_OPS = [\n");
     for (i, op) in frame.ops.iter().enumerate() {
         if i > 0 {
             out.push_str(",\n");
@@ -280,7 +312,7 @@ pub fn to_js(frame: &Frame) -> String {
     out
 }
 
-pub fn document(ops_js: &str) -> String {
+pub fn document(ops_js: &str, engine_js: &str) -> String {
     let template = r##"<!doctype html>
 <html lang="en">
 <head>
@@ -295,7 +327,15 @@ pub fn document(ops_js: &str) -> String {
 <body>
 <canvas id="rose" tabindex="0"></canvas>
 <script>
+__ROSE_ENGINE__
+</script>
+<script>
 __ROSE_OPS__
+
+// The live engine (when one was embedded) is the same pipeline the web and mac
+// shells run: it lays the scene out at the exact content size and owns the
+// pointer. Without it the embedded frame is the whole application.
+const live = typeof globalThis.roseuiRelayout === 'function';
 
 function decodeOps(records, strings) {
   return records.map(function (r) {
@@ -310,10 +350,54 @@ function decodeOps(records, strings) {
   });
 }
 
-const OPS = decodeOps(ROSE_OPS, ROSE_STRINGS);
+/** Decode ROSE FRAME v1 bytes the engine just encoded, in the same shape the
+ *  embedded records already use. Rejects malformed frames loudly rather than
+ *  painting half a window. */
+function decodeBytes(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (bytes.byteLength < 32) { throw new Error('ROSE: header shorter than 32 bytes'); }
+  if (view.getUint32(0, true) !== 0x524f5345) { throw new Error('ROSE: bad magic'); }
+  if (view.getUint16(4, true) !== 1) { throw new Error('ROSE: unsupported wire version'); }
+  const flags = view.getUint16(6, true);
+  const width = view.getFloat32(8, true);
+  const height = view.getFloat32(12, true);
+  if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+    throw new Error('ROSE: invalid viewport');
+  }
+  const opCount = view.getUint32(16, true);
+  const stringCount = view.getUint32(20, true);
+  const records = [];
+  for (let i = 0; i < opCount; i++) {
+    const base = 32 + i * 40;
+    records.push([
+      view.getUint8(base), view.getUint8(base + 1), view.getUint32(base + 4, true),
+      view.getFloat32(base + 8, true), view.getFloat32(base + 12, true),
+      view.getFloat32(base + 16, true), view.getFloat32(base + 20, true),
+      view.getUint32(base + 24, true), view.getFloat32(base + 28, true),
+      view.getFloat32(base + 32, true), view.getUint32(base + 32, true),
+      view.getUint32(base + 36, true)
+    ]);
+  }
+  const strings = [];
+  const decoder = new TextDecoder('utf-8');
+  let pos = 32 + opCount * 40;
+  for (let i = 0; i < stringCount; i++) {
+    const n = view.getUint32(pos, true);
+    pos += 4;
+    strings.push(decoder.decode(bytes.subarray(pos, pos + n)));
+    pos += n;
+  }
+  return { width: width, height: height, flags: flags, strings: strings,
+    records: records };
+}
+
+let OPS = decodeOps(ROSE_OPS, ROSE_STRINGS);
 const canvas = document.getElementById('rose');
 const ctx = canvas.getContext('2d');
 let dpr = 1, cssW = Math.max(1, ROSE_W), cssH = Math.max(1, ROSE_H);
+// Clip scopes nest within one op stream; the counters reset per pass.
+let clipDepth = 0;
 const imageCache = new Map();
 
 function color(c) {
@@ -334,15 +418,100 @@ function roundPath(x, y, w, h, radius) {
   ctx.arcTo(x, y, x + rr, y, rr);
   ctx.closePath();
 }
-function resize(w, h) {
-  // Fit the authored WIDTH and scroll vertically. Scaling both axes to the
-  // window compressed a 3730px document into 900px and made every glyph tiny.
-  cssW = Math.max(1, w);
-  cssH = Math.max(1, ROSE_H * (cssW / ROSE_W));
+
+/** Paint one op at this scale. The embedded frame and the live frame go
+ *  through the same code, so the two cannot disagree about an opcode. */
+function paintOp(op, sx, sy) {
+  const x = op.x * sx, y = op.y * sy, w = op.w * sx, h = op.h * sy;
+  switch (op.op) {
+    case 1:
+      ctx.fillStyle = color(op.color); ctx.fillRect(x, y, w, h); break;
+    case 2:
+      roundPath(x, y, w, h, op.p0 * sx); ctx.fillStyle = color(op.color); ctx.fill(); break;
+    case 3: {
+      const size = Math.max(1, op.p0 * sy);
+      ctx.font = Math.round(op.p1) + ' ' + size.toFixed(2) + 'px sans-serif';
+      ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+      ctx.fillStyle = color(op.color);
+      ctx.fillText(op.str, x, y + (h + size * 0.72) / 2);
+      break;
+    }
+    case 4:
+      ctx.beginPath();
+      ctx.arc(x + w / 2, y + h / 2, Math.max(0, Math.min(w, h) / 2), 0, Math.PI * 2);
+      ctx.fillStyle = color(op.color); ctx.fill(); break;
+    case 5:
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(op.w * sx, op.h * sy);
+      ctx.lineWidth = Math.max(1, op.p0 * sx);
+      ctx.strokeStyle = color(op.color); ctx.stroke(); break;
+    case 6: {
+      const img = imageCache.get(op.str);
+      if (img) {
+        ctx.save(); roundPath(x, y, w, h, 0); ctx.clip();
+        ctx.drawImage(img, x, y, w, h); ctx.restore();
+      } else {
+        // Placeholder until the asset lands; the load repaints the frame.
+        ctx.fillStyle = 'rgba(0,0,0,0.06)'; ctx.fillRect(x, y, w, h);
+        ctx.strokeStyle = color(op.color); ctx.lineWidth = 1; ctx.strokeRect(x, y, w, h);
+        ctx.fillStyle = color(op.color); ctx.font = '12px sans-serif';
+        ctx.fillText(op.str.slice(0, 28), x + 4, y + 16);
+        if (op.str && !imageCache.has(op.str)) {
+          imageCache.set(op.str, null);
+          const image = new Image();
+          image.onload = function () { imageCache.set(op.str, image); draw(); };
+          image.src = op.str;
+        }
+      }
+      break;
+    }
+    case 7:
+      ctx.shadowBlur = Math.max(0, op.p0 * sx);
+      ctx.shadowOffsetY = op.p1 * sy;
+      ctx.shadowColor = color(op.color); break;
+    case 8: {
+      const rad = op.p0 * Math.PI / 180;
+      const grad = ctx.createLinearGradient(x, y, x + Math.cos(rad) * w, y + Math.sin(rad) * h);
+      grad.addColorStop(0, color(op.color));
+      grad.addColorStop(1, color(op.endColor));
+      ctx.fillStyle = grad; ctx.fillRect(x, y, w, h); break;
+    }
+    case 9:
+      ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip(); clipDepth++; break;
+    case 10:
+      if (clipDepth > 0) { ctx.restore(); clipDepth--; }
+      ctx.shadowBlur = 0; ctx.shadowOffsetY = 0; break;
+    case 11:
+      ctx.strokeStyle = color(op.color);
+      ctx.lineWidth = Math.max(1, op.p1 * sx);
+      if (op.p0 > 0) { roundPath(x, y, w, h, op.p0 * sx); ctx.stroke(); }
+      else { ctx.strokeRect(x, y, w, h); }
+      break;
+    default: break;
+  }
+}
+
+function sizeCanvas() {
   canvas.width = Math.round(cssW * dpr);
   canvas.height = Math.round(cssH * dpr);
   canvas.style.width = cssW + 'px';
   canvas.style.height = cssH + 'px';
+}
+
+function resize(w, h) {
+  if (live) {
+    // Viewport mode: the engine paints the WINDOW at the exact content width,
+    // and the document offset is the engine's own (setScroll), not the DOM's.
+    cssW = Math.max(1, w);
+    cssH = Math.max(1, h);
+    sizeCanvas();
+    relayoutLive(cssW, cssH);
+    return;
+  }
+  // Fit the authored WIDTH and scroll vertically. Scaling both axes to the
+  // window compressed a 3730px document into 900px and made every glyph tiny.
+  cssW = Math.max(1, w);
+  cssH = Math.max(1, ROSE_H * (cssW / ROSE_W));
+  sizeCanvas();
   draw();
 }
 function __roseResize(w, h) { resize(w, h); }
@@ -353,81 +522,43 @@ function draw() {
   ctx.clearRect(0, 0, cssW, cssH);
   ctx.fillStyle = ROSE_DARK ? '#111318' : '#ffffff';
   ctx.fillRect(0, 0, cssW, cssH);
-  const sx = cssW / ROSE_W, sy = cssH / ROSE_H;
+  // The live engine already painted at this exact size; the embedded frame is
+  // scaled to the window width and scrolled by the document.
+  const sx = live ? 1 : cssW / ROSE_W;
+  const sy = live ? 1 : cssH / ROSE_H;
+  clipDepth = 0;
   ctx.save();
-  let depth = 0;
-  for (let i = 0; i < OPS.length; i++) {
-    const op = OPS[i];
-    const x = op.x * sx, y = op.y * sy, w = op.w * sx, h = op.h * sy;
-    switch (op.op) {
-      case 1:
-        ctx.fillStyle = color(op.color); ctx.fillRect(x, y, w, h); break;
-      case 2:
-        roundPath(x, y, w, h, op.p0 * sx); ctx.fillStyle = color(op.color); ctx.fill(); break;
-      case 3: {
-        const size = Math.max(1, op.p0 * sy);
-        ctx.font = Math.round(op.p1) + ' ' + size.toFixed(2) + 'px sans-serif';
-        ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
-        ctx.fillStyle = color(op.color);
-        ctx.fillText(op.str, x, y + (h + size * 0.72) / 2);
-        break;
-      }
-      case 4:
-        ctx.beginPath();
-        ctx.arc(x + w / 2, y + h / 2, Math.max(0, Math.min(w, h) / 2), 0, Math.PI * 2);
-        ctx.fillStyle = color(op.color); ctx.fill(); break;
-      case 5:
-        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(op.w * sx, op.h * sy);
-        ctx.lineWidth = Math.max(1, op.p0 * sx);
-        ctx.strokeStyle = color(op.color); ctx.stroke(); break;
-      case 6: {
-        const img = imageCache.get(op.str);
-        if (img) {
-          ctx.save(); roundPath(x, y, w, h, 0); ctx.clip();
-          ctx.drawImage(img, x, y, w, h); ctx.restore();
-        } else {
-          // shortcut: repaint once the asset/data URI loads; when to upgrade: preload.
-          ctx.fillStyle = 'rgba(0,0,0,0.06)'; ctx.fillRect(x, y, w, h);
-          ctx.strokeStyle = color(op.color); ctx.lineWidth = 1; ctx.strokeRect(x, y, w, h);
-          ctx.fillStyle = color(op.color); ctx.font = '12px sans-serif';
-          ctx.fillText(op.str.slice(0, 28), x + 4, y + 16);
-          if (op.str && !imageCache.has(op.str)) {
-            imageCache.set(op.str, null);
-            const image = new Image();
-            image.onload = function () { imageCache.set(op.str, image); draw(); };
-            image.src = op.str;
-          }
-        }
-        break;
-      }
-      case 7:
-        ctx.shadowBlur = Math.max(0, op.p0 * sx);
-        ctx.shadowOffsetY = op.p1 * sy;
-        ctx.shadowColor = color(op.color); break;
-      case 8: {
-        const rad = op.p0 * Math.PI / 180;
-        const grad = ctx.createLinearGradient(x, y, x + Math.cos(rad) * w, y + Math.sin(rad) * h);
-        grad.addColorStop(0, color(op.color));
-        grad.addColorStop(1, color(op.endColor));
-        ctx.fillStyle = grad; ctx.fillRect(x, y, w, h); break;
-      }
-      case 9:
-        ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip(); depth++; break;
-      case 10:
-        if (depth > 0) { ctx.restore(); depth--; }
-        ctx.shadowBlur = 0; ctx.shadowOffsetY = 0; break;
-      case 11:
-        ctx.strokeStyle = color(op.color);
-        ctx.lineWidth = Math.max(1, op.p1 * sx);
-        if (op.p0 > 0) { roundPath(x, y, w, h, op.p0 * sx); ctx.stroke(); }
-        else { ctx.strokeRect(x, y, w, h); }
-        break;
-      default: break;
-    }
-  }
-  while (depth > 0) { ctx.restore(); depth--; }
+  for (let i = 0; i < OPS.length; i++) { paintOp(OPS[i], sx, sy); }
+  while (clipDepth > 0) { ctx.restore(); clipDepth--; }
   ctx.restore();
 }
+
+/** Ask the engine for a frame at this exact size, adopt it, and paint. A
+ *  failed relayout keeps the last good frame: the static path is the floor. */
+function relayoutLive(w, h) {
+  if (typeof globalThis.roseuiRelayout !== 'function') { draw(); return; }
+  let bytes = null;
+  try {
+    bytes = globalThis.roseuiRelayout(Math.max(1, Math.round(w)), Math.max(1, Math.round(h)));
+  } catch (error) {
+    console.error('roseui: live relayout failed, keeping the last frame', error);
+    draw();
+    return;
+  }
+  try {
+    if (!bytes || bytes.length < 32) { throw new Error('ROSE: empty relayout answer'); }
+    const decoded = decodeBytes(bytes);
+    ROSE_W = decoded.width;
+    ROSE_H = decoded.height;
+    ROSE_DARK = (decoded.flags & 2) !== 0;
+    ROSE_STRINGS = decoded.strings;
+    OPS = decodeOps(decoded.records, decoded.strings);
+  } catch (error) {
+    console.error('roseui: undecodable live frame', error);
+  }
+  draw();
+}
+
 function hitTest(px, py) {
   const sx = cssW / ROSE_W, sy = cssH / ROSE_H;
   const x = px / sx, y = py / sy;
@@ -447,16 +578,70 @@ function hitTest(px, py) {
   }
   return null;
 }
+
 function dispatch(hit) {
   if (!hit) { return; }
   canvas.dispatchEvent(new CustomEvent('roseaction', { detail: hit }));
   console.info('roseui action ' + hit.action + ' node=' + hit.node);
 }
-canvas.addEventListener('pointerdown', function (e) { dispatch(hitTest(e.offsetX, e.offsetY)); });
-canvas.addEventListener('mousedown', function (e) { dispatch(hitTest(e.offsetX, e.offsetY)); });
+
+// The pointer POSITION, as this page last reported it. The engine resolves the
+// point after every layout, so a scroll that slides a new row under a resting
+// cursor carries the tint with the document instead of pinning it to the row
+// that left. A shell-side hit test is the stale-highlight bug with extra steps.
+function reportPointer(px, py) {
+  if (typeof globalThis.roseuiSetPointer !== 'function') { return; }
+  const before = typeof globalThis.roseuiHoveredAction === 'function'
+    ? globalThis.roseuiHoveredAction() : null;
+  globalThis.roseuiSetPointer(px, py);
+  const after = typeof globalThis.roseuiHoveredAction === 'function'
+    ? globalThis.roseuiHoveredAction() : null;
+  canvas.title = after === null ? '' : after;
+  // A move that stays on one control is not a state change: repainting every
+  // pixel is what makes a hover feel like a press.
+  if (after === before) { return; }
+  if (live) { relayoutLive(cssW, cssH); } else { draw(); }
+}
+
+if (live) {
+  try {
+    globalThis.roseuiInit(JSON.stringify(ROSE_TREES), JSON.stringify(ROSE_THEME));
+  } catch (error) {
+    // The embedded frame stays on screen: the engine is an upgrade, not a
+    // requirement.
+    console.error('roseui: live engine unavailable', error);
+  }
+}
+
+canvas.addEventListener('pointerdown', function (e) {
+  if (live && typeof globalThis.roseuiHitTest === 'function') {
+    const hit = globalThis.roseuiHitTest(e.offsetX, e.offsetY);
+    dispatch(hit ? { node: hit.node, action: hit.action } : null);
+    return;
+  }
+  dispatch(hitTest(e.offsetX, e.offsetY));
+});
+canvas.addEventListener('mousedown', function (e) {
+  // Pointer Events already dispatched the press; only the fallback needs this.
+  if (!live) { dispatch(hitTest(e.offsetX, e.offsetY)); }
+});
+canvas.addEventListener('pointermove', function (e) { reportPointer(e.offsetX, e.offsetY); });
+canvas.addEventListener('pointerleave', function () { reportPointer(null, null); });
+window.addEventListener('wheel', function (event) {
+  if (!live || typeof globalThis.roseuiSetScroll !== 'function') { return; }
+  event.preventDefault();
+  // Base the next offset on the engine's ACTUAL clamped value: over-scroll at
+  // the document end desyncs a local accumulator, and users cannot return to
+  // the top.
+  const current = typeof globalThis.roseuiCurrentScrollY === 'function'
+    ? globalThis.roseuiCurrentScrollY() : 0;
+  const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? Math.max(1, cssH) : 1;
+  globalThis.roseuiSetScroll(current + event.deltaY * unit);
+  relayoutLive(cssW, cssH);
+}, { passive: false });
 window.addEventListener('keydown', function (e) {
   if (e.key >= '1' && e.key <= '9') { dispatch({ node: Number(e.key), action: 'node:' + e.key }); }
-  else if (e.key === 'r') { draw(); }
+  else if (e.key === 'r') { live ? relayoutLive(cssW, cssH) : draw(); }
 });
 window.addEventListener('resize', function () { resize(window.innerWidth, window.innerHeight); });
 resize(window.innerWidth, window.innerHeight);
@@ -464,7 +649,9 @@ resize(window.innerWidth, window.innerHeight);
 </body>
 </html>
 "##;
-    template.replace("__ROSE_OPS__", ops_js)
+    template
+        .replace("__ROSE_ENGINE__", engine_js)
+        .replace("__ROSE_OPS__", ops_js)
 }
 
 #[cfg(test)]
@@ -511,7 +698,7 @@ fn main() -> wry::Result<()> {
     let bytes = frame::decode_base64(FRAME_B64).expect("embedded ROSE FRAME base64");
     let rose = frame::decode(&bytes).expect("embedded ROSE FRAME v1");
     let ops_js = paint::to_js(&rose);
-    let html = paint::document(&ops_js);
+    let html = paint::document(&ops_js, paint::ENGINE_JS);
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title(APP_NAME)
@@ -549,6 +736,14 @@ export function emitShell(opts: RoseShellOptions): RoseShell {
   const appName = q(opts.appName);
   const version = q(opts.version);
   const frame = Buffer.from(opts.frame).toString('base64');
+  // Live relayout: the engine bundle plus the breakpoint trees and the theme ride into the
+  // webview, which runs them like the web shell does.
+  const live = typeof opts.engineIife === 'string' && opts.engineIife.length > 0
+    && Array.isArray(opts.sceneTrees) && opts.sceneTrees.length > 0
+    && opts.theme !== undefined;
+  const engineJs = live ? opts.engineIife as string : '';
+  const treesJson = live ? JSON.stringify(opts.sceneTrees) : '';
+  const themeJson = live ? JSON.stringify(opts.theme) : '';
 
   const files: Record<string, string> = {
     'Cargo.toml': String.raw`[package]
@@ -569,7 +764,7 @@ opt-level = 2
 `,
     'src/main.rs': mainRs(frame, appName),
     'src/frame.rs': frameRs(),
-    'src/paint.rs': paintRs(),
+    'src/paint.rs': paintRs(engineJs, treesJson, themeJson),
     '.github/workflows/desktop.yml': String.raw`name: desktop-shell
 on: [push, pull_request, workflow_dispatch]
 

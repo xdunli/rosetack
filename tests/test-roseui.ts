@@ -1148,6 +1148,27 @@ ok('hover follows the document when it scrolls under the pointer', () => {
     'clearing the pointer did not revert the frame');
 });
 
+ok('the three desktop pointer shells can report a pointer too', () => {
+  // The web shell, macOS and HarmonyOS PC now report a point. Windows, Linux and the wry
+  // desktop shell still cannot: they have no live engine at all …
+  const live = {
+    appId: 'dev.rosetack.desktop', appName: 'RoseTack', version: '0.1.0',
+    frame: frame.bytes, viewport,
+    frames: [],
+    engineIife: 'globalThis.rosetackEngine = {};',
+    sceneTrees: [{ minWidth: 390, tree: showcaseScene(theme, 390) }],
+    theme,
+  };
+  for (const target of ['win', 'linux', 'desktop'] as const) {
+    const shell = emitShell(target, live);
+    const all = Object.values(shell.files).join('\n');
+    assert.ok(all.includes('roseuiSetPointer'),
+      `${target}: the shell never reports a pointer position to the engine`);
+    assert.ok(all.includes('roseuiHoveredAction'),
+      `${target}: the shell cannot read back which node the pointer resolved to`);
+  }
+});
+
 ok('every pointer shell reports a position, not a highlight', () => {
   // Same rule as the hover entry itself: the shell hands the engine the point and lets the
   // one precedence table decide.
