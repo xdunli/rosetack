@@ -1157,6 +1157,13 @@ ok('both CI hosts run every suite the repo actually has', () => {
   assert.ok(!/^\s*push:/m.test(fallback),
     'the $ fallback branch triggers push, so every PR commit runs twice');
 
+  // A pipeline that never reaches its tests is not a gate either. Unpinned, the CNB runner
+  // asks for the 8-core default and pre-freezes 1.33 core-hours every ten minutes …
+  const cpus = /^\s*cpus:\s*(\d+)\s*$/m.exec(cnb);
+  assert.ok(cpus, 'the CNB pipeline pins no runner cpus, so it inherits the 8-core default');
+  assert.ok(Number(cpus[1]) <= 4,
+    `the CNB pipeline asks for ${cpus[1]} cores; the suites fit in 2`);
+
   // GitHub names the suites one by one, so every declared test script has to
   // appear there by name - otherwise the matrix is a gate with holes in it.
   const unrun: string[] = [];
