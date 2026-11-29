@@ -40,6 +40,8 @@ interface UiArgs {
   bench: number;
   variant: string;
   scene: 'showcase' | 'gallery';
+  section: string;
+  typeScale: number;
   build: boolean;
 }
 
@@ -73,14 +75,36 @@ function parseArgs(args: string[]): UiArgs {
     bench: Math.max(0, Math.floor(num('--bench', 0))),
     variant: argValue(args, '--variant', 'dashboard'),
     scene: argValue(args, '--scene', 'showcase') === 'gallery' ? 'gallery' : 'showcase',
+    section: argValue(args, '--section', ''),
+    typeScale: num('--type-scale', 1),
     build: args.includes('--build'),
   };
 }
 
+/** A larger type ramp for catalogue screenshots: the tokens stay canonical,
+ *  the render can ask for a legible one. */
+function scaledType(theme: RoseTheme, factor: number): RoseTheme {
+  if (!(factor > 1)) return theme;
+  const type = { ...theme.type };
+  for (const key of Object.keys(type) as Array<keyof RoseTheme['type']>) {
+    const level = type[key];
+    type[key] = {
+      ...level,
+      size: Math.round(level.size * factor),
+      lineHeight: Math.round(level.lineHeight * factor),
+    };
+  }
+  return { ...theme, type };
+}
+
 function sceneFor(
   kind: UiArgs['scene'], theme: RoseTheme, width: number, variant: string,
+  section = '',
 ): RoseWidget {
-  if (kind === 'showcase') return showcaseScene(theme, width);
+  if (kind === 'showcase') {
+    const only = section.split(',').map((s) => s.trim()).filter(Boolean);
+    return showcaseScene(theme, width, only.length > 0 ? only : undefined);
+  }
   const variants = galleryVariants(theme, width);
   return variants[variant] ?? galleryScene(theme, width);
 }
@@ -176,7 +200,7 @@ async function bundleBrowserEngine(): Promise<string> {
 
 export async function roseuiCmd(args: string[]): Promise<void> {
   const opts = parseArgs(args);
-  const theme = roseTheme(opts.theme);
+  const theme = scaledType(roseTheme(opts.theme), opts.typeScale);
   const breakpoints: readonly number[] = showcaseBreakpoints();
   const uniqueWidths = [...new Set(breakpoints.filter((w) => w > 0))].sort((a, b) => a - b);
 
@@ -186,7 +210,7 @@ export async function roseuiCmd(args: string[]): Promise<void> {
   // ROSE FRAME; a native window picks the right one on resize.
   const compiled: Array<{ width: number; frame: RoseFrame }> = [];
   for (const w of uniqueWidths) {
-    const widget = sceneFor(opts.scene, theme, w, opts.variant);
+    const widget = sceneFor(opts.scene, theme, w, opts.variant, opts.section);
     // A catalog is taller than any viewport. Probe the layout once, then
     // compile at the scene's natural content height so no section is cut off.
     const probe = buildFrame(widget, theme,
@@ -279,7 +303,7 @@ export async function roseuiCmd(args: string[]): Promise<void> {
   }
 
   const bench = opts.bench > 0
-    ? benchFrame(sceneFor(opts.scene, theme, opts.width, opts.variant), theme,
+    ? benchFrame(sceneFor(opts.scene, theme, opts.width, opts.variant, opts.section), theme,
       { width: opts.width, height: opts.height, density: opts.density }, opts.bench)
     : null;
   const report = {

@@ -26,11 +26,18 @@ FONT_CANDIDATES = [
     '/System/Library/Fonts/Supplemental/Helvetica.ttc',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     '/Library/Fonts/Arial Unicode.ttf',
+    # Windows: without these the loader falls back to a fixed ~11px default and
+    # the whole type ramp (72 down to 18) collapses to one unreadable size.
+    'C:/Windows/Fonts/segoeui.ttf',
+    'C:/Windows/Fonts/arial.ttf',
+    'C:/Windows/Fonts/DejaVuSans.ttf',
 ]
 FONT_BOLD_CANDIDATES = [
     '/System/Library/Fonts/Supplemental/Arial Bold.ttf',
     '/System/Library/Fonts/Supplemental/Helvetica Bold.ttc',
     '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+    'C:/Windows/Fonts/segoeuib.ttf',
+    'C:/Windows/Fonts/arialbd.ttf',
 ] + FONT_CANDIDATES
 
 _FONT_CACHE = {}
@@ -48,7 +55,12 @@ def font_for(size, weight):
         except Exception:
             continue
     if found is None:
-        found = ImageFont.load_default()
+        # A sizeable default keeps the ramp proportional on hosts with no
+        # matching TrueType file instead of dropping everything to 11px.
+        try:
+            found = ImageFont.load_default(key[0])
+        except Exception:
+            found = ImageFont.load_default()
     _FONT_CACHE[key] = found
     return found
 

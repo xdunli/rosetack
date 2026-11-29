@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 # One gate, invoked the same way at every revision this repository has ever shipped. The
-# suites that exist at that revision run; the ones that do not are not pretended to run.
+# suites that exist at that revision run …
 jobs:
   suite:
     name: suite

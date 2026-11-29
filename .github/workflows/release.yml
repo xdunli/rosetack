@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
   id-token: write
 
 concurrency:
@@ -34,14 +35,33 @@ jobs:
         with:
           node-version: 22
 
+      # The suites run in CI, not here: this only checks that CI already passed on this commit.
+      - name: Require a green CI run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          run="$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=$sha&per_page=20" \
+            --jq '[.workflow_runs[] | select(.status == "completed")][0] // empty')"
+          if [ -z "$run" ]; then
+            echo "no completed CI run on $sha - push the commit to main and let CI finish first"
+            exit 1
+          fi
+          id="$(printf '%s' "$run" | jq -r '.id')"
+          conclusion="$(printf '%s' "$run" | jq -r '.conclusion')"
+          echo "CI run $id on $sha: $conclusion"
+          test "$conclusion" = "success" || { echo "CI on $sha is $conclusion, not publishing"; exit 1; }
+
       # Trusted publishing needs npm >= 11.5.1; a repository token does not care which npm
       # runs it, so the upgrade is best effort and never blocks a token-based release.
       - name: Upgrade npm for trusted publishing
         continue-on-error: true
         run: npm install -g npm@11
 
-      # A tag that disagrees with package.json stages a version nobody asked for; a tag
-      # that disagrees with the package name publishes somebody else's package.
+      # A tag that disagrees with package.json stages a version nobody asked for; a tag that
+      # disagrees with the package name publishes somebody else's package. Both are cheaper …
       - name: Check the tag against package.json
         shell: bash
         run: |
@@ -71,8 +91,7 @@ jobs:
           fi
 
       # Staged publishing: the tarball lands in npm's staging area and only becomes
-      # installable when a maintainer approves it with 2FA - nothing goes live from CI
-      # alone.
+      # installable when a maintainer approves it with 2FA …
       - name: Stage the package on npm
         shell: bash
         env:
