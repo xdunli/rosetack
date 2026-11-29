@@ -420,7 +420,7 @@ assert(JSON.parse(stateBlock[1]).chrome === '<script src="/t.js"></script>', 'th
 assert(!htmlState.includes('</script><script src="/t.js"'), 'no raw script tag from the state survives in the markup');
 assert(htmlState.includes('\\u003c/script>'), 'the embedded state escapes < as \\u003c');
 assert(/src="data:image\/png;base64,|src="data:image\/svg\+xml,/.test(aboutDoc), 'small local image inlined as a data URI');
-assert(aboutDoc.includes('src="/logo.svg"'), 'a logo past the inline budget keeps its URL, served at the root');
+assert(aboutDoc.includes('src="/rose-mono.png"'), 'the hero mark past the inline budget keeps its URL');
 
   const nf = await renderPage('/nope');
 assert(nf.status === 404, 'renderPage returns 404 for unmatched routes');
