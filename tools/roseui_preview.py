@@ -9,6 +9,8 @@ native shells actually draw. It is a development aid, never a runtime dep.
 
 Usage: python3 tools/roseui_preview.py <frame.ops.json> <out.png>
 """
+import base64
+import io
 import json
 import math
 import struct
@@ -159,7 +161,29 @@ def main(src, dst):
             if clips:
                 clips.pop()
         elif name == 'image':
-            d.rounded_rectangle(box, radius=6 * S, fill=col)
+            # The src rides in the text slot (a string-table index). A PNG data
+            # URI is painted for real - the app bar's mark, the logo chips - so
+            # the preview shows the brand instead of an empty swatch. Anything
+            # else (an SVG data URI, a path) keeps the placeholder swatch.
+            ti = op.get('text')
+            src = strings[ti] if isinstance(ti, int) and 0 <= ti < len(strings) else ''
+            r = p0 * S if p0 > 0 else 6 * S
+            if r > 0:
+                d.rounded_rectangle(box, radius=max(0, r), fill=col)
+            else:
+                d.rectangle(box, fill=col)
+            if src.startswith('data:image/png;base64,'):
+                try:
+                    raw = base64.b64decode(src.split(',', 1)[1])
+                    pic = Image.open(io.BytesIO(raw)).convert('RGBA')
+                    size = (max(1, int(w * S)), max(1, int(h * S)))
+                    pic = pic.resize(size, Image.LANCZOS)
+                    mask = Image.new('L', size, 0)
+                    ImageDraw.Draw(mask).rounded_rectangle(
+                        (0, 0, size[0] - 1, size[1] - 1), radius=max(0, r), fill=255)
+                    lay.paste(pic, (int(x * S), int(y * S)), mask)
+                except Exception:
+                    pass
             composite(lay)
 
     out = img.resize((W, H), Image.LANCZOS).convert('RGBA')

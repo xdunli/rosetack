@@ -451,7 +451,6 @@ const CORE_STYLES_MIN = CORE_STYLES.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'
   m[0] === '"' || m[0] === "'" ? m : m.replace(/\s+/g, ' ').replace(/\s*([:;{},])\s*/g, '$1').trim()
 ).trim();
 
-
 const STYLES_MIN = STYLES.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^"']+/g, (m) =>
   m[0] === '"' || m[0] === "'" ? m : m.replace(/\s+/g, ' ').replace(/\s*([:;{},])\s*/g, '$1').trim()
 ).trim();
@@ -616,6 +615,8 @@ export function buildShell(ssrHtml: string, stateJson: string, client: string | 
     : '';
   const open = js && shell ? '<div id="app">' : '';
   const close = js && shell ? '</div>' : '';
+  // A zero-JS document still needs the shell's typography and header row: the compiler's
+  // "no client runtime" verdict is about JavaScript, not about CSS.
   const shellStyles = shell
     ? `\n  <style>${styleTag ? CORE_STYLES_MIN : STYLES_MIN}</style>`
     : '';

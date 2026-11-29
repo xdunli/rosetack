@@ -117,8 +117,16 @@ function previewPng(frame: RoseFrame, theme: RoseTheme): { bytes: Uint8Array; re
   if (!fs.existsSync(tool)) return { bytes: fallback, renderer: 'builtin' };
   try {
     fs.writeFileSync(tmpJson, opsJson(frame, theme), 'utf8');
-    const r = spawnSync('python3', [tool, tmpJson, tmpPng], { encoding: 'utf8', timeout: 30_000 });
-    if (r.status === 0 && fs.existsSync(tmpPng)) {
+    // `python3` is not on PATH on every Windows box; fall back to `python` and
+    // `py -3` so the true-type preview is used wherever a Pillow install lives.
+    let ok = false;
+    for (const [cmd, pre] of [['python3', []], ['python', []], ['py', ['-3']]] as const) {
+      const r = spawnSync(cmd, [...pre, tool, tmpJson, tmpPng], { encoding: 'utf8', timeout: 180_000 });
+      if (r.status === 0 && fs.existsSync(tmpPng)) { ok = true; break; }
+      if (r.error && (r.error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      break;
+    }
+    if (ok) {
       const bytes = fs.readFileSync(tmpPng);
       if (bytes.length > 8) return { bytes, renderer: 'truetype' };
     }
