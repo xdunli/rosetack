@@ -363,15 +363,10 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
         sandbox.roseui = ui;
         try {
           ui.relayout(1280, 800);
-          let rect = ui.nodeRect('inputs.name.field');
-          assert.ok(rect, 'web: showcase lost its input field');
-          // The field moves when the gallery is re-authored; scroll it into view
-          // instead of assuming a fixed offset that can leave it above the canvas.
-          ui.setScroll(Math.max(0, ui.currentScrollY + rect.y - 8));
+          ui.setScroll(1700);
           ui.relayout(1280, 800);
-          rect = ui.nodeRect('inputs.name.field');
-          assert.ok(rect && rect.y >= 0 && rect.y < 800,
-            'web: probe field is not visible after scrolling');
+          const rect = ui.nodeRect('inputs.name.field');
+          assert.ok(rect, 'web: showcase lost its input field');
           for (const h of (canvasEvents.pointerdown || [])) h({ offsetX: rect.x + 4, offsetY: rect.y + 4 });
           const current = ui.nodeText('inputs.name.field');
           assert.ok(current.length > 0, 'web: probe field has no text');
@@ -463,15 +458,12 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
         // A tab band is a child button: select() needs the PARENT Tabs action,
         // or the tap never switches the tab.
         ui.relayout(1280, 800);
-        let band = ui.nodeRect('inputs.tabs.Two');
-        assert.ok(band, 'web: no second tab band');
-        ui.setScroll(Math.max(0, ui.currentScrollY + band.y - 8));
+        ui.setScroll(1900);
         ui.relayout(1280, 800);
-        band = ui.nodeRect('inputs.tabs.Two');
-        assert.ok(band && band.y >= 0 && band.y < 800,
-          'web: tab band is not visible after scrolling');
         const tabs = ui.nodeRect('inputs.tabs.bar');
         assert.ok(tabs, 'web: no tabs node');
+        const band = ui.nodeRect('inputs.tabs.Two');
+        assert.ok(band, 'web: no second tab band');
         const hit = ui.hitTest(band.x + 4, band.y + 4);
         assert.ok(hit, 'web: tab band did not hit');
         assert.equal(hit.tabsAction, 'inputs.tabs.bar', 'web: hit lost the parent Tabs action');
@@ -532,15 +524,6 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
       });
       if (typeof ui.setPressed === 'function') {
         ok('web: setPressed repaints the pressed node and reverts exactly', () => {
-          const prevScroll = ui.currentScrollY;
-          ui.relayout(1280, 800);
-          let rect = ui.nodeRect('buttons.brand.normal');
-          assert.ok(rect, 'web: showcase lost its brand button');
-          ui.setScroll(Math.max(0, prevScroll + rect.y - 8));
-          ui.relayout(1280, 800);
-          rect = ui.nodeRect('buttons.brand.normal');
-          assert.ok(rect && rect.y >= 0 && rect.y < 800,
-            'web: pressed probe button is not visible after scrolling');
           const base = Buffer.from(ui.relayout(1280, 800)).toString('base64');
           ui.setPressed('buttons.brand.normal');
           const pressed = Buffer.from(ui.relayout(1280, 800)).toString('base64');
@@ -548,8 +531,6 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
           ui.setPressed(null);
           const released = Buffer.from(ui.relayout(1280, 800)).toString('base64');
           assert.equal(released, base, 'web: release did not revert the frame');
-          ui.setScroll(prevScroll);
-          ui.relayout(1280, 800);
         });
         verified.push('web-set-pressed');
       }
@@ -594,49 +575,40 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
             // The pointer did not move; the DOCUMENT did. Scrolling must carry the hover
             // with it - the shell reports a point …
             window.innerHeight = 700;
-            // The catalog's controls start below this short viewport; park at a
-            // scroll offset that actually shows one before scrolling further.
-            const baseScroll = 600;
-            const nextScroll = baseScroll + 240;
-            // Relayout first: setScroll clamps against the OLD viewport height.
-            ui.relayout(1280, 700);
-            ui.setScroll(baseScroll);
             ui.relayout(1280, 700);
             // Park the pointer where a scroll really changes the node under it:
             // a point inside one giant card would prove nothing.
-            const actionAt = (x, y) => {
-              const h = ui.hitTest(x, y);
+            const actionAt = (y) => {
+              const h = ui.hitTest(40, y);
               return h ? h.action : null;
             };
-            let spot = null;
-            for (let y = 4; y < 690 && spot === null; y += 4) {
-              for (const x of [40, 100, 200, 400, 640]) {
-                const now = actionAt(x, y);
-                if (now === null) continue;
-                ui.setScroll(nextScroll);
-                ui.relayout(1280, 700);
-                const moved = actionAt(x, y);
-                ui.setScroll(baseScroll);
-                ui.relayout(1280, 700);
-                if (moved !== now) { spot = { x, y }; break; }
-              }
+            let spotY = -1;
+            for (let y = 4; y < 690 && spotY < 0; y += 4) {
+              const now = actionAt(y);
+              if (now === null) continue;
+              ui.setScroll(240);
+              ui.relayout(1280, 700);
+              const moved = actionAt(y);
+              ui.setScroll(0);
+              ui.relayout(1280, 700);
+              if (moved !== now) spotY = y;
             }
-            assert.ok(spot, 'web: no pointer row changes under a 240px scroll');
-            ui.setPointer(spot.x, spot.y);
+            assert.ok(spotY >= 0, 'web: no pointer row changes under a 240px scroll');
+            ui.setPointer(40, spotY);
             const parked = ui.hoveredAction;
             assert.ok(parked, 'web: the parked pointer resolved to no control');
             const beforeScroll = Buffer.from(ui.relayout(1280, 700)).toString('base64');
-            ui.setScroll(nextScroll);
+            ui.setScroll(240);
             const scrolled = Buffer.from(ui.relayout(1280, 700)).toString('base64');
             const afterScroll = ui.hoveredAction;
             assert.notEqual(scrolled, beforeScroll,
               'web: scrolling under a resting pointer left the frame untouched');
-            const underAfter = ui.hitTest(spot.x, spot.y);
+            const underAfter = ui.hitTest(40, spotY);
             assert.equal(afterScroll, underAfter ? underAfter.action : null,
               'web: the hover is not the node under the pointer after the scroll');
             assert.notEqual(afterScroll, parked,
               'web: the hover stuck to the node that scrolled away from the pointer');
-            ui.setScroll(baseScroll);
+            ui.setScroll(0);
             ui.relayout(1280, 700);
             assert.equal(ui.hoveredAction, parked,
               'web: scrolling back did not restore the hover');

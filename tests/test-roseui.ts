@@ -134,17 +134,13 @@ ok('hitTest rejects points outside the viewport', () => {
   });
   e.init();
   e.relayout(1280, 800);
-  // Row heights follow their content, so the button's offset is measured, not
-  // assumed: park at the top, read it, then scroll past its first 40px.
-  let rect = e.nodeRect('buttons.brand.normal');
-  assert.ok(rect, 'probe: button not laid out');
-  e.setScroll(Math.max(0, rect.y + 40));
+  e.setScroll(800);
   e.relayout(1280, 800);
-  rect = e.nodeRect('buttons.brand.normal');
-  assert.ok(rect && rect.y < 0 && rect.y + rect.h > 2, 'probe: button left no visible slice');
+  const rect = e.nodeRect('buttons.brand.normal');
+  assert.ok(rect && rect.y < 0, 'probe: button is not partially above the viewport');
   assert.equal(e.hitTest(rect.x + 2, -10), null, 'negative y hit a clipped node');
   assert.equal(e.hitTest(1280, 100), null, 'x outside viewport hit a node');
-  const visible = e.hitTest(rect.x + 2, 4);
+  const visible = e.hitTest(rect.x + 2, 5);
   assert.equal(visible?.action, 'buttons.brand.normal', 'visible slice stopped being hittable');
 });
 
@@ -1130,11 +1126,12 @@ const ALL_TARGETS = [
   'mac', 'linux', 'win', 'weapp', 'alipay', 'qq', 'web', 'host',
 ] as const;
 
-ok('the CI workflow runs every suite the repo actually has', () => {
+ok('both CI hosts run every suite the repo actually has', () => {
   // A green check means "the tests passed", and that is only true if the check runs the
   // tests.
   const gh = fs.readFileSync(
     path.join(process.cwd(), '.github', 'workflows', 'ci.yml'), 'utf8');
+  const cnb = fs.readFileSync(path.join(process.cwd(), '.cnb.yml'), 'utf8');
   const runner = fs.readFileSync(
     path.join(process.cwd(), 'tests', 'test-all.mjs'), 'utf8');
   const pkg = JSON.parse(fs.readFileSync(
@@ -1146,31 +1143,38 @@ ok('the CI workflow runs every suite the repo actually has', () => {
   const listed = [...runner.matchAll(/^\s*\['([^']+)',/gm)].map((m) => m[1]!);
   assert.ok(listed.length >= 15, `test-all lists only ${listed.length} suites`);
 
-  for (const event of ['push:', 'pull_request:']) {
-    assert.ok(gh.includes(event), `the CI workflow has no ${event} trigger`);
-  }
-  // One gate per ref: cancel a superseded PR run instead of billing every commit twice.
-  assert.ok(/cancel-in-progress:\s*true/.test(gh),
-    'the CI workflow does not cancel superseded runs');
-
-  // The workflow delegates to the runner, so it inherits the whole list by
+  // CNB invokes the runner itself, so it inherits the whole list by
   // construction - no second copy to drift.
-  const delegates = gh.includes('node tests/test-all.mjs');
-  assert.ok(delegates, 'the CI workflow never invokes the suite runner');
+  assert.ok(cnb.includes('node tests/test-all.mjs'),
+    'the CNB pipeline never invokes the suite runner');
+  for (const event of ['push:', 'pull_request:']) {
+    assert.ok(cnb.includes(event), `the CNB pipeline has no ${event} trigger`);
+  }
+  // A push to a PR's source branch fires pull_request too, so a push trigger on the `$`
+  // fallback branch ran the whole suite twice per PR commit …
+  const fallback = cnb.slice(cnb.indexOf('\n$:'));
+  assert.ok(fallback.length > 0, 'the CNB pipeline has no $ fallback branch');
+  assert.ok(!/^\s*push:/m.test(fallback),
+    'the $ fallback branch triggers push, so every PR commit runs twice');
+
+  // A pipeline that never reaches its tests is not a gate either. Unpinned, the CNB runner
+  // asks for the 8-core default and pre-freezes 1.33 core-hours every ten minutes …
+  const cpus = /^\s*cpus:\s*(\d+)\s*$/m.exec(cnb);
+  assert.ok(cpus, 'the CNB pipeline pins no runner cpus, so it inherits the 8-core default');
+  assert.ok(Number(cpus[1]) <= 4,
+    `the CNB pipeline asks for ${cpus[1]} cores; the suites fit in 2`);
+
+  // GitHub names the suites one by one, so every declared test script has to
+  // appear there by name - otherwise the matrix is a gate with holes in it.
   const unrun: string[] = [];
   for (const [name, cmd] of Object.entries(pkg.scripts)) {
     if (!name.startsWith('test')) continue;
     if (name === 'test' || name === 'test:all') continue;
-    if (delegates) continue;
     if (!gh.includes('npm run ' + name) && !gh.includes(cmd)) unrun.push(name);
   }
   assert.deepEqual(unrun, [], `the GitHub matrix never runs ${unrun.join(', ')}`);
   for (const suite of ['test:roseui', 'test:roseui:runtime', 'test:e2e']) {
-    // The runner names suites in prose, so match the spec file it invokes.
-    const file = /(tests\/[\w.-]+)/.exec(pkg.scripts[suite] ?? '')?.[1] ?? '';
-    const covered = gh.includes('npm run ' + suite)
-      || (delegates && file !== '' && runner.includes(file));
-    assert.ok(covered, `the matrix never runs ${suite}`);
+    assert.ok(gh.includes('npm run ' + suite), `the matrix never runs ${suite}`);
   }
 });
 

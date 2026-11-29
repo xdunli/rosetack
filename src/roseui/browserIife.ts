@@ -63,10 +63,7 @@ export function browserIifeSource(): string {
   // esbuild format:iife rewrites the module's export statements itself; the only addition
   // is the deferred auto-run and the init/relayout shims.
   const { entry, engine } = entryPaths();
-  // esbuild resolves POSIX-style import paths; a Windows absolute path with
-  // backslashes fails to resolve even though the file exists.
-  const engineImport = engine.split(path.sep).join('/');
-  const body = fs.readFileSync(entry, 'utf8').replaceAll("'./browser.js'", JSON.stringify(engineImport));
+  const body = fs.readFileSync(entry, 'utf8').replaceAll("'./browser.js'", JSON.stringify(engine));
   return `${IIFE_POLYFILL}
 ;(function () {
   globalThis.ROSE_AUTORUN = false;

@@ -6,7 +6,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import type { RoseTarget } from './contract.js';
 import { browserIifeSource } from './browserIife.js';
 
@@ -118,7 +117,7 @@ export async function bundleEngineIife(): Promise<string> {
     const result = build({
       stdin: {
         contents: browserIifeSource(),
-        resolveDir: path.dirname(fileURLToPath(import.meta.url)),
+        resolveDir: path.dirname(new URL(import.meta.url).pathname),
         sourcefile: 'roseui-engine-iife.ts',
         loader: 'ts',
       },
