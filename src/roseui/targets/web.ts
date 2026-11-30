@@ -447,6 +447,14 @@ async function preloadImages() {
 let draggingSlider = null;
 // Current document scroll offset (viewport mode); the engine clamps it.
 let scrollY0 = 0;
+// The live facade exposes currentScrollY as a getter; older facades exposed it
+// as a method. Read both shapes instead of silently falling back to zero.
+function currentScroll() {
+  const value = roseui && roseui.currentScrollY;
+  return typeof value === 'function' ? value()
+    : typeof value === 'number' ? value
+    : scrollY0;
+}
 // The focused text field (action id), driven by a hidden <input> so mobile
 // keyboards and IMEs work. Typing feeds the engine on every keystroke.
 let focusedField = null;
@@ -719,7 +727,7 @@ function centerOf(action) {
  *  leave the cursor focused somewhere off screen. */
 function revealNode(rect) {
   if (typeof roseui.setScroll !== 'function') return;
-  const current = typeof roseui.currentScrollY === 'function' ? roseui.currentScrollY() : 0;
+  const current = currentScroll();
   const margin = 8;
   let next = current;
   if (rect.y < margin) next = current + rect.y - margin;
@@ -734,8 +742,7 @@ window.addEventListener('wheel', function (event) {
   event.preventDefault();
   // Base on the engine's ACTUAL clamped value: over-scroll at the document
   // end desyncs a local accumulator (users could not scroll back to top).
-  scrollY0 = (typeof roseui.currentScrollY === 'function')
-    ? roseui.currentScrollY() : scrollY0;
+  scrollY0 = currentScroll();
   // Wheel deltas are pixels only when deltaMode=0; other browsers report
   // lines (1) or pages (2). Normalize or those devices barely scroll.
   const unit = event.deltaMode === 1 ? 16
@@ -749,9 +756,7 @@ window.addEventListener('wheel', function (event) {
 let touchScrollStart = null;
 canvas.addEventListener('touchstart', function (event) {
   if (!(roseui && typeof roseui.setScroll === 'function')) return;
-  touchScrollStart = { y: event.touches[0].clientY,
-    offset: (typeof roseui.currentScrollY === 'function')
-      ? roseui.currentScrollY() : scrollY0 };
+  touchScrollStart = { y: event.touches[0].clientY, offset: currentScroll() };
 }, { passive: true });
 canvas.addEventListener('touchmove', function (event) {
   if (!touchScrollStart || !(roseui && typeof roseui.setScroll === 'function')) return;
