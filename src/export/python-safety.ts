@@ -38,9 +38,21 @@ function pythonBin(): string {
   return process.env.rosetack_PYTHON || 'python3';
 }
 
+/**
+ * -X utf8 forces the interpreter's UTF-8 mode. Without it, a Windows box whose
+ * ANSI code page is not UTF-8 decodes the piped source with that code page plus
+ * surrogateescape, so CJK text arrives as lone surrogates: ast.parse then fails
+ * with "surrogates not allowed", the repair loop mangles the module (dropping
+ * the CJK labels), and every round re-spawns the interpreter. UTF-8 mode makes
+ * stdin/stdout agree with the bytes Node sends.
+ */
+function pyParseArgs(script: string): string[] {
+  return ['-X', 'utf8', '-c', script];
+}
+
 /** Parse a Python module with the real interpreter; return the error text or ''. */
 function astError(src: string): string {
-  const r = spawnSync(pythonBin(), ['-c', 'import ast,sys; ast.parse(sys.stdin.read())'], {
+  const r = spawnSync(pythonBin(), pyParseArgs('import ast,sys; ast.parse(sys.stdin.read())'), {
     input: src,
     encoding: 'utf8',
     timeout: 15000,
@@ -603,8 +615,8 @@ export function validatePythonModule(src: string, file: string, warnings: string
 
 interface AstErr { line: number; text: string }
 function astParseError(src: string): AstErr {
-  const r = spawnSync(pythonBin(), ['-c',
-    'import ast,sys\ntry:\n ast.parse(sys.stdin.read())\nexcept SyntaxError as e:\n print(e.lineno or 1); print(e.msg)\nexcept Exception as e:\n print(1); print(str(e))'], {
+  const r = spawnSync(pythonBin(), pyParseArgs(
+    'import ast,sys\ntry:\n ast.parse(sys.stdin.read())\nexcept SyntaxError as e:\n print(e.lineno or 1); print(e.msg)\nexcept Exception as e:\n print(1); print(str(e))'), {
     input: src, encoding: 'utf8', timeout: 15000,
   });
   if (r.status === 0 && !(r.stdout || '').trim()) return { line: 0, text: '' };
