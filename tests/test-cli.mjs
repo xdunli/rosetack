@@ -341,7 +341,10 @@ if (process.platform !== 'win32') {
     fs.mkdirSync(path.join(dir, 'src', 'pages'), { recursive: true });
     fs.writeFileSync(path.join(dir, 'src', 'pages', 'index.rose'), `<h1>${word}</h1>\n`);
   }
-  fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(stageDir, 'node_modules'));
+  // Windows needs a junction for directory links without developer mode;
+  // POSIX keeps its ordinary dir symlink.
+  fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(stageDir, 'node_modules'),
+    process.platform === 'win32' ? 'junction' : 'dir');
   const staged = await run(['build', stageDir], stageDir);
   assert(staged.code === 0, `a staged project (node_modules is a symlink) builds (${staged.err.slice(-160)})`);
   const stagedIndex = fs.readFileSync(path.join(stageDir, 'dist', 'index.html'), 'utf8');
@@ -425,13 +428,12 @@ for (const t of ['blog', 'api', 'admin', 'site']) {
   const dir = path.join(tmp, `tpl-${t}`);
   const made = await run(['new', dir, '--template', t], REPO);
   assert(made.code === 0, `rosetack new --template ${t} exits 0 (stderr: ${made.err.slice(0, 200)})`);
-  fs.mkdirSync(path.join(dir, 'node_modules'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'node_modules', '@types'), { recursive: true });
   fs.symlinkSync(tsPkgDir, path.join(dir, 'node_modules', 'typescript'), 'junction');
-  // The scaffold declares @types/node but does not install it here; mirror `npm install`.
-  if (fs.existsSync(typesNodeDir)) {
-    fs.mkdirSync(path.join(dir, 'node_modules', '@types'), { recursive: true });
-    try { fs.symlinkSync(typesNodeDir, path.join(dir, 'node_modules', '@types', 'node'), 'junction'); } catch { /* already linked */ }
-  }
+  // The scaffold declares @types/node but `new` does not run npm install; wire
+  // the repo's copy in so node:sqlite and process resolve during the check.
+  fs.symlinkSync(path.join(REPO, 'node_modules', '@types', 'node'),
+    path.join(dir, 'node_modules', '@types', 'node'), 'junction');
   const checked = await run(['check', dir], REPO);
   assert(checked.code === 0, `the ${t} template type-checks (stderr: ${checked.err.slice(0, 300)})`);
   const tplPkg = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
