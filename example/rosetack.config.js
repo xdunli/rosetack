@@ -21,3 +21,6 @@ export default [
 ];
 
 export const i18n = { preload: ['en', 'zh'] };
+
+export const site = 'https://example.com';
+

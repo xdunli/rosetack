@@ -159,6 +159,8 @@ export interface CompileResult {
   limit?: { window: number; max: number };
   /** the root layout exports onError(err, info) - the client installs window error hooks */
   hasOnError?: boolean;
+  /** false when the page exports `sitemap = false`: keep it out of sitemap.xml */
+  sitemap?: boolean;
   /** request headers this route's representation is negotiated on, beyond cookie/accept-language - folded into every shared cache key (see hot-vary.ts) */
   hotVary?: string[];
   csr?: boolean;
@@ -1208,6 +1210,9 @@ export interface CspConfig {
 export interface rosetackConfig {
   plugins: Plugin[];
   i18n: I18nConfig;
+  /** absolute origin of the deployed site - sitemap.xml/robots.txt are only
+   *  written when it is set (a sitemap of relative URLs is invalid) */
+  site?: string;
   pwa?: PwaOptions;
   brotli?: BrotliConfig;
   csp?: CspConfig;
@@ -1245,6 +1250,7 @@ export async function loadConfig(root: string): Promise<rosetackConfig> {
   return {
     plugins: (mod.default as Plugin[] | undefined) ?? [],
     i18n: (mod.i18n as I18nConfig | undefined) ?? {},
+    site: typeof mod.site === 'string' ? mod.site : typeof mod.siteUrl === 'string' ? mod.siteUrl : undefined,
     pwa: (mod.pwa as PwaOptions | undefined) ?? undefined,
     brotli: (mod.brotli as BrotliConfig | undefined) ?? undefined,
     csp: (mod.csp as CspConfig | undefined) ?? undefined,
@@ -2012,6 +2018,9 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   // Fixed window, counted per caller IP, enforced by every server before it
   // runs a page action or an api handler. Absent = unlimited (today's default).
   const limit = parseLimit(rawScript, filePath);
+  // `export const sitemap = false` keeps a page out of the generated sitemap
+  // (an admin screen, a draft) without hiding it from the router.
+  const sitemapOff = /(?:^|\n)\s*export\s+(?:const|let|var)\s+sitemap\s*=\s*false\b/.test(rawScript);
   const hotVary = parseHotVary(rawScript, filePath);
   const prefetchMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+prefetch\s*=\s*['"`](\w+)['"`]\s*;?/);
   const prefetch = prefetchMatch ? prefetchMatch[1] : undefined;
@@ -2727,6 +2736,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     // installs window.onerror + unhandledrejection and hands it the failure.
     hasOnError: /(?:^|\n)\s*export\s+(?:async\s+)?function\s+onError\s*\(/.test(scriptNoImports)
       || /(?:^|\n)\s*export\s+(?:const|let|var)\s+onError\s*=/.test(scriptNoImports),
+    sitemap: sitemapOff ? false : undefined,
     style: scopedStyle,
     hasParams,
     usesContext,
@@ -8459,6 +8469,7 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
         baked,
         ...(c.revalidate !== undefined ? { revalidate: c.revalidate } : {}),
         ...(c.limit ? { limit: c.limit } : {}),
+        ...(c.sitemap === false ? { sitemap: false } : {}),
       };
     });
     fs.mkdirSync(path.join(root, '.rosetack-build'), { recursive: true });

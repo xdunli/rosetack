@@ -407,6 +407,11 @@ assert(!/<title|<meta/i.test(bodyOf(aboutDoc)), 'no head content leaks into the 
 const blogDoc = readFileSync('dist/blog/1/index.html', 'utf-8');
 assert(/<title>Hello RoseTack - RoseTack blog<\/title>/.test(blogDoc), 'prerendered blog page resolved $data into its <title>');
 assert(!/<title|<meta/i.test(bodyOf(blogDoc)), 'blog body carries no head content');
+const sitemapXml = readFileSync('dist/sitemap.xml', 'utf-8');
+assert(sitemapXml.includes('<loc>https://example.com/garden</loc>'), 'the sitemap lists a static route');
+assert(sitemapXml.includes('<loc>https://example.com/blog/1</loc>'), 'the sitemap lists an expanded bake param as its own URL');
+assert(!sitemapXml.includes('/admin</loc>'), 'a dynamic route leaves no document and no sitemap entry');
+assert(readFileSync('dist/robots.txt', 'utf-8').includes('Sitemap: https://example.com/sitemap.xml'), 'robots.txt points at the sitemap');
 
 const withDefaultIcon = buildShell('<p>hi</p>', '{}', null, []);
 assert(/rel="icon"[^>]*href="data:image\/png;base64,/.test(withDefaultIcon), 'shell ships an inline favicon (no /favicon.ico request)');

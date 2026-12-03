@@ -438,6 +438,7 @@ async function build(): Promise<void> {
   }
   if (!devMode) await analyze(OUT_DIR, (ssrModule.dynamicRoutes as string[] | undefined) ?? []);
   if (argv.includes('--analyze') && !devMode) await analyzeAssets(OUT_DIR, asJson);
+  if (!devMode) await generateSitemap(OUT_DIR, config, ssrModule, SRC_DIR);
 
   if (config.pwa) {
     try {
@@ -677,6 +678,55 @@ async function analyzeAssets(outDir: string, json: boolean): Promise<void> {
   for (const f of top) console.log(`  ${humanBytes(f.bytes).padStart(9)}  ${f.file}`);
   console.log(`  total ${humanBytes(totals)} across ${files.length} files`);
   for (const f of large) console.warn(`rosetack warning: ${f.file} is ${humanBytes(f.bytes)} (> 200 KB)`);
+}
+
+/**
+ * `rosetack build` with `site` in rosetack.config.js: write sitemap.xml from the
+ * documents that actually exist after prerender (static routes, expanded
+ * params, locale variants - a dynamic route leaves no file and is skipped),
+ * plus robots.txt pointing at it. `export const sitemap = false` on a page
+ * removes its URLs.
+ */
+async function generateSitemap(outDir: string, config: { site?: string }, ssrModule: any, projectRoot: string): Promise<void> {
+  const site = config.site?.trim().replace(/\/+$/, '');
+  if (!site) return;
+  let off: string[] = [];
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(projectRoot, '.rosetack-build', 'routes.json'), 'utf-8')) as {
+      routes?: Array<{ pattern: string; sitemap?: boolean }>;
+    };
+    off = (manifest.routes ?? []).filter((r) => r.sitemap === false).map((r) => r.pattern);
+  } catch { /* a build without the manifest still gets the documents it wrote */ }
+  const urls: Array<{ loc: string; lastmod: string }> = [];
+  const walk = async (dir: string, prefix: string): Promise<void> => {
+    for (const e of await fs.promises.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) { await walk(full, `${prefix}/${e.name}`); continue; }
+      if (e.name !== 'index.html') continue;
+      const urlPath = prefix || '/';
+      if (/^\/(404|500)(\/|$)/.test(urlPath)) continue;
+      if (off.some((p) => ssrModule.matchRoute?.(p, urlPath))) continue;
+      const stat = await fs.promises.stat(full);
+      urls.push({ loc: `${site}${urlPath}`, lastmod: stat.mtime.toISOString().slice(0, 10) });
+    }
+  };
+  await walk(outDir, '');
+  urls.sort((a, b) => (a.loc < b.loc ? -1 : 1));
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const xml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ...urls.map((u) => `  <url><loc>${esc(u.loc)}</loc><lastmod>${u.lastmod}</lastmod></url>`),
+    '</urlset>',
+    '',
+  ].join('\n');
+  await fs.promises.writeFile(path.join(outDir, 'sitemap.xml'), xml);
+  // A robots.txt the project ships in public/ wins: the build copies it and the
+  // generated file must not overwrite the app's own rules.
+  const robots = path.join(outDir, 'robots.txt');
+  if (!fs.existsSync(robots)) {
+    await fs.promises.writeFile(robots, `User-agent: *\nAllow: /\nSitemap: ${site}/sitemap.xml\n`);
+  }
 }
 
 async function analyze(outDir: string, dynamic: string[]): Promise<void> {

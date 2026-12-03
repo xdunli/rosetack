@@ -1617,6 +1617,12 @@ try {
 // API is the most-polled dynamic document there is …
 const tagDir = path.join(tmp, 'condtag');
 fs.mkdirSync(path.join(tagDir, 'src', 'pages', 'api'), { recursive: true });
+fs.writeFileSync(path.join(tagDir, 'rosetack.config.js'), `export default [];\nexport const site = 'https://tag.example';\n`);
+fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'hidden.rose'), `<script>
+  export const sitemap = false;
+</script>
+<h1>hidden</h1>
+`);
 fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'api', 'feed.rose'), `<script>
   export async function GET() {
     const g = globalThis;
@@ -1685,6 +1691,12 @@ const analyzeReport = JSON.parse(fs.readFileSync(path.join(tagDir, '.rosetack-bu
 assert(Array.isArray(analyzeReport.top) && analyzeReport.top.length > 0, 'the analyze report ranks the assets');
 assert(analyzeReport.routes.every((r) => typeof r.jsBytes === 'number'), 'every route reports its JS bytes');
 assert(analyzeReport.routes.some((r) => r.pattern === '/'), 'the report covers the home route');
+const tagSitemap = fs.readFileSync(path.join(tagDir, 'dist', 'sitemap.xml'), 'utf8');
+assert(tagSitemap.includes('<loc>https://tag.example/</loc>'), 'the sitemap uses the configured site origin');
+assert(tagSitemap.includes('<loc>https://tag.example/limited-action</loc>'), 'a prerendered page is listed');
+assert(!tagSitemap.includes('/hidden'), 'export const sitemap = false keeps a page out of the sitemap');
+const tagRobots = fs.readFileSync(path.join(tagDir, 'dist', 'robots.txt'), 'utf8');
+assert(tagRobots.includes('Sitemap: https://tag.example/sitemap.xml'), 'robots.txt points at the sitemap');
 const routesJson = await run(['routes', '--json'], tagDir);
 assert(routesJson.code === 0, `routes --json reads the manifest the build wrote (stderr: ${routesJson.err.slice(0, 200)})`);
 const routeManifest = JSON.parse(routesJson.out);
