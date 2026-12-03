@@ -157,6 +157,8 @@ export interface CompileResult {
   cache?: number;
   /** opt-in fixed-window rate limit for this route's actions/handlers (export const limit) */
   limit?: { window: number; max: number };
+  /** the root layout exports onError(err, info) - the client installs window error hooks */
+  hasOnError?: boolean;
   /** request headers this route's representation is negotiated on, beyond cookie/accept-language - folded into every shared cache key (see hot-vary.ts) */
   hotVary?: string[];
   csr?: boolean;
@@ -2721,6 +2723,10 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     stateKeys,
     actionNames: [...actionNames],
     guardName: guard ? 'beforeAction' : null,
+    // A root layout may export onError(err, info): the client bootstrap then
+    // installs window.onerror + unhandledrejection and hands it the failure.
+    hasOnError: /(?:^|\n)\s*export\s+(?:async\s+)?function\s+onError\s*\(/.test(scriptNoImports)
+      || /(?:^|\n)\s*export\s+(?:const|let|var)\s+onError\s*=/.test(scriptNoImports),
     style: scopedStyle,
     hasParams,
     usesContext,
@@ -6236,6 +6242,24 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
     );
   }
   const bundleMode = compiled[files.indexOf(rootLayout)]?.bundle ?? 'inline';
+  // A root layout that exports onError(err, info) opts the client into global
+  // error reporting; without the export the bootstrap stays exactly as small
+  // as it was.
+  const rootLayoutIdx = files.indexOf(rootLayout);
+  const onErrorIdx = rootLayoutIdx >= 0 && compiled[rootLayoutIdx].hasOnError ? rootLayoutIdx : -1;
+  const onErrorBlock = onErrorIdx >= 0 ? `
+import { onError as __rosetackOnError } from './comp-${onErrorIdx}.client.js';
+function __rosetackReportError(reason, source) {
+  const err = reason instanceof Error ? reason : new Error(typeof reason === 'string' ? reason : String(reason));
+  try {
+    __rosetackOnError(err, { message: err.message, stack: err.stack || '', route: location.pathname + location.search, source });
+  } catch { /* a broken hook must not break reporting */ }
+}
+if (typeof window !== 'undefined') {
+  window.addEventListener('error', (e) => __rosetackReportError(e.error || e.message, 'window'));
+  window.addEventListener('unhandledrejection', (e) => __rosetackReportError(e.reason, 'promise'));
+}
+` : '';
   const split = bundleMode === 'split';
   // Sliced inline: every interactive document inlines the runtime plus ITS OWN route's
   // render chain only …
@@ -7646,6 +7670,7 @@ reportVitals();
   // runtime (split mode), and - sliced mode …
   const clientEntryFor = (v: { imports: string; routes: string; publish: string; nav: string; notFoundTable: string; errorRender: string; prefetchDoor?: string }): string => `
 ${v.imports}
+${onErrorBlock}
 import { state, setState, resumeState, clearRequestState, resetEffects, wire, isolateStateAsync, restoreState, setRefreshHook, clearMounts, flushMounts, adoptCleanups, handlers, setActionDispatcher, setLocales, setLocalePacks, ensureLocale, isLocale, localeDir, setPrefetchOverride, serializeState, setFxOwner, resetContainerFx, clearHead, esc, applyStorePatch } from './runtime.js';
 ${v.publish}
 ${compiled.some((c) => c.usesStore) ? `

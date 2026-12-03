@@ -1658,6 +1658,23 @@ assert(Array.isArray(clientMapJson.sources) && clientMapJson.sources.length > 0,
 assert(fs.readFileSync(path.join(tagDir, 'dist', 'client.js'), 'utf8').includes('sourceMappingURL=client.js.map'), 'the bundle points at its map');
 const tagHeaders = JSON.parse(fs.readFileSync(path.join(tagDir, 'dist', 'headers.json'), 'utf8'));
 assert(/sha256-/.test(tagHeaders.default['Content-Security-Policy'] ?? ''), 'the CSP still pins the inline script by hash');
+// A root layout that exports onError opts into global error reporting; the same
+// layout without it must not grow the bootstrap at all.
+const errDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rosetack-onerror-'));
+fs.mkdirSync(path.join(errDir, 'src', 'pages'), { recursive: true });
+fs.writeFileSync(path.join(errDir, 'src', 'pages', '_layout.rose'), `<script>
+  export function onError(err, info) { globalThis.__lastError = { message: err.message, route: info.route, source: info.source }; }
+</script>
+<slot />
+`);
+fs.writeFileSync(path.join(errDir, 'src', 'pages', 'index.rose'), '<h1>home</h1>');
+const errBuilt = await run(['build'], errDir);
+assert(errBuilt.code === 0, `the onError fixture builds (stderr: ${errBuilt.err.slice(0, 200)})`);
+const errClient = fs.readFileSync(path.join(errDir, 'dist', 'client.js'), 'utf8');
+assert(errClient.includes('unhandledrejection') && errClient.includes('location.pathname+location.search'), 'a layout-level onError installs the window error hooks');
+const plainClient = fs.readFileSync(path.join(tagDir, 'dist', 'client.js'), 'utf8');
+assert(!plainClient.includes('unhandledrejection'), 'a layout without onError pays nothing for the hook');
+fs.rmSync(errDir, { recursive: true, force: true });
 assert(tagBuilt.out.includes('largest assets:'), 'build --analyze lists the largest assets');
 const analyzeReport = JSON.parse(fs.readFileSync(path.join(tagDir, '.rosetack-build', 'analyze.json'), 'utf8'));
 assert(Array.isArray(analyzeReport.top) && analyzeReport.top.length > 0, 'the analyze report ranks the assets');
