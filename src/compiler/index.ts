@@ -8400,6 +8400,36 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
     if (!opts.quiet) console.warn(`rosetack warning: ${allRoutes.size} routes ship zero JavaScript while their chain contains ${g.why} - ${shown}${more}`);
   }
 
+  // `rosetack routes` reads this: the per-route facts a build already knows -
+  // bundle mode, whether the route ships JS, its chain's JS bytes, bake params,
+  // revalidate and any rate limit. It lives in the cache dir, so it never ships
+  // to a deploy and every rebuild refreshes it.
+  try {
+    const routesReport = [...pages, ...apiRoutes].map(({ info, i }) => {
+      const c = compiled[i];
+      const chain = info.isApi ? [i] : chainOf(i);
+      const csr = c.csr !== false && !info.isApi;
+      const jsBytes = csr ? chain.reduce((n, idx) => n + Buffer.byteLength(compiled[idx].client || '', 'utf8'), 0) : 0;
+      const baked = info.paramNames.length === 0 && fs.existsSync(path.join(outDir, info.routePath === '/' ? 'index.html' : `${info.routePath.replace(/^\//, '')}/index.html`));
+      return {
+        pattern: info.pattern,
+        file: path.relative(root, info.filePath).replace(/\\/g, '/'),
+        api: info.isApi,
+        mode: bundleMode,
+        csr,
+        jsBytes,
+        params: info.paramNames,
+        baked,
+        ...(c.revalidate !== undefined ? { revalidate: c.revalidate } : {}),
+        ...(c.limit ? { limit: c.limit } : {}),
+      };
+    });
+    fs.mkdirSync(path.join(root, '.rosetack-build'), { recursive: true });
+    fs.writeFileSync(path.join(root, '.rosetack-build', 'routes.json'), JSON.stringify({ bundle: bundleMode, generatedAt: new Date().toISOString(), routes: routesReport }, null, 2));
+  } catch {
+    // A read-only tree still builds; only the report is best-effort.
+  }
+
   return { routes: pages.map(({ info }) => info), bundle: bundleMode, config };
 }
 

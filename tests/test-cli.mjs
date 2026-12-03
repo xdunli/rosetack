@@ -1651,6 +1651,15 @@ fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'limited-action.rose'), `<scr
 `);
 const tagBuilt = await run(['build'], tagDir);
 assert(tagBuilt.code === 0, `the conditional-tag fixture builds (stderr: ${tagBuilt.err.slice(0, 200)})`);
+const routesJson = await run(['routes', '--json'], tagDir);
+assert(routesJson.code === 0, `routes --json reads the manifest the build wrote (stderr: ${routesJson.err.slice(0, 200)})`);
+const routeManifest = JSON.parse(routesJson.out);
+const limitedRoute = routeManifest.routes.find((r) => r.pattern === '/api/limited');
+assert(limitedRoute && limitedRoute.limit && limitedRoute.limit.max === 2, 'routes reports the api limit');
+const actionRoute = routeManifest.routes.find((r) => r.pattern === '/limited-action');
+assert(actionRoute && actionRoute.limit && actionRoute.limit.max === 1, 'routes reports a page action limit');
+assert(routeManifest.routes.some((r) => r.pattern === '/' && r.csr === true), 'routes lists the home page as csr');
+assert(routeManifest.routes.some((r) => r.api === true), 'routes marks api handlers');
 const tagPort = await takePort(0);
 const tagSrv = spawn(process.execPath, [path.join(tagDir, 'dist', 'prod.mjs')], {
   cwd: tagDir,

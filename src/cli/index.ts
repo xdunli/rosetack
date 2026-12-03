@@ -2606,6 +2606,39 @@ async function assetsCmd(): Promise<void> {
  *  export discovers it mid-build. A check that would download something
  *  (npx-curling a CLI that is not installed) never runs - the shell CLIs are
  *  only reported when they are installed locally. */
+/**
+ * `rosetack routes [dir] [--json]` - what the build decided per route, without
+ * rebuilding: bundle mode, JS shipped (chain bytes), bake params, revalidate,
+ * rate limit. Reads the manifest the last build wrote to .rosetack-build/.
+ */
+async function routesCmd(): Promise<void> {
+  const file = path.join(SRC_DIR, '.rosetack-build', 'routes.json');
+  let data: { bundle?: string; generatedAt?: string; routes?: Array<Record<string, unknown>> };
+  try {
+    data = JSON.parse(fs.readFileSync(file, 'utf-8'));
+  } catch {
+    console.error(`rosetack routes: no route manifest at ${file} - run \`rosetack build\` first`);
+    process.exitCode = 1;
+    return;
+  }
+  if (asJson) {
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+  const routes = data.routes ?? [];
+  console.log(`rosetack routes (${routes.length}${data.bundle ? `, ${data.bundle} bundle` : ''}${data.generatedAt ? `, built ${data.generatedAt}` : ''}):`);
+  for (const r of routes) {
+    const flags = [
+      r.api ? 'api' : r.csr ? 'csr' : 'zero-JS',
+      `${Math.round(Number(r.jsBytes ?? 0) / 1024)} KB js`,
+      r.baked ? 'baked' : r.params && (r.params as string[]).length ? `params:${(r.params as string[]).join(',')}` : 'dynamic',
+      r.revalidate !== undefined ? `revalidate:${r.revalidate}s` : '',
+      r.limit ? `limit:${(r.limit as { max: number }).max}/${(r.limit as { window: number }).window}s` : '',
+    ].filter(Boolean);
+    console.log(`  ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}`);
+  }
+}
+
 async function doctorCmd(): Promise<void> {
   const rows: Array<{ name: string; ok: boolean; note: string }> = [];
   const probe = (name: string, cmd: string, args: string[], note: string): void => {
@@ -3142,6 +3175,7 @@ else if (cmd === 'export') void exportCmd().catch(reportFailure);
 else if (cmd === 'assets') void assetsCmd().catch(reportFailure);
 else if (cmd === 'version') void versionCmd().catch(reportFailure);
 else if (cmd === 'doctor') void doctorCmd().catch(reportFailure);
+else if (cmd === 'routes') void routesCmd().catch(reportFailure);
 else if (cmd === 'ui') void import('../roseui/cli.js').then((m) => m.roseuiCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'prompt') console.log(AI_PROMPT);
-else console.log('Usage: rosetack dev|build|preview|serve|new|check|export|prompt [dir] [--json] [--static] [--no-minify] [--strict-port] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --strict-port binds the asked port or exits instead of hopping; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin)');
+else console.log('Usage: rosetack dev|build|preview|serve|routes|new|check|export|prompt [dir] [--json] [--static] [--no-minify] [--strict-port] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --strict-port binds the asked port or exits instead of hopping; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin)');
