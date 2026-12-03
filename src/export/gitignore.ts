@@ -27,7 +27,7 @@ const BY_TARGET: Record<TargetName, string[]> = {
   toutiao: MINI,
   flutter: ['.dart_tool/', 'build/', '.flutter-plugins', '.flutter-plugins-dependencies', 'android/key.properties', '*.jks', '*.keystore', 'ios/Pods/'],
   android: ['.gradle/', 'build/', 'local.properties', 'key.properties', '*.jks', '*.keystore', '.idea/'],
-  xcode: ['build/', 'DerivedData/', 'xcuserdata/', '*.xcuserstate'],
+  xcode: ['build/', 'DerivedData/', 'xcuserdata/', '*.xcuserstate', '*.p12', '*.p8', '*.p7b', '*.mobileprovision'],
   arkts: ['oh_modules/', 'build/', '.hvigor/', 'local.properties', '*.p12', '*.p7b'],
   // node_modules is kept across re-exports (Electron itself lives there) but
   // COMMON already ignores it - `npm install` is a local step, not a commit.

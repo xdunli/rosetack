@@ -95,7 +95,8 @@ export function derivedWrite(script: string | null): string | null {
   for (const name of derivedNames(script)) {
     // A declaration (`let b = $derived(...)`) is not a write, so the lookbehind
     // keeps the keyword form out; a re-assignment anywhere else is.
-    const re = new RegExp(`(?<![\\w$.]|\\b(?:let|const|var)\\s{1,4})\\b${name}\\s*(?:\\+\\+|--|\\+=|-=|\\*=|/=|%=|=(?!=))|(?:\\+\\+|--)(?:\\s{1,4})${name}\\b(?![\\w$.])`);
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`(?<![\\w$.]|\\b(?:let|const|var)\\s{1,4})${esc}(?![\\w$.])\\s*(?:\\+\\+|--|\\+=|-=|\\*=|/=|%=|=(?!=))|(?:\\+\\+|--)(?:\\s{1,4})${esc}(?![\\w$.])`);
     if (re.test(code)) return name;
   }
   return null;

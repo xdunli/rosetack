@@ -317,18 +317,24 @@ async function auditDroppedEffects(target: TargetName, projectRoot: string, warn
  * it is a theme sheet next to the assets - and before this it had no way into
  * an export at all (CF).
  */
-async function discoverGlobalCss(root: string, sourceFiles: SourceFile[]): Promise<string> {
+async function discoverGlobalCss(root: string, sourceFiles: SourceFile[], warnings: string[]): Promise<string> {
   const layoutPath = path.join(root, 'src', 'pages', '_layout.rose');
   const entry = sourceFiles.find((f) => f.path === layoutPath);
   if (!entry) return '';
   const src = entry.text;
   const sheets: string[] = [];
+  const publicDir = path.resolve(root, 'public');
   for (const tag of src.match(/<link\b[^>]*>/gi) ?? []) {
     if (!/rel\s*=\s*["']?stylesheet/i.test(tag)) continue;
     const href = /href\s*=\s*["']([^"']+)["']/i.exec(tag)?.[1];
     if (!href || href.startsWith('data:') || /^(https?:)?\/\//.test(href)) continue;
+    const target = path.resolve(publicDir, href.replace(/^\//, ''));
+    if (!target.startsWith(publicDir + path.sep)) {
+      warnings.push('_layout.rose links a stylesheet outside public/: ' + href + ' - skipped');
+      continue;
+    }
     try {
-      sheets.push(await fs.promises.readFile(path.join(root, 'public', href.replace(/^\//, '')), 'utf8'));
+      sheets.push(await fs.promises.readFile(target, 'utf8'));
     } catch { /* a link to a file the export does not carry - the web build's problem, not the exporter's */ }
   }
   return sheets.join('\n');
@@ -515,7 +521,7 @@ async function exportInner(target: TargetName, projectRoot: string, opts: Export
   const outDir = path.join(outRoot, info.dir);
   if (opts.clean === true) await fs.promises.rm(outDir, { recursive: true, force: true });
   await guardTargetDir(outDir, target, opts.force === true || opts.clean === true);
-  const globalCss = opts.globalCss ?? (await discoverGlobalCss(projectRoot, sourceFiles));
+  const globalCss = opts.globalCss ?? (await discoverGlobalCss(projectRoot, sourceFiles, warnings));
   await auditDroppedEffects(target, projectRoot, warnings, compSources);
   await auditDroppedTransitions(target, projectRoot, warnings, roseSources);
   await auditNumberSpellings(target, projectRoot, warnings, sourceFiles);

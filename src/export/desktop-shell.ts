@@ -1169,7 +1169,7 @@ function expandParams(routes: string[], params: Record<string, Record<string, st
     const paths = values.reduce<string[][]>((acc, list) => acc.flatMap((combo) => list.map((v) => [...combo, v])), [[]]);
     for (const combo of paths) {
       let filled = route;
-      names.forEach((name, i) => { filled = filled.replace(`:${name}`, combo[i]); });
+      names.forEach((name, i) => { filled = filled.replace(`:${name}`, () => combo[i]); });
       out.push(filled);
     }
   }

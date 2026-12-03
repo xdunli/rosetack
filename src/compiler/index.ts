@@ -5417,7 +5417,7 @@ function inlineImages(template: string, publicDir: string): string {
       return withDims(tag.replace(/<img\b/, `<img srcset="${srcset}"`));
     }
     const uri = ext === '.svg'
-      ? `data:image/svg+xml,${file.toString('utf-8').replace(/%/g, '%25').replace(/#/g, '%23').replace(/\{/g, '%7B').replace(/\}/g, '%7D').replace(/"/g, '%22')}`
+      ? `data:image/svg+xml,${file.toString('utf-8').replace(/%/g, '%25').replace(/#/g, '%23').replace(/\{/g, '%7B').replace(/\}/g, '%7D').replace(/"/g, '%22').replace(/&/g, '%26')}`
       : `data:${mime};base64,${file.toString('base64')}`;
     return withDims(tag.replace(src[0], `src="${uri}"`));
   });
@@ -6716,7 +6716,10 @@ const auth = {
   verifyPassword(password: string, stored: string): boolean {
     const [salt, hash] = stored.split(":");
     if (!salt || !hash) return false;
-    return crypto.timingSafeEqual(Buffer.from(hash, "hex"), crypto.scryptSync(password, salt, 32));
+    const storedHash = Buffer.from(hash, "hex");
+    const computed = crypto.scryptSync(password, salt, 32);
+    if (storedHash.length !== computed.length) return false;
+    return crypto.timingSafeEqual(storedHash, computed);
   },
   signSession(data: Record<string, unknown>, secret: string, ttlSeconds = 86400): string {
     const payload = Buffer.from(JSON.stringify({ ...data, exp: Date.now() + ttlSeconds * 1000 })).toString("base64url");
@@ -6788,7 +6791,7 @@ function __dynKey(pathname: string, cookieHeader: string, search: string, dims: 
   const c = (cookieHeader || '') + '\\u0000' + (dims || '');
   for (let i = 0; i < c.length; i++) {
     h ^= c.charCodeAt(i);
-    h = (h * 0x01000193) >>> 0;
+    h = Math.imul(h, 0x01000193) >>> 0;
   }
   // The query string is part of the cache key: routes like /search?q= or /archives?year= render different documents per query.
   return pathname + '|' + (search || '') + '|' + h.toString(16);

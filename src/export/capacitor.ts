@@ -27,7 +27,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { RoseError } from '../compiler/errors.js';
-import { appBuildNumber, appIdentity, appLinksFiles, shellMessage } from './app-identity.js';
+import { appBuildNumber, appIdentity, appLinksFiles, gradleString, shellMessage } from './app-identity.js';
 import { writeDeployScaffold } from './deploy-scaffold.js';
 import { beginHtmlBatch, endHtmlBatch } from './html-walk.js';
 import { keepOnlyExcept } from './fs-util.js';
@@ -74,7 +74,7 @@ export function rewriteAndroidVersion(out: string, version: string, warnings: st
   let src = fs.readFileSync(gradle, 'utf8');
   const before = src;
   src = src.replace(/versionCode\s+\d+/, `versionCode ${code}`);
-  src = src.replace(/versionName\s+"[^"]*"/, `versionName "${name}"`);
+  src = src.replace(/versionName\s+"[^"]*"/, () => `versionName "${gradleString(name)}"`);
   if (src !== before) {
     fs.writeFileSync(gradle, src, 'utf8');
     warnings.push(`${target}: android versionName/versionCode rewritten to ${name}/${code} (from rosetack.app.json)`);

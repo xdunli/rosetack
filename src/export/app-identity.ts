@@ -351,8 +351,8 @@ function validate(raw: Record<string, unknown>, file: string, projectRoot: strin
   if (!/^[a-z0-9][a-z0-9-]*$/.test(app.slug)) {
     throw new RoseError('E-IDENTITY-SLUG', `${file}: "slug" must be lowercase letters, digits and dashes, got ${JSON.stringify(app.slug)}`, { file, hint: 'the slug is used for binary, jar and npm names: my-app' });
   }
-  if (!/^\d+\.\d+\.\d+/.test(app.version)) {
-    throw new RoseError('E-IDENTITY-VERSION', `${file}: "version" must start with major.minor.patch, got ${JSON.stringify(app.version)}`, { file, hint: 'semver: 1.2.3 - every platform store requires it' });
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(app.version)) {
+    throw new RoseError('E-IDENTITY-VERSION', `${file}: "version" must be a semver, got ${JSON.stringify(app.version)}`, { file, hint: 'semver: 1.2.3 (optionally -prerelease/+build) - every platform store requires it' });
   }
   // RFC 3986: a scheme is ALPHA followed by ALPHA/DIGIT/+/-/. - Android's manifest <data
   // android:scheme> and iOS's CFBundleURLSchemes both enforce this shape …
@@ -914,6 +914,14 @@ export function shellMessage(app: AppIdentity, key: keyof Record<string, string>
  */
 export function xmlEscape(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+/** Escape a value for a Groovy double-quoted string literal in a generated
+ *  build.gradle. Config values reach generated code as text; keeping the
+ *  escape at the boundary stops a stray quote, backslash or dollar sign from
+ *  breaking out of the literal. */
+export function gradleString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\$/g, () => '\\$');
 }
 
 export interface AppLinksFiles {

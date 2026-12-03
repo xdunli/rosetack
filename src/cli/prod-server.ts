@@ -458,8 +458,20 @@ function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): 
     res.end(JSON.stringify({ error: 'invalid token' })); return true;
   }
   let body = '';
-  req.on('data', (c) => { body += c; if (body.length > 1e6) req.destroy(); });
+  let refused = false;
+  req.on('data', (c) => {
+    if (refused) return;
+    body += c;
+    if (body.length > 1e6) {
+      refused = true;
+      res.statusCode = 413;
+      res.end('Payload too large');
+      req.destroy();
+      return;
+    }
+  });
   req.on('end', () => {
+    if (refused) return;
     try {
       if (!revalidateMod) revalidateMod = mod;
       const payload = JSON.parse(body || '{}');

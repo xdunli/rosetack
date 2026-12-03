@@ -1018,11 +1018,20 @@ function devReload(req: any, res: any): void {
 
 function devSaveState(req: any, res: any): void {
   let body = '';
+  let refused = false;
   req.on('data', (c: any) => {
+    if (refused) return;
     body += c;
-    if (body.length > 1e6) req.destroy();
+    if (body.length > 1e6) {
+      refused = true;
+      res.statusCode = 413;
+      res.end('Payload too large');
+      req.destroy();
+      return;
+    }
   });
   req.on('end', () => {
+    if (refused) return;
     try {
       JSON.parse(body);
       devResume = body;

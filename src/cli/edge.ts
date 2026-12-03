@@ -328,8 +328,9 @@ export async function createEdgeHandler(
     if ((page as { redirect?: string }).redirect) {
       const target = (page as { redirect: string }).redirect;
       const loc = new URL(target, request.url);
-      const body = `<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${target}">${target}</a>.</p>`;
-      return new Response(body, { status: (page as { status?: number }).status ?? 302, headers: { 'content-type': 'text/html; charset=utf-8', location: loc.pathname + loc.search } });
+      const safe = escapeHtml(target);
+      const body = `<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${safe}">${safe}</a>.</p>`;
+      return new Response(body, { status: (page as { status?: number }).status ?? 302, headers: { 'content-type': 'text/html; charset=utf-8', location: loc.pathname + loc.search + loc.hash } });
     }
     let html = buildShell(page.html, page.state, clientFor(pathname), page.head, styles, page.csr !== false, page.lang, page.dir, nonce, page.shell !== false);
     if (request.headers.get('x-pjax')) html = pjaxFragment(html);
@@ -344,6 +345,11 @@ export async function createEdgeHandler(
     return hookCtx ? mod.runResponseHooks(hookCtx, buffered) : buffered;
     });
   };
+}
+
+/** Escape text/attribute values embedded in an HTML response (redirect body). */
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string));
 }
 
 function pjaxFragment(html: string): string {

@@ -4,6 +4,7 @@
  * bytes. No platform SDK is required to run this command.
  */
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -135,8 +136,13 @@ function opsJson(frame: RoseFrame, theme: RoseTheme): string {
  *  rasterizer is always the fallback and is what tests assert on. */
 function previewPng(frame: RoseFrame, theme: RoseTheme): { bytes: Uint8Array; renderer: string } {
   const fallback = renderPng(frame.display, theme);
-  const tmpJson = path.join(REPO, '.roseui-preview.json');
-  const tmpPng = path.join(REPO, '.roseui-preview.png');
+  // Unique per process and per invocation: concurrent `rosetack ui` runs must
+  // not share the ops JSON / PNG, otherwise one run can overwrite or unlink
+  // another's files (or read a foreign preview and mis-report the renderer).
+  const stem = path.join(os.tmpdir(),
+    `.roseui-preview-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const tmpJson = `${stem}.json`;
+  const tmpPng = `${stem}.png`;
   const tool = path.join(REPO, 'tools', 'roseui_preview.py');
   if (!fs.existsSync(tool)) return { bytes: fallback, renderer: 'builtin' };
   try {

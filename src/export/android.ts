@@ -28,7 +28,7 @@ import { transformSync } from 'esbuild';
 import { extractAppLifecycle } from './miniprogram.js';
 import { keepOnlyExcept, SIGNING_KEEP } from './fs-util.js';
 import { SHELL_STYLES } from '../cli/shell.js';
-import { appIdentity, xmlEscape } from './app-identity.js';
+import { appIdentity, gradleString, xmlEscape } from './app-identity.js';
 import { appIcon } from './app-icon.js';
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteParams, substituteIdents, propChangeHandler, callSiteBinds, inputBoundProps, type Node as IrNode, type SlotUsage } from './ir.js';
@@ -386,7 +386,7 @@ android {
         minSdk = ${app.minSdk ?? 24}
         targetSdk = 35
         versionCode = ${versionCode}
-        versionName = "${app.version}"
+        versionName = "${gradleString(app.version)}"
         // The data-channel base the kit talks to, overridable per build
         // without re-exporting: ROSETACK_API=https://... ./gradlew assembleRelease
         buildConfigField("String", "ROSETACK_API", "\\"\${System.getenv("ROSETACK_API") ?: ${JSON.stringify(opts.apiBase ?? '')}}\\"")
