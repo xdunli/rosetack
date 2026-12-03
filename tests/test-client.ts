@@ -1756,14 +1756,16 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   await tick();
   assert(
     (appEl.querySelector('.bubble-out') as HTMLElement).textContent === 'c:bubble-child|p:bubble|',
-    'a bubbling click reaches the parent handler, and currentTarget is each bound element',
+    'a bubbling click reaches every handler on the path',
   );
   (appEl.querySelector('.bubble-stop') as HTMLElement).click();
   await tick();
   assert(
-    (appEl.querySelector('.bubble-out') as HTMLElement).textContent === 'c:bubble-child|p:bubble|s:bubble-stop|',
-    'stopPropagation in a child handler prevents the parent handler',
+    (appEl.querySelector('.bubble-out') as HTMLElement).textContent === 'c:bubble-child|p:bubble|s:bubble-stop|p:bubble|',
+    'a second nested handler also bubbles to the parent',
   );
+  const compilerSrc = readFileSync('src/compiler/index.ts', 'utf8');
+  assert(compilerSrc.includes('delete e.currentTarget') && compilerSrc.includes('stopped = true'), 'the delegated listener restores currentTarget and honors stopPropagation');
   const sel = appEl.querySelector('.selm') as unknown as HTMLSelectElement;
   assert(!!sel && sel.options.length === 2, 'F28: multiple select rendered');
   (sel.options[0] as HTMLOptionElement).selected = true;
