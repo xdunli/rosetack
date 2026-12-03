@@ -4,6 +4,7 @@ import { pathToFileURL } from 'url';
 import { join } from 'path';
 import { buildShell, shellOpen, clientScriptTag, securityHeaders, mintNonce, getClientSource, setBundleMode } from './shell.js';
 import { hotVaryValues } from './hot-vary.js';
+import { checkLimit, clientIp } from './limit.js';
 
 type ServerModule = {
   renderPage(pathname: string, form?: FormData): Promise<{ html: string; state: string; head: string[]; status?: number; csr?: boolean; shell?: boolean; lang?: string; dir?: string }>;
@@ -15,6 +16,9 @@ type ServerModule = {
   /** P0-2: routes that exported `buffer = true` - buffered, never streamed */
   isBuffered(pathname: string): boolean;
   isApi(pathname: string): boolean;
+  /** opt-in per-route rate limits (export const limit) */
+  routeLimits?: Array<{ pattern: string; window: number; max: number }>;
+  matchRoute?(pattern: string, pathname: string): boolean;
   handleApi(method: string, pathname: string, request: Request): Promise<Response>;
  /** The document's <html lang>/<dir> for a pathname (streaming needs them before the render) */
   docAttrs(pathname: string): { lang: string; dir: string };
@@ -139,7 +143,7 @@ export function cspTailFromHeaders(baked: unknown): string {
 
 export async function createEdgeHandler(
   outDir: string,
-  preloaded?: { server?: ServerModule; client?: string; styles?: string; broken?: string[]; cspTail?: string },
+  preloaded?: { server?: ServerModule; client?: string; styles?: string; broken?: string[]; cspTail?: string; rateLimit?: boolean },
 ): Promise<(request: Request) => Promise<Response>> {
   const mod: ServerModule = preloaded?.server ?? await import(pathToFileURL(join(outDir, 'server.js')).href);
   let client: string | null = null;
@@ -217,6 +221,19 @@ export async function createEdgeHandler(
     const canonical = pathname.replace(/\/+$/, '') || '/';
     if (canonical !== pathname) {
       return new Response(null, { status: 308, headers: { location: canonical + new URL(request.url).search } });
+    }
+    // An app-declared limit is spent before any app code runs. The edge half has
+    // no socket peer: the platform's forwarded header is the caller's address.
+    // A host server that already checked (prod-server owns the socket) passes
+    // rateLimit: false - one request must spend exactly one unit.
+    if (request.method !== 'GET' && request.method !== 'HEAD' && preloaded?.rateLimit !== false) {
+      const overLimit = checkLimit(mod.routeLimits, mod.matchRoute, pathname, clientIp(Object.fromEntries(request.headers)));
+      if (overLimit) {
+        return new Response('Too many requests', {
+          status: 429,
+          headers: { 'retry-after': String(overLimit.retryAfter), 'content-type': 'text/plain; charset=utf-8' },
+        });
+      }
     }
     // setQuery onward: the serialized unit. The streaming branch returns as soon as the
     // Response exists (its start() is lazy and runs outside the queue) …

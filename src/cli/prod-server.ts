@@ -14,6 +14,7 @@ import { createEdgeHandler } from './edge.ts';
 import { requestOrigin } from './origin.ts';
 import { hotVaryValues } from './hot-vary.js';
 import { ifNoneMatch, responseEtag } from './validator.js';
+import { checkLimit, clientIp } from './limit.js';
 import { onShutdown, runShutdownHooks } from './shutdown.ts';
 
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
@@ -98,7 +99,7 @@ const earlyHintLinks: string[] = (() => {
   } catch { return []; }
 })();
 
-const ready = createEdgeHandler(dist).then(async (h) => {
+const ready = createEdgeHandler(dist, { rateLimit: false }).then(async (h) => {
   handle = h;
   try {
     // The ESM server half, or the --cjs twin (a desktop package that keeps its
@@ -728,6 +729,18 @@ const server = http.createServer(async (req, res) => {
   try {
     await ready;
     if (handleRevalidate(req, res)) return;
+    // An app-declared limit is spent before the action or api handler runs.
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const overLimit = checkLimit(mod?.routeLimits, mod?.matchRoute, (req.url || '/').split('?')[0]!, clientIp(req.headers, (req.socket as any)?.remoteAddress));
+      if (overLimit) {
+        res.statusCode = 429;
+        res.setHeader('Retry-After', String(overLimit.retryAfter));
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.end('Too many requests');
+        writeAccessLine(req, res, 17);
+        return;
+      }
+    }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       // The invalidation moves to the response's finish (or the client's disconnect): the
       // app's mutation commits INSIDE handle() below …

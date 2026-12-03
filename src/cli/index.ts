@@ -22,6 +22,7 @@ import { runShutdownHooks } from './shutdown.js';
 import { requestOrigin } from './origin.js';
 import { hotVaryValues } from './hot-vary.js';
 import { ifNoneMatch, responseEtag } from './validator.js';
+import { checkLimit, clientIp } from './limit.js';
 
 import type * as ts from 'typescript';
 
@@ -1297,6 +1298,18 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         // The body-bearing callbacks below fire from the socket's 'end' event, which Node
         // triggers OUTSIDE this scope: capture the store so they can re-enter it …
         const requestStore = requestAls.getStore();
+        // Opt-in rate limits run before anything that executes app code: a page
+        // action or an api handler is the expensive half of a write.
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          const overLimit = checkLimit(ssrModule.routeLimits, ssrModule.matchRoute, pathnameOf(req.url), clientIp(req.headers, req.socket?.remoteAddress));
+          if (overLimit) {
+            res.statusCode = 429;
+            res.setHeader('Retry-After', String(overLimit.retryAfter));
+            res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+            res.end('Too many requests');
+            return;
+          }
+        }
 // Runtime hooks: onRequest runs after the origin guard and BEFORE middleware and routing.
       const hookCtx = ssrModule.hasRequestHooks === true || ssrModule.hasResponseHooks === true
         ? await hookContext(req)

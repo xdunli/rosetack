@@ -1629,6 +1629,26 @@ fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'api', 'own.rose'), `<script>
   }
 </script>
 `);
+// Opt-in rate limit: two writes per minute per caller. The harness proves the
+// budget is spent once per request and answered with Retry-After.
+fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'api', 'limited.rose'), `<script>
+  export const limit = { window: 60, max: 2 };
+  export async function POST() {
+    return new Response('ok', { status: 200, headers: { 'content-type': 'text/plain' } });
+  }
+  export async function GET() {
+    return new Response('get', { status: 200, headers: { 'content-type': 'text/plain' } });
+  }
+</script>
+`);
+fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'limited-action.rose'), `<script>
+  export const limit = { window: 60, max: 1 };
+  export async function action(form) {
+    return { seen: String(form.get('v') ?? '') };
+  }
+</script>
+<form method="POST"><input name="v" value="1"><button>send</button></form>
+`);
 const tagBuilt = await run(['build'], tagDir);
 assert(tagBuilt.code === 0, `the conditional-tag fixture builds (stderr: ${tagBuilt.err.slice(0, 200)})`);
 const tagPort = await takePort(0);
@@ -1681,6 +1701,24 @@ try {
   assert(o1.etag === 'W/"app-picks-this"', `the app's own ETag survives - the server does not overwrite its validator (got ${JSON.stringify(o1.etag)})`);
   const o2 = await raw('/api/own', { headers: { 'if-none-match': 'W/"app-picks-this"' } });
   assert(o2.status === 304 && o2.etag === o1.etag, `the app's validator revalidates on the replay path too (got ${o2.status} ${JSON.stringify(o2.etag)})`);
+  const limitPost = (ip) => fetch(tagBase + '/api/limited', { method: 'POST', headers: { 'x-forwarded-for': ip } });
+  const l1 = await limitPost('203.0.113.5');
+  const l2 = await limitPost('203.0.113.5');
+  const l3 = await limitPost('203.0.113.5');
+  assert(l1.status === 200 && l2.status === 200, `the first two writes of the window pass (got ${l1.status}, ${l2.status})`);
+  assert(l3.status === 429 && Number(l3.headers.get('retry-after')) > 0, `the third write answers 429 with Retry-After (got ${l3.status}, ${l3.headers.get('retry-after')})`);
+  const otherCaller = await limitPost('203.0.113.6');
+  assert(otherCaller.status === 200, 'another caller address keeps its own budget');
+  const limitGet = await fetch(tagBase + '/api/limited');
+  assert(limitGet.status === 200, 'a GET does not spend the write budget');
+  const actionPost = () => fetch(tagBase + '/limited-action', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-forwarded-for': '203.0.113.7' },
+    body: 'v=1',
+  });
+  const pa1 = await actionPost();
+  const pa2 = await actionPost();
+  assert(pa1.status === 200 && pa2.status === 429, `a page action is guarded by the same limit (got ${pa1.status}, ${pa2.status})`);
 } finally {
   tagSrv.kill();
 }

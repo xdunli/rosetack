@@ -155,6 +155,8 @@ export interface CompileResult {
   usesStore?: boolean;
   revalidate?: number;
   cache?: number;
+  /** opt-in fixed-window rate limit for this route's actions/handlers (export const limit) */
+  limit?: { window: number; max: number };
   /** request headers this route's representation is negotiated on, beyond cookie/accept-language - folded into every shared cache key (see hot-vary.ts) */
   hotVary?: string[];
   csr?: boolean;
@@ -1847,6 +1849,35 @@ function parseHotVary(rawScript: string, filePath: string): string[] | undefined
   return dims.length ? dims : undefined;
 }
 
+// `export const limit = { window: 60, max: 20 }` - the route's write budget.
+// One parser for pages and api handlers: a rate limit declared on an api route
+// must mean exactly what the same declaration means on a page action.
+function parseLimit(rawScript: string, filePath: string): { window: number; max: number } | undefined {
+  const m = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+limit\s*=\s*\{([^}]*)\}\s*;?/);
+  if (!m) return undefined;
+  const body = m[1]!;
+  const windowMatch = body.match(/\bwindow\s*:\s*(\d+)/);
+  const maxMatch = body.match(/\bmax\s*:\s*(\d+)/);
+  const keyMatch = body.match(/\bkey\s*:\s*['"`](\w+)['"`]/);
+  const win = windowMatch ? Number(windowMatch[1]) : 0;
+  const cap = maxMatch ? Number(maxMatch[1]) : 0;
+  if (win <= 0 || cap <= 0) {
+    throw new RoseError(
+      'E-EXPORT',
+      `${filePath}: export const limit needs a positive window and max`,
+      { file: filePath, line: lineAt(rawScript, m), hint: 'write it as one literal: export const limit = { window: 60, max: 20 } - window in seconds, max requests per window' },
+    );
+  }
+  if (keyMatch && keyMatch[1] !== 'ip') {
+    throw new RoseError(
+      'E-EXPORT',
+      `${filePath}: export const limit key must be 'ip'`,
+      { file: filePath, line: lineAt(rawScript, m), hint: "the only supported key is the caller's address: export const limit = { window: 60, max: 20, key: 'ip' }" },
+    );
+  }
+  return { window: win, max: cap };
+}
+
 export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map()): Promise<CompileResult> {
   let source = await fs.promises.readFile(filePath, 'utf-8');
   for (const p of plugins) {
@@ -1887,6 +1918,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     // globalThis.__rosetackAuth must raise the same flag a page does …
     const usesrosetackAuth = rawScript.includes('__rosetackAuth');
     const hasPrerender = !usesContext && /(?:^|\n)\s*export\s+(?:const|let|var)\s+prerender\s*=\s*true\b/.test(rawScript);
+    const limit = parseLimit(rawScript, filePath);
     const hoisted = hoistImports(resolveRoseImports(rawScript, filePath, registry).script);
     const ownRuntimeImports = new Set(
       [...rawScript.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]\.\/runtime\.js['"]/g)]
@@ -1909,6 +1941,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       usesStore,
       usesrosetackAuth,
       hotVary: parseHotVary(rawScript, filePath),
+      limit,
     };
   }
 
@@ -1973,6 +2006,10 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   const revalidate = revalidateMatch ? Number(revalidateMatch[1]) : undefined;
   const cacheMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+cache\s*=\s*(\d+)\s*;?/);
   const cacheSeconds = cacheMatch ? Number(cacheMatch[1]) : undefined;
+  // Opt-in rate limit, per route: `export const limit = { window: 60, max: 20 }`.
+  // Fixed window, counted per caller IP, enforced by every server before it
+  // runs a page action or an api handler. Absent = unlimited (today's default).
+  const limit = parseLimit(rawScript, filePath);
   const hotVary = parseHotVary(rawScript, filePath);
   const prefetchMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+prefetch\s*=\s*['"`](\w+)['"`]\s*;?/);
   const prefetch = prefetchMatch ? prefetchMatch[1] : undefined;
@@ -2690,6 +2727,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     usesStore,
     revalidate,
     cache: cacheSeconds,
+    limit,
     hotVary,
     csr,
     shell,
@@ -6573,6 +6611,12 @@ export const revalidate = [
 // already refuses such a page; the memo did not, and now it does too.
 export const routeCaches = [
   ${pages.filter(({ i }) => compiled[i].cache !== undefined && !compiled[i].usesContext).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].cache} }`).join(',\n  ')}
+];
+
+// Opt-in rate limits (export const limit = { window, max }): enforced before a
+// page action or an api handler runs, per caller address, fixed window.
+export const routeLimits = [
+  ${[...pages, ...apiRoutes].filter(({ i }) => compiled[i].limit).map(({ info, i }) => `{ pattern: '${info.pattern}', window: ${compiled[i].limit!.window}, max: ${compiled[i].limit!.max} }`).join(',\n  ')}
 ];
 
 // Hot-cache key dimensions (export const hotVary = ['x-locale']): the shared
