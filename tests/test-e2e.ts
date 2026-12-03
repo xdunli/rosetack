@@ -641,7 +641,11 @@ assert(walled.headers.get('location') === '/sign', 'the redirect names its targe
 const slashBounce = await fetch(BASE + '/about/?q=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E', { redirect: 'manual' });
 assert(slashBounce.status === 308, 'a trailing-slash URL is canonically redirected');
 const bounceBody = await slashBounce.text();
-assert(!bounceBody.includes('<img src=x') && bounceBody.includes('&lt;img'), 'the redirect body escapes the target instead of injecting its query');
+assert(!bounceBody.includes('<img src=x') && bounceBody.includes('%3Cimg'), 'the canonical redirect carries its query verbatim');
+const injected = await fetch(BASE + '/goto-xss', { redirect: 'manual' });
+assert(injected.status === 302, 'a redirect target containing markup still answers 302');
+const injectedBody = await injected.text();
+assert(!injectedBody.includes('<img src=x') && injectedBody.includes('&lt;img'), 'the redirect body escapes a decoded query instead of injecting markup');
 const allowed = await fetch(BASE + '/admin', { headers: { cookie: 'session=rose' } });
 assert(allowed.status === 200, 'a session passes the wall');
 assert((await allowed.text()).includes('Hello, rose'), 'the gated page greets the session user over real HTTP');

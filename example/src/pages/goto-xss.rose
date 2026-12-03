@@ -1,0 +1,6 @@
+<page>
+<script>
+  // A redirect target with decoded markup: the redirect body must escape it.
+  redirect('/about?x=<img src=x onerror=alert(1)>', 302);
+</script>
+</page>
