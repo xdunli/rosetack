@@ -155,18 +155,34 @@ function __saveScroll() {
     history.replaceState(Object.assign({}, s, { __rosetackScroll: window.scrollY }), '');
   } catch (e) { /* history state unavailable (file:// edge): best effort */ }
 }
+// A document-level anchor the router can honour: "#faq" after a client-side
+// navigation. The browser only scrolls to a fragment on a full document load,
+// so a paint that swaps #app leaves the visitor at the top - and a link to
+// /guide#install, which works on a cold load, would not work on a warm one.
+function __applyHash() {
+  const h = location.hash;
+  if (!h || h.length < 2) return false;
+  let id = h.slice(1);
+  try { id = decodeURIComponent(id); } catch (err) { /* keep the raw fragment */ }
+  const el = document.getElementById(id);
+  if (!el) return false;
+  el.scrollIntoView();
+  return true;
+}
 function __navigate(pathname, restore) {
   const paint = () => {
     const p = start(__app, pathname);
     if (restore) {
-      // back/forward: restore the entry's scroll (top when it has none)
+      // back/forward: restore the entry's scroll (top when it has none), unless
+      // the entry carries a fragment - then the fragment is the destination
       const s = history.state || {};
       const y = typeof s.__rosetackScroll === 'number' ? s.__rosetackScroll : 0;
-      return Promise.resolve(p).then(() => { window.scrollTo(0, y); }, () => { window.scrollTo(0, y); });
+      const land = () => { if (!__applyHash()) window.scrollTo(0, y); };
+      return Promise.resolve(p).then(land, land);
     }
     // a fresh navigation starts at the top, like a full page load
     window.scrollTo(0, 0);
-    return p;
+    return Promise.resolve(p).then(() => { __applyHash(); });
   };
   if (document.startViewTransition) {
     return document.startViewTransition(paint).updateCallbackDone;
@@ -199,6 +215,17 @@ document.addEventListener('click', (e) => {
   const t = e.target;
   const a = t && t.tagName === 'A' ? t : t && t.closest && t.closest('a');
   if (!a || !__plainClick(e, a)) return;
+  const u = new URL(a.getAttribute('href'), location.href);
+  // A link to the page already on screen only moves the fragment: no render,
+  // no history entry beyond the fragment itself.
+  if (u.pathname === location.pathname && u.search === location.search) {
+    if (u.hash !== location.hash) {
+      e.preventDefault();
+      history.pushState(null, '', u.pathname + u.search + u.hash);
+      __applyHash();
+    }
+    return;
+  }
   e.preventDefault();
   __saveScroll();
   history.pushState(null, '', a.getAttribute('href'));

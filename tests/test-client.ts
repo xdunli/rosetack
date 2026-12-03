@@ -1133,8 +1133,10 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(!/matchRoute/.test(splitDoc), 'the bundle is NOT inlined into the split document (no runtime code in the HTML)');
   // This shell still injects the full demo stylesheet (the smaller CORE_STYLES
   // split lands later), so allow the extra ~100 bytes while keeping the real
-  // check: the 10KB+ bundle must not be inlined.
-  assert(splitDoc.length < 6000, `the split document stays small (${splitDoc.length} bytes - the bundle is not in it; the bootstrap grows with shell features, the bundle would add 10KB+)`);
+  // check: the 10KB+ bundle must not be inlined. The ceiling carries the inline
+  // bootstrap's navigation surface (scroll, fragment, focus) - still an order
+  // of magnitude below the bundle it exists to keep out.
+  assert(splitDoc.length < 6400, `the split document stays small (${splitDoc.length} bytes - the bundle is not in it; the bootstrap grows with shell features, the bundle would add 10KB+)`);
   const splitBlocks = [...splitDoc.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
   const splitBoot = splitBlocks.find((b) => b.includes("from '/client.js"))!;
   const splitHash = createHash('sha256').update(splitBoot, 'utf-8').digest('base64');
