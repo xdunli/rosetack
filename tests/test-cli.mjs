@@ -253,6 +253,11 @@ if (process.platform !== 'win32') {
   // In this repo's own node_modules cap/cordova/ionic are absent: the report
   // says so and names the install command, without downloading anything.
   assert(doc.out.includes('the export will not download it'), 'doctor names the shell CLIs without downloading them');
+  const docJson = await run(['doctor', '--json'], REPO);
+  const docRows = JSON.parse(docJson.out);
+  assert(Array.isArray(docRows) && docRows.every((r) => 'name' in r && 'ok' in r && 'requiredBy' in r), 'doctor --json is a machine-readable row list');
+  const docStrict = await run(['doctor', '--strict'], REPO);
+  if (docRows.some((r) => !r.ok)) assert(docStrict.code === 1, 'doctor --strict exits 1 when a tool is missing');
 }
 
 // --install closes the native loop: export writes the Gradle tree, gradle puts it on the

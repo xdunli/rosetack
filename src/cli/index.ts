@@ -2697,28 +2697,28 @@ async function routesCmd(): Promise<void> {
 }
 
 async function doctorCmd(): Promise<void> {
-  const rows: Array<{ name: string; ok: boolean; note: string }> = [];
-  const probe = (name: string, cmd: string, args: string[], note: string): void => {
+  const rows: Array<{ name: string; ok: boolean; note: string; requiredBy: string[] }> = [];
+  const probe = (name: string, cmd: string, args: string[], note: string, requiredBy: string[] = []): void => {
     const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 15_000 });
     const version = (r.stdout || r.stderr || '').split('\n')[0].trim();
-    rows.push({ name, ok: r.status === 0, note: r.status === 0 ? version.slice(0, 60) : note });
+    rows.push({ name, ok: r.status === 0, note: r.status === 0 ? version.slice(0, 60) : note, requiredBy });
   };
-  const localBin = (name: string, bin: string, note: string): void => {
+  const localBin = (name: string, bin: string, note: string, requiredBy: string[] = []): void => {
     const p = path.join('node_modules', '.bin', process.platform === 'win32' ? `${bin}.cmd` : bin);
-    rows.push({ name, ok: fs.existsSync(p), note: fs.existsSync(p) ? 'installed locally' : `${note} (npm i ${bin === 'cap' ? '@capacitor/cli' : bin} - the export will not download it)` });
+    rows.push({ name, ok: fs.existsSync(p), note: fs.existsSync(p) ? 'installed locally' : `${note} (npm i ${bin === 'cap' ? '@capacitor/cli' : bin} - the export will not download it)`, requiredBy });
   };
-  rows.push({ name: 'node', ok: true, note: process.version });
-  probe('npm', process.platform === 'win32' ? 'npm.cmd' : 'npm', ['--version'], 'npm not found');
-  probe('tsc', path.join('node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc'), ['--version'], 'no local typescript (npm i -D typescript) - `rosetack check` needs it');
-  probe('javac', 'javac', ['-version'], 'no JDK - the android gate and its compile check are skipped without it');
-  probe('gradle', 'gradle', ['--version'], 'no gradle - android APK builds need it (or Android Studio)');
-  probe('adb', 'adb', ['version'], 'no adb - --install cannot reach a device without it');
-  probe('flutter', 'flutter', ['--version'], 'no flutter - the flutter target compiles without it');
-  probe('dotnet', 'dotnet', ['--version'], 'no dotnet - the WPF target compiles without it');
-  probe('go', 'go', ['version'], 'no go - the single-binary server builds without it');
-  localBin('cap', 'cap', 'no Capacitor CLI');
-  localBin('cordova', 'cordova', 'no Cordova CLI');
-  localBin('ionic', 'ionic', 'no Ionic CLI');
+  rows.push({ name: 'node', ok: true, note: process.version, requiredBy: ['everything'] });
+  probe('npm', process.platform === 'win32' ? 'npm.cmd' : 'npm', ['--version'], 'npm not found', ['new installs']);
+  probe('tsc', path.join('node_modules', '.bin', process.platform === 'win32' ? 'tsc.cmd' : 'tsc'), ['--version'], 'no local typescript (npm i -D typescript) - `rosetack check` needs it', ['check']);
+  probe('javac', 'javac', ['-version'], 'no JDK - the android gate and its compile check are skipped without it', ['export android']);
+  probe('gradle', 'gradle', ['--version'], 'no gradle - android APK builds need it (or Android Studio)', ['export android apk']);
+  probe('adb', 'adb', ['version'], 'no adb - --install cannot reach a device without it', ['export android --install']);
+  probe('flutter', 'flutter', ['--version'], 'no flutter - the flutter target compiles without it', ['export flutter']);
+  probe('dotnet', 'dotnet', ['--version'], 'no dotnet - the WPF target compiles without it', ['export wpf']);
+  probe('go', 'go', ['version'], 'no go - the single-binary server builds without it', ['single binary']);
+  localBin('cap', 'cap', 'no Capacitor CLI', ['export capacitor']);
+  localBin('cordova', 'cordova', 'no Cordova CLI', ['export cordova']);
+  localBin('ionic', 'ionic', 'no Ionic CLI', ['export ionic']);
   // `new --template blog` needs a templates/ directory; the npm tarball ships
   // none on purpose (the pack test asserts it), so this row states where the
   // checkout has to come from instead of failing later with "(none found)".
@@ -2727,11 +2727,19 @@ async function doctorCmd(): Promise<void> {
     name: 'templates',
     ok: !!templates,
     note: templates ? templates : 'not in this install - clone the repo and pass --template <path>',
+    requiredBy: ['new --template'],
   });
-  console.log('rosetack doctor:');
-  for (const row of rows) console.log(`  ${row.ok ? '✓' : '·'} ${row.name.padEnd(9)} ${row.note}`);
   const missing = rows.filter((r) => !r.ok).length;
-  console.log(missing ? `${missing} tool(s) missing - only the targets that need them are affected; the rest export fine` : 'the whole toolchain is present');
+  if (asJson) {
+    console.log(JSON.stringify(rows, null, 2));
+  } else {
+    console.log('rosetack doctor:');
+    for (const row of rows) console.log(`  ${row.ok ? '✓' : '·'} ${row.name.padEnd(9)} ${row.note}`);
+    console.log(missing ? `${missing} tool(s) missing - only the targets that need them are affected; the rest export fine` : 'the whole toolchain is present');
+  }
+  // CI wants one bit: --strict turns "some optional target cannot run here"
+  // into a failing exit code.
+  if (argv.includes('--strict') && missing > 0) process.exitCode = 1;
 }
 
 /** `rosetack version <major|minor|patch|X.Y.Z> [dir]`: one version number for
