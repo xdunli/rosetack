@@ -909,12 +909,12 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
       const start = c;
       const end = ends.get(idx);
       if (!end) continue;
-      const st = start as unknown as { __disp?: Cleanup; __kmap?: Map<string, EachRow> };
+      const st = start as unknown as {
+        __disp?: Cleanup;
+        __kmap?: Map<string, EachRow>;
+        __rows?: EachRow[];
+      };
       weff(() => {
-        if (st.__disp) {
-          st.__disp();
-          st.__disp = undefined;
-        }
         const items = (closes[idx] as (s?: unknown) => unknown)(scope) as EachRow[];
         const parent = start.parentNode!;
         const keyed = items.length > 0 && items.every((r) => r.keyed);
@@ -939,6 +939,14 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
             decisions.push({ row: r, keepRow });
             if (keepRow) for (const nd of keepRow.nodes ?? []) keep.add(nd);
           }
+          // Only the rows that actually leave the list are disposed. Deciding this
+          // BEFORE disposing mattered: a reordered row keeps its DOM and must keep the
+          // effects wired to the signals inside it, not inherit dead listeners.
+          const keptRows = new Set<EachRow>();
+          for (const d of decisions) if (d.keepRow) keptRows.add(d.keepRow);
+          for (const row of st.__rows ?? []) {
+            if (!keptRows.has(row)) row.disp?.();
+          }
           let n = start.nextSibling;
           while (n && n !== end) {
             const nx = n.nextSibling;
@@ -946,9 +954,11 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
             n = nx;
           }
           const disps: Cleanup[] = [];
+          const rows: EachRow[] = [];
           for (const d of decisions) {
             if (d.keepRow) {
               disps.push(d.keepRow.disp!);
+              rows.push(d.keepRow);
               nextMap.set(d.row.key!, d.keepRow);
               for (const nd of d.keepRow.nodes ?? []) parent.insertBefore(nd, end);
             } else {
@@ -956,15 +966,23 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
               const disp = wire(frag, d.row.closes, d.row.scope);
               disps.push(disp);
               const nodes = Array.from(frag.childNodes);
+              const row = { ...d.row, nodes, disp };
+              rows.push(row);
               for (const nd of nodes) parent.insertBefore(nd, end);
-              if (counts.get(d.row.key!) === 1) nextMap.set(d.row.key!, { ...d.row, nodes, disp });
+              if (counts.get(d.row.key!) === 1) nextMap.set(d.row.key!, row);
             }
           }
           st.__kmap = nextMap;
+          st.__rows = rows;
           st.__disp = () => disps.forEach((d) => d());
           return;
         }
         st.__kmap = undefined;
+        st.__rows = undefined;
+        if (st.__disp) {
+          st.__disp();
+          st.__disp = undefined;
+        }
         let n = start.nextSibling;
         while (n && n !== end) {
           const nx = n.nextSibling;

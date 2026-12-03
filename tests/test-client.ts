@@ -1738,6 +1738,13 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const lis1 = appEl.querySelectorAll('.keyed-item');
   assert(lis1[0].textContent === 'C' && lis1[1].textContent === 'A' && lis1[2].textContent === 'B', 'F26: keyed order matches the new data');
   assert(lis1[1] === liA, 'F26: keyed reorder preserves the DOM node');
+  (appEl.querySelector('.keyed-prefix') as HTMLElement).click();
+  await tick();
+  assert(
+    Array.from(appEl.querySelectorAll('.keyed-item')).every((li) => li.getAttribute('data-prefix') === 'Y'),
+    'F26: a reused row keeps its reactive bindings after a reorder',
+  );
+  assert(appEl.querySelectorAll('.keyed-item')[1] === liA, 'F26: changing a signal inside a row does not rebuild the list');
   const sel = appEl.querySelector('.selm') as unknown as HTMLSelectElement;
   assert(!!sel && sel.options.length === 2, 'F28: multiple select rendered');
   (sel.options[0] as HTMLOptionElement).selected = true;

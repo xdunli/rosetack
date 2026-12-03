@@ -16,6 +16,8 @@
     return () => { (globalThis as any).__effCleanup = ((globalThis as any).__effCleanup || 0) + 1; };
   });
   let keyedItems = $state([{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }]);
+  let keyedPrefix = $state('X');
+  function changeKeyedPrefix() { $setState('keyedPrefix', keyedPrefix() === 'X' ? 'Y' : 'X'); }
   function shuffle() {
     const xs = keyedItems();
     $setState('keyedItems', [xs[2], xs[0], xs[1]]);
@@ -54,10 +56,11 @@
   <div class="snip-out">{@render chip('hello', 'ok')}{@render chip(sq, 'n')}</div>
   <ul class="keyed-list">
     {#each keyedItems() as it (it.id)}
-      <li class="keyed-item">{it.label}</li>
+      <li class="keyed-item" data-prefix={keyedPrefix()}>{it.label}</li>
     {/each}
   </ul>
   <button class="keyed-shuffle" on:click={shuffle}>shuffle</button>
+  <button class="keyed-prefix" on:click={changeKeyedPrefix}>prefix</button>
   <select class="selm" multiple bind:value={selm}>
     <option value="x">X</option>
     <option value="y">Y</option>
