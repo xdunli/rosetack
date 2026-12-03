@@ -76,6 +76,33 @@ jobs:
       - name: Run the cli suite
         run: ROSETACK_GROUP=cli node tests/test-all.mjs
 
+  cross-platform:
+    name: fast suites (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            node: 22
+          - os: ubuntu-latest
+            node: 24
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build the example
+        run: npx tsx src/cli/index.ts build example
+      - name: Run the fast suite group
+        env:
+          ROSETACK_GROUP: fast
+        run: node tests/test-all.mjs
+
   go:
     name: go suite
     runs-on: ubuntu-latest
