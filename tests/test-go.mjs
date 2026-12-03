@@ -240,6 +240,30 @@ try {
   assert(servedIcon.toString('utf8').includes('</svg>'), 'the nested asset is complete, not truncated');
   const flatLogo = await fetch(BASE + '/public/logo.svg');
   assert(flatLogo.status === 200, 'the flat public/ asset still serves beside the nested one');
+  const logoFull = await fetch(BASE + '/public/logo.svg', { headers: { 'accept-encoding': 'identity' } });
+  const logoBytes = Buffer.from(await logoFull.arrayBuffer());
+  assert(logoFull.headers.get('accept-ranges') === 'bytes', 'a static asset advertises byte ranges');
+  const ranged = await fetch(BASE + '/public/logo.svg', { headers: { range: 'bytes=0-99' } });
+  assert(
+    ranged.status === 206 && ranged.headers.get('content-range') === `bytes 0-99/${logoBytes.length}`,
+    `a byte range answers 206 with Content-Range (got ${ranged.status}, ${ranged.headers.get('content-range')})`,
+  );
+  assert(Buffer.from(await ranged.arrayBuffer()).equals(logoBytes.subarray(0, 100)), 'the 206 carries exactly the requested bytes');
+  const suffixRange = await fetch(BASE + '/public/logo.svg', { headers: { range: 'bytes=-10' } });
+  assert(
+    suffixRange.status === 206 && suffixRange.headers.get('content-range') === `bytes ${logoBytes.length - 10}-${logoBytes.length - 1}/${logoBytes.length}`,
+    'a suffix range answers the last N bytes',
+  );
+  const pastRange = await fetch(BASE + '/public/logo.svg', { headers: { range: `bytes=${logoBytes.length + 10}-` } });
+  assert(
+    pastRange.status === 416 && pastRange.headers.get('content-range') === `bytes */${logoBytes.length}`,
+    'a range past the end answers 416 with the real size',
+  );
+  const multiRange = await fetch(BASE + '/public/logo.svg', { headers: { range: 'bytes=0-1,4-5' } });
+  assert(
+    multiRange.status === 200 && Buffer.from(await multiRange.arrayBuffer()).length === logoBytes.length,
+    'a multi-range request falls back to the whole file',
+  );
   // A dropped dotfile would fall through to the SPA fallback: still 200, but HTML with the
   // document content-type …
   const dotRes = await fetch(BASE + '/.well-known/dot-probe.txt');

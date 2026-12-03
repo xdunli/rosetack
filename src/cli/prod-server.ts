@@ -522,6 +522,35 @@ function bakedHeadersFor(pathname: string): Record<string, string> {
   return out;
 }
 
+/**
+ * One byte range for a static file. `null` means "not a range we handle"
+ * (multi-range or a malformed unit) and the caller sends the whole file;
+ * `'invalid'` is a syntactically valid range outside the file, which answers
+ * 416 with the size - that is how a media element learns to restart.
+ */
+function parseByteRange(header: string, size: number): { start: number; end: number } | 'invalid' | null {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m) return null;
+  const [, from, to] = m;
+  if (!from && !to) return 'invalid';
+  if (!size) return 'invalid';
+  let start: number;
+  let end: number;
+  if (!from) {
+    const suffix = Number(to);
+    if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid';
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(from);
+    end = to ? Number(to) : size - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return 'invalid';
+    if (start >= size) return 'invalid';
+    if (end >= size) end = size - 1;
+  }
+  return { start, end };
+}
+
 function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string | null, rawUrl: string): boolean {
   if (pathname === null) return false;
   if (pathname.includes('\0') || pathname.includes('..')) return false;
@@ -640,6 +669,30 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
     writeAccessLine(req, res, 0);
     return true;
   }
+  // Media elements ask for a byte range to seek: without 206 a <video> cannot
+  // scrub, and Safari may refuse to play a file it cannot range at all. Only
+  // the identity representation is ranged - a compressed variant has its own
+  // length, and a client that asked for gzip did not ask for offsets.
+  const range = req.headers.range ? parseByteRange(String(req.headers.range), entry.raw.length) : null;
+  if (range === 'invalid') {
+    res.statusCode = 416;
+    res.setHeader('Content-Range', `bytes */${entry.raw.length}`);
+    res.setHeader('Content-Length', '0');
+    res.end();
+    writeAccessLine(req, res, 0);
+    return true;
+  }
+  if (range) {
+    res.statusCode = 206;
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${entry.raw.length}`);
+    res.setHeader('Content-Length', String(range.end - range.start + 1));
+    const slice = entry.raw.subarray(range.start, range.end + 1);
+    res.end(slice);
+    writeAccessLine(req, res, slice.length);
+    return true;
+  }
+  res.setHeader('Accept-Ranges', 'bytes');
   const accept = String(req.headers['accept-encoding'] || '');
   const enc = entry.compressed ? pickEncoding(entry.raw, accept) : null;
   if (enc) {

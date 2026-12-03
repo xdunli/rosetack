@@ -246,6 +246,34 @@ async function sendPage(req: any, res: any, ssrModule: any, hookCtx: any, page: 
 // Static files: raw + whichever compressed form was asked for, cached per mtime (dev rebuilds change mtime; preview never does).
 const fileCache = new Map<string, { mtimeMs: number; raw: Buffer; br?: Buffer; gzip?: Buffer; compressible: boolean; etag: string }>();
 
+/**
+ * One byte range, in the inclusive form HTTP states it. `null` sends the whole
+ * file (a legal answer to any range request); `'invalid'` answers 416 so a
+ * media element learns the real size and restarts. Multi-range is answered
+ * with the full body rather than assembling a multipart response.
+ */
+function parseByteRange(header: string, size: number): { start: number; end: number } | 'invalid' | null {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!m) return null;
+  const [, from, to] = m;
+  if ((!from && !to) || !size) return 'invalid';
+  let start: number;
+  let end: number;
+  if (!from) {
+    const suffix = Number(to);
+    if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid';
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(from);
+    end = to ? Number(to) : size - 1;
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return 'invalid';
+    if (start >= size) return 'invalid';
+    if (end >= size) end = size - 1;
+  }
+  return { start, end };
+}
+
 const __portArg = process.argv.find((a) => a === '--port' || a.startsWith('--port='));
 if (__portArg) {
   const __v = __portArg.includes('=') ? __portArg.slice('--port='.length) : process.argv[process.argv.indexOf(__portArg) + 1];
@@ -1583,6 +1611,28 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           res.end();
           return;
         }
+        // A <video>/<audio> seeks by asking for bytes: 206 with Content-Range,
+        // and 416 with the size when the offset is past the end. Only the
+        // identity representation is sliced - an encoded body has other offsets.
+        if (req.headers.range) {
+          const range = parseByteRange(String(req.headers.range), entry.raw.length);
+          if (range === 'invalid') {
+            res.statusCode = 416;
+            res.setHeader('Content-Range', `bytes */${entry.raw.length}`);
+            res.setHeader('Content-Length', '0');
+            res.end();
+            return;
+          }
+          if (range) {
+            res.statusCode = 206;
+            res.setHeader('Accept-Ranges', 'bytes');
+            res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${entry.raw.length}`);
+            res.setHeader('Content-Length', String(range.end - range.start + 1));
+            res.end(entry.raw.subarray(range.start, range.end + 1));
+            return;
+          }
+        }
+        res.setHeader('Accept-Ranges', 'bytes');
         const enc = devMode ? null : entry.compressible ? pickEncoding(req) : null;
         res.statusCode = status;
         if (enc) {

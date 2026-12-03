@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,10 +109,86 @@ func writeBody(w http.ResponseWriter, r *http.Request, name string, body []byte,
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	// A media element seeks by asking for bytes; without 206 a <video> cannot
+	// scrub (and Safari may not play at all). The identity representation is
+	// the one that can be sliced - a compressed body has its own offsets.
+	if encoding == "" {
+		h.Set("Accept-Ranges", "bytes")
+		if rng := r.Header.Get("Range"); rng != "" {
+			start, end, ok, invalid := parseByteRange(rng, len(body))
+			if invalid {
+				h.Set("Content-Range", fmt.Sprintf("bytes */%d", len(body)))
+				h.Set("Content-Length", "0")
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if ok {
+				h.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(body)))
+				h.Set("Content-Length", strconv.Itoa(end-start+1))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = w.Write(body[start : end+1])
+				return
+			}
+		}
+	}
 	if encoding != "" {
 		h.Set("Content-Encoding", encoding)
 	}
 	_, _ = w.Write(body)
+}
+
+// parseByteRange reads ONE range in the inclusive form HTTP states it.
+// ok=false / invalid=false is a request to answer with the whole file (a
+// multi-range, or a unit we do not slice); invalid=true is a well-formed
+// range outside the body, which RFC 9110 answers 416 with the real size.
+func parseByteRange(header string, size int) (int, int, bool, bool) {
+	if !strings.HasPrefix(header, "bytes=") {
+		return 0, 0, false, false
+	}
+	if size == 0 {
+		return 0, 0, false, true
+	}
+	spec := strings.TrimSpace(strings.TrimPrefix(header, "bytes="))
+	if strings.Contains(spec, ",") {
+		return 0, 0, false, false
+	}
+	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return 0, 0, false, false
+	}
+	from, to := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+	if from == "" {
+		n, err := strconv.Atoi(to)
+		if err != nil || n <= 0 {
+			return 0, 0, false, true
+		}
+		start := size - n
+		if start < 0 {
+			start = 0
+		}
+		return start, size - 1, true, false
+	}
+	start, err := strconv.Atoi(from)
+	if err != nil || start < 0 {
+		return 0, 0, false, false
+	}
+	end := size - 1
+	if to != "" {
+		end, err = strconv.Atoi(to)
+		if err != nil {
+			return 0, 0, false, false
+		}
+		if end < start {
+			return 0, 0, false, true
+		}
+		if end >= size {
+			end = size - 1
+		}
+	}
+	if start >= size {
+		return 0, 0, false, true
+	}
+	return start, end, true, false
 }
 
 // serveFile writes the embedded file to w - build-precompressed brotli when
@@ -135,6 +212,13 @@ func serveFile(w http.ResponseWriter, r *http.Request, name string) bool {
 	}
 	etag, _ := etagCache.LoadOrStore(name, etagOf(body))
 	tag := etag.(string)
+	// A Range request is answered from the identity bytes: a compressed
+	// variant has its own offsets, so slicing it would lie about the size.
+	// The Node servers resolve the same race the same way.
+	if r.Header.Get("Range") != "" {
+		writeBody(w, r, name, body, "", tag)
+		return true
+	}
 	ae := r.Header.Get("Accept-Encoding")
 	if strings.Contains(ae, "br") {
 		if br, ok := readDist(name + ".br"); ok {

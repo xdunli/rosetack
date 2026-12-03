@@ -586,6 +586,25 @@ try {
   }
   const hooked = await fetch(hookBase + '/');
   assert(hooked.status === 200 && hooked.headers.get('x-plugin-hits') === '1', 'onResponse runs on the prerendered-file path (a header plugin sees EVERY response)');
+  const sized = Number(hooked.headers.get('content-length') || 0);
+  const ranged = await fetch(hookBase + '/', { headers: { range: 'bytes=0-99' } });
+  const rangedText = await ranged.text();
+  assert(
+    ranged.status === 206 && ranged.headers.get('content-range') === `bytes 0-99/${sized}` && rangedText.length === 100,
+    `a byte range answers 206 with the requested slice (got ${ranged.status}, ${ranged.headers.get('content-range')}, ${rangedText.length}B)`,
+  );
+  const suffix = await fetch(hookBase + '/', { headers: { range: 'bytes=-10' } });
+  assert(
+    suffix.status === 206 && suffix.headers.get('content-range') === `bytes ${sized - 10}-${sized - 1}/${sized}`,
+    'a suffix range answers the last N bytes',
+  );
+  const past = await fetch(hookBase + '/', { headers: { range: `bytes=${sized + 10}-` } });
+  assert(
+    past.status === 416 && past.headers.get('content-range') === `bytes */${sized}`,
+    'a range past the end answers 416 with the real size',
+  );
+  const multi = await fetch(hookBase + '/', { headers: { range: 'bytes=0-1,4-5' } });
+  assert(multi.status === 200 && (await multi.text()).length === sized, 'a multi-range request falls back to the whole file');
   const blocked = await fetch(hookBase + '/blocked');
   assert(blocked.status === 418, 'onRequest short-circuits the request with its own Response (418)');
   assert((await blocked.text()).includes('blocked by the guard plugin'), 'the short-circuit body is the hook\'s own');
