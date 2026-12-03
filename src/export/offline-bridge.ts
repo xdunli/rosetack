@@ -29,6 +29,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
+import { pushWorkerHandlers } from './push-bridge.js';
 
 export const OFFLINE_SW_FILE = 'rosetack-sw.js';
 export const OFFLINE_REGISTRAR_FILE = 'rosetack-offline.js';
@@ -90,6 +91,10 @@ self.addEventListener('fetch', function (e) {
     return caches.match(req);
   }));
 });
+
+// A push-capable app may use THIS worker instead of registering a second one
+// at the same scope; the second registration would replace the offline cache.
+${pushWorkerHandlers()}
 `;
 }
 

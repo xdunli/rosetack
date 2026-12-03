@@ -43,11 +43,18 @@ function pushBridgeScript(): string {
     return out;
   }
 
-  // The service worker registration: the push events need one. The scope
-  // is the app's own origin - the worker never sees another site's data.
+  // The service worker registration: the push events need one. When an offline
+  // worker already owns the root scope, reuse (and update) that registration -
+  // registering rosetack-sw-push.js at the same scope would replace it and
+  // silently remove the offline navigation cache.
   function registerWorker() {
     if (!('serviceWorker' in navigator)) return Promise.resolve(null);
-    return navigator.serviceWorker.register(SW_URL).then(function (reg) { return reg; }).catch(function () { return null; });
+    var fallback = function () { return navigator.serviceWorker.register(SW_URL).then(function (reg) { return reg; }).catch(function () { return null; }); };
+    return navigator.serviceWorker.getRegistration('/').then(function (reg) {
+      var active = reg && reg.active;
+      if (!active || !active.scriptURL || !/\/rosetack-sw(?:-push)?\.js$/.test(active.scriptURL)) return fallback();
+      return navigator.serviceWorker.register(active.scriptURL, { scope: '/' }).catch(function () { return reg; });
+    }).catch(fallback);
   }
 
   window.__rosetackPush = {
@@ -109,13 +116,9 @@ function pushBridgeScript(): string {
 `;
 }
 
-/** The service worker half: the push events land here, and the payload is
- *  posted to the open pages (which re-raise it as rosetack:push). */
-function pushWorkerScript(): string {
-  return `/* rosetack push worker - the push service posts here, the pages listen. */
-self.addEventListener('install', function (e) { self.skipWaiting(); });
-self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
-self.addEventListener('push', function (event) {
+/** The push-specific handlers, shared with the offline worker when both are enabled. */
+export function pushWorkerHandlers(): string {
+  return `self.addEventListener('push', function (event) {
   var payload = {};
   try { payload = event.data ? event.data.json() : {}; } catch (e) { payload = { text: event.data ? event.data.text() : '' }; }
   event.waitUntil(self.clients.matchAll({ includeUncontrolled: true, type: 'window' }).then(function (clients) {
@@ -127,7 +130,16 @@ self.addEventListener('notificationclick', function (event) {
   event.waitUntil(self.clients.matchAll({ includeUncontrolled: true, type: 'window' }).then(function (clients) {
     for (var i = 0; i < clients.length; i++) clients[i].focus();
   }));
-});
+});`;
+}
+
+/** The service worker half: the push events land here, and the payload is
+ *  posted to the open pages (which re-raise it as rosetack:push). */
+function pushWorkerScript(): string {
+  return `/* rosetack push worker - the push service posts here, the pages listen. */
+self.addEventListener('install', function (e) { self.skipWaiting(); });
+self.addEventListener('activate', function (e) { e.waitUntil(self.clients.claim()); });
+${pushWorkerHandlers()}
 `;
 }
 

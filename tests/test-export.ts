@@ -13291,6 +13291,7 @@ mod rosetack_verify {
       const bridge = readFileSync(join(r.outDir, 'www', 'rosetack-push.js'), 'utf8');
       assert(bridge.includes('pushManager.subscribe') && bridge.includes('userVisibleOnly'), `the ${target} bridge asks the PushManager for a subscription`);
       assert(bridge.includes('rosetack:push'), `the ${target} bridge re-raises the payload`);
+      assert(bridge.includes("getRegistration('/')"), `the ${target} bridge reuses an existing root worker instead of replacing the offline cache`);
       const worker = readFileSync(join(r.outDir, 'www', 'rosetack-sw-push.js'), 'utf8');
       assert(worker.includes("addEventListener('push'") && worker.includes('rosetack-push'), `the ${target} service worker receives the push and forwards it`);
       assert(readFileSync(join(r.outDir, 'www', 'rosetack-native.js'), 'utf8').includes("capability === 'push-subscribe'"), `the ${target} shell forwards the capability`);
@@ -15588,6 +15589,7 @@ fn console_face_runs() {
         assert(worker.includes('MAX_ENTRIES') || worker.includes('60'), 'the cache is bounded');
         assert(worker.includes('CACHE_VERSION') || worker.includes('rosetack-offline-v1'), 'the cache is versioned with the export');
         assert(worker.includes("indexOf('rosetack-offline-') === 0"), 'activation leaves hot-update caches alone instead of rolling back an applied update');
+        assert(worker.includes("addEventListener('push'"), 'the offline worker also carries push handlers, so a push app needs no second registration');
         const reg = readFileSync(join(r.outDir, 'www', 'rosetack-offline.js'), 'utf8');
         assert(reg.includes("register('/rosetack-sw.js', { scope: '/' })"), 'the registrar registers at the root scope');
         assert(reg.includes('.catch'), 'a registration failure is an honest no-op, not a broken app');
