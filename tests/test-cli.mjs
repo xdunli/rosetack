@@ -1649,8 +1649,13 @@ fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'limited-action.rose'), `<scr
 </script>
 <form method="POST"><input name="v" value="1"><button>send</button></form>
 `);
-const tagBuilt = await run(['build'], tagDir);
+const tagBuilt = await run(['build', '--analyze'], tagDir);
 assert(tagBuilt.code === 0, `the conditional-tag fixture builds (stderr: ${tagBuilt.err.slice(0, 200)})`);
+assert(tagBuilt.out.includes('largest assets:'), 'build --analyze lists the largest assets');
+const analyzeReport = JSON.parse(fs.readFileSync(path.join(tagDir, '.rosetack-build', 'analyze.json'), 'utf8'));
+assert(Array.isArray(analyzeReport.top) && analyzeReport.top.length > 0, 'the analyze report ranks the assets');
+assert(analyzeReport.routes.every((r) => typeof r.jsBytes === 'number'), 'every route reports its JS bytes');
+assert(analyzeReport.routes.some((r) => r.pattern === '/'), 'the report covers the home route');
 const routesJson = await run(['routes', '--json'], tagDir);
 assert(routesJson.code === 0, `routes --json reads the manifest the build wrote (stderr: ${routesJson.err.slice(0, 200)})`);
 const routeManifest = JSON.parse(routesJson.out);

@@ -437,6 +437,7 @@ async function build(): Promise<void> {
     }
   }
   if (!devMode) await analyze(OUT_DIR, (ssrModule.dynamicRoutes as string[] | undefined) ?? []);
+  if (argv.includes('--analyze') && !devMode) await analyzeAssets(OUT_DIR, asJson);
 
   if (config.pwa) {
     try {
@@ -622,6 +623,62 @@ async function injectPwaIntoHtml(dir: string, opts: PwaOptions): Promise<void> {
  * Node server compresses per request and gzip is the fallback every proxy
  * eventually falls back to. Dynamic routes are not baked, so they are
  */
+/**
+ * `build --analyze`: where the bytes went. The document table above answers
+ * "what does a route weigh on the wire"; this answers "what is in dist".
+ * Writes .rosetack-build/analyze.json so a CI job can diff it across commits,
+ * and keeps the console to the ten largest assets unless --json is asked for.
+ */
+async function analyzeAssets(outDir: string, json: boolean): Promise<void> {
+  const files: Array<{ file: string; bytes: number }> = [];
+  const walk = async (dir: string): Promise<void> => {
+    for (const e of await fs.promises.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) { await walk(full); continue; }
+      // .br/.gz siblings are derived; counting them double-books the same bytes.
+      if (/\.(br|gz|map)$/.test(e.name)) continue;
+      files.push({ file: path.relative(outDir, full).replace(/\\/g, '/'), bytes: (await fs.promises.stat(full)).size });
+    }
+  };
+  await walk(outDir);
+  const totals = files.reduce((n, f) => n + f.bytes, 0);
+  const byType: Record<string, number> = {};
+  for (const f of files) {
+    const ext = path.extname(f.file) || '(none)';
+    byType[ext] = (byType[ext] ?? 0) + f.bytes;
+  }
+  const top = [...files].sort((a, b) => b.bytes - a.bytes).slice(0, 10);
+  let routeRows: Array<{ pattern: string; jsBytes: number; htmlBytes: number }> = [];
+  try {
+    const manifest = JSON.parse(fs.readFileSync(path.join(SRC_DIR, '.rosetack-build', 'routes.json'), 'utf-8')) as {
+      routes?: Array<{ pattern: string; jsBytes?: number }>;
+    };
+    routeRows = (manifest.routes ?? []).map((r) => {
+      const rel = r.pattern.replace(/^\/+/, '');
+      const html = path.join(outDir, rel ? `${rel}/index.html` : 'index.html');
+      let htmlBytes = 0;
+      try { htmlBytes = fs.statSync(html).size; } catch {  }
+      return { pattern: r.pattern, jsBytes: r.jsBytes ?? 0, htmlBytes };
+    });
+  } catch {
+    // A tree built before the manifest existed still gets asset totals.
+  }
+  const large = files.filter((f) => f.file.endsWith('.js') && f.bytes > 200 * 1024);
+  const report = { generatedAt: new Date().toISOString(), totals: { files: files.length, bytes: totals }, byType, top, routes: routeRows, large };
+  try {
+    fs.mkdirSync(path.join(SRC_DIR, '.rosetack-build'), { recursive: true });
+    fs.writeFileSync(path.join(SRC_DIR, '.rosetack-build', 'analyze.json'), JSON.stringify(report, null, 2));
+  } catch { /* read-only tree: the console report still prints */ }
+  if (json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  console.log('largest assets:');
+  for (const f of top) console.log(`  ${humanBytes(f.bytes).padStart(9)}  ${f.file}`);
+  console.log(`  total ${humanBytes(totals)} across ${files.length} files`);
+  for (const f of large) console.warn(`rosetack warning: ${f.file} is ${humanBytes(f.bytes)} (> 200 KB)`);
+}
+
 async function analyze(outDir: string, dynamic: string[]): Promise<void> {
   const rows: Array<{ route: string; raw: number; gzip: number; br: number; js: boolean }> = [];
   const walk = async (dir: string, prefix: string): Promise<void> => {
