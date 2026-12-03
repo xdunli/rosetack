@@ -145,10 +145,14 @@ function previewPng(frame: RoseFrame, theme: RoseTheme): { bytes: Uint8Array; re
     // `py -3` so the true-type preview is used wherever a Pillow install lives.
     let ok = false;
     for (const [cmd, pre] of [['python3', []], ['python', []], ['py', ['-3']]] as const) {
+      // A failed attempt may leave a partial PNG behind; clear it so a later
+      // interpreter cannot be mistaken for a success by a stale file.
+      try { fs.unlinkSync(tmpPng); } catch { /* best effort */ }
       const r = spawnSync(cmd, [...pre, tool, tmpJson, tmpPng], { encoding: 'utf8', timeout: 180_000 });
       if (r.status === 0 && fs.existsSync(tmpPng)) { ok = true; break; }
-      if (r.error && (r.error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      break;
+      // Not on PATH, missing Pillow, or a crash: try the next candidate
+      // instead of abandoning the remaining interpreters.
+      continue;
     }
     if (ok) {
       const bytes = fs.readFileSync(tmpPng);

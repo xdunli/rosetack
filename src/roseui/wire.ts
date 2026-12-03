@@ -61,9 +61,9 @@ export function encodeDisplayList(dl: RoseDisplayList): Uint8Array {
   const bytes = new Uint8Array(total);
   const dv = new DataView(bytes.buffer);
 
-  // Header. bit0 = string table present; bit1 (dark theme) stays 0 because a
-  // RoseDisplayList carries no theme field, so encode has no dark information
-  // to put on the wire. Shells draw the already-resolved colors instead.
+  // Header. bit0 = string table present; bit1 passes through the display
+  // list's dark-theme flag (dl.flags & 2). Op colors are already resolved,
+  // so shells use this bit only for their own chrome.
   dv.setUint32(0, ROSE_MAGIC, true);
   dv.setUint16(4, ROSE_WIRE_VERSION, true);
   dv.setUint16(6, (dl.strings.length > 0 ? 1 : 0) | (dl.flags & 2), true);

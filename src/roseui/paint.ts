@@ -117,7 +117,7 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
 
   // Single source of truth for one visible node's op sequence (painter order).
   // Node indices are preorder positions, so a linear scan is preorder.
-  const forEachOp = (i: number, emit: Emit): void => {
+  const forEachOp = (i: number, emit: Emit, sizing = false): void => {
     const s = styles[i];
     const kind = kinds[i];
     const x = box[i * 4], y = box[i * 4 + 1], w = box[i * 4 + 2], h = box[i * 4 + 3];
@@ -260,7 +260,9 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
           const label = String(pct);
           emit(OP.Text, i, x + b * bw, Math.max(y, plotY + plotH - bh - captionFs - 2),
             Math.max(0, bw - 1), captionFs + 2,
-            palette.onSurface, captionFs, 400, internLabel(label));
+            // The sizing pass ignores the text slot; interning there would
+            // add labels that no op references and the remap drops anyway.
+            palette.onSurface, captionFs, 400, sizing ? NO_STRING : internLabel(label));
         }
         break;
       }
@@ -311,7 +313,7 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
   // A clipped node contributes one extra Restore, emitted after its subtree.
   let cap = 0;
   const countSink: Emit = () => { cap++; };
-  for (let i = 0; i < n; i++) if (isVisible(i)) { activeFade = fadeOf[i]!; forEachOp(i, countSink); }
+  for (let i = 0; i < n; i++) if (isVisible(i)) { activeFade = fadeOf[i]!; forEachOp(i, countSink, true); }
   for (let i = 0; i < n; i++) if (isVisible(i) && styles[i].clip === 1) cap++;
 
   const op = new Uint8Array(cap);

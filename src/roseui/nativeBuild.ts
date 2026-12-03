@@ -17,8 +17,13 @@ export interface BuildResult {
   readonly detail: string;
 }
 
-const has = (cmd: string): boolean =>
-  spawnSync('sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).status === 0;
+const has = (cmd: string): boolean => {
+  // Windows has no `sh`; `where` is the built-in equivalent of `command -v`.
+  // `cmd` is always a hard-coded tool name, so neither form is injectable.
+  if (process.platform === 'win32')
+    return spawnSync('where', [cmd], { encoding: 'utf8' }).status === 0;
+  return spawnSync('sh', ['-c', `command -v ${cmd}`], { encoding: 'utf8' }).status === 0;
+};
 
 function run(cmd: string, args: readonly string[], cwd: string, timeout: number): {
   ok: boolean; detail: string;

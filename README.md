@@ -759,7 +759,7 @@ npm run roseui -- --scene showcase --target all --out .roseui --json
 |--------|-------------|
 | `--theme light\|dark\|harmony` | Select the theme |
 | `--target <target>\|all` | Select an output target |
-| `--width <px>` / `--height <px>` | Set compile breakpoints |
+| `--width <px>` / `--height <px>` | Select the primary frame width / set the nominal frame height (breakpoints are fixed) |
 | `--scene showcase\|gallery` | Select the preview scene |
 | `--build` | Continue to native builds when SDKs are available |
 

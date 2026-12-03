@@ -54,6 +54,12 @@ export function layoutScene(
   // Per-line shrink bookkeeping: a child that reached its min size stops absorbing the
   // deficit, and the leftover moves to the children still able to give.
   const shrunk = new Uint8Array(n);
+  // Per-line wrap scratch, sized once for the whole tree (lines <= k <= n).
+  const lineStart = new Int32Array(n + 1);
+  const lineFrom = new Int32Array(n);
+  const lineTo = new Int32Array(n);
+  const lineHeights = new Float64Array(n);
+  const crossBase = new Float64Array(n);
 
   // ---- pass 1: bottom-up intrinsic measurement ------------------------- Reverse preorder
   // visits children before their parent, so one linear scan is enough - no stack …
@@ -197,9 +203,10 @@ export function layoutScene(
       }
     }
     // Build line membership by a simple greedy walk (linear in k).
+    // Reset the shared buffer's live range - a fresh array started zeroed.
+    lineStart.fill(0, 0, lines + 1);
     let line = 0;
     let lineUsed = 0;
-    const lineStart = new Int32Array(lines + 1);
     lineStart[0] = 0;
     for (let j = 0; j < k; j++) {
       const want = nonNeg(sizes[j]) + (lineUsed > 0 ? gap : 0);
@@ -213,11 +220,12 @@ export function layoutScene(
     lineStart[lines] = k;
     // Multi-line wrap: each line is as tall as its tallest child. Two phases: 1) grow +
     // cross assignment per line …
-    const perLine: Array<{ from: number; to: number }> = [];
     for (let ln = 0; ln < lines; ln++) {
-      perLine.push({ from: lineStart[ln], to: lineStart[ln + 1] });
+      lineFrom[ln] = lineStart[ln];
+      lineTo[ln] = lineStart[ln + 1];
     }
-    for (const { from, to } of perLine) {
+    for (let ln = 0; ln < lines; ln++) {
+      const from = lineFrom[ln], to = lineTo[ln];
       let usedMain = 0;
       for (let j = from; j < to; j++) usedMain += nonNeg(sizes[j]);
       const gapTotal = to - from > 1 ? gap * (to - from - 1) : 0;
@@ -275,15 +283,15 @@ export function layoutScene(
     // Sizes are final for this node, so the per-line shrink flags are reset
     // for the next node that reuses the buffer.
     for (let j = 0; j < k; j++) shrunk[j] = 0;
-    const lineHeights: number[] = [];
-    for (const { from, to } of perLine) {
+    for (let ln = 0; ln < lines; ln++) {
       let lineMax = 0;
+      const from = lineFrom[ln], to = lineTo[ln];
       for (let j = from; j < to; j++) lineMax = Math.max(lineMax, nonNeg(crosses[j]));
-      lineHeights.push(lineMax);
+      lineHeights[ln] = lineMax;
     }
     // A container that keeps everything on ONE line owns the whole content box on the cross
     // axis, so that line spans it.
-    if (lines === 1) lineHeights[0] = Math.max(crossInner, lineHeights[0] ?? 0);
+    if (lines === 1) lineHeights[0] = Math.max(crossInner, lineHeights[0]);
 
     // Cross-axis stretch: an auto-cross child fills its line. An authored cross size is a
     // promise, so only the auto case moves …
@@ -294,14 +302,13 @@ export function layoutScene(
         if (target !== undefined) crosses[j] = Math.max(nonNeg(crosses[j]), target);
       }
     }
-    const crossBase: number[] = [];
     let crossRun = 0;
-    for (const lh of lineHeights) {
-      crossBase.push(crossRun);
-      crossRun += lh;
+    for (let ln = 0; ln < lines; ln++) {
+      crossBase[ln] = crossRun;
+      crossRun += lineHeights[ln];
     }
-    for (const ln of perLine.keys()) {
-      const { from, to } = perLine[ln];
+    for (let ln = 0; ln < lines; ln++) {
+      const from = lineFrom[ln], to = lineTo[ln];
       let usedMain = 0;
       for (let j = from; j < to; j++) usedMain += nonNeg(sizes[j]);
       const gapTotal = to - from > 1 ? gap * (to - from - 1) : 0;

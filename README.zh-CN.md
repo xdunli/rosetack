@@ -769,7 +769,7 @@ npm run roseui -- --scene showcase --target all --out .roseui --json
 |------|------|
 | `--theme light\|dark\|harmony` | 选择主题 |
 | `--target <目标>\|all` | 选择输出目标 |
-| `--width <像素>` / `--height <像素>` | 设置编译断点 |
+| `--width <像素>` / `--height <像素>` | 选择主帧宽度 / 设置标称帧高（断点由 showcaseBreakpoints 固定） |
 | `--scene showcase\|gallery` | 选择预览场景 |
 | `--build` | 在 SDK 可用时继续构建原生端壳 |
 
