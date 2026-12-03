@@ -272,8 +272,23 @@ document.addEventListener('submit', (e) => {
   const f = e.target;
   if (!f || f.tagName !== 'FORM' || f.hasAttribute('data-on-submit')) return;
   if ((f.getAttribute('method') || '').toLowerCase() !== 'post') return;
+  // A form that asks for another window is the browser's: a target (or a
+  // formaction on the pressed button) states an intent the in-place adopt
+  // cannot honour, and swallowing it would open nothing and post here instead.
+  if (f.target && f.target !== '_self') return;
+  const submitter = e.submitter || null;
+  if (submitter && submitter.hasAttribute('formaction')) return;
   e.preventDefault();
-  postForm(new FormData(f));
+  // The pressed button's name/value ride along, exactly as a native submit
+  // sends them - a <button name="intent" value="draft"> splits one form into
+  // several actions, and the server reads that field like any other.
+  let body;
+  try {
+    body = submitter ? new FormData(f, submitter) : new FormData(f);
+  } catch (err) {
+    body = new FormData(f);
+  }
+  postForm(body, undefined, undefined, f.getAttribute('action') || undefined);
 });
 // Dev seam: the live signal graph, readable as JSON. Three callers, one
 // implementation: the dev server's reload bridge snapshots it before a

@@ -7860,20 +7860,38 @@ function bindEvents(container) {
 }
 
 // === Server actions from any event === POST the body to the current route and adopt the response in place: the server runs the selected action.
-async function postForm(body, container, pathname) {
+async function postForm(body, container, pathname, submitUrl) {
  
   const box = container || document.getElementById('app');
   const route = pathname || location.pathname;
-  const res = await fetch(route, { method: 'POST', body });
+  // A form that names an action URL posts THERE, exactly as the browser would
+  // without JavaScript: fetch the named document, adopt it, and move the
+  // address bar. An empty action (a server-action form) stays on the route.
+  let url = route;
+  let target = route;
+  if (submitUrl) {
+    try {
+      const u = new URL(submitUrl, location.href);
+      url = u.pathname + u.search;
+      target = u.pathname;
+    } catch (err) { /* an unresolvable action keeps the current route */ }
+  }
+  const res = await fetch(url, { method: 'POST', body });
   const html = await res.text();
   const doc = new DOMParser().parseFromString(html, 'text/html');
   const next = doc.getElementById('app');
   const st = doc.getElementById('__rosetack_state');
+  // A followed redirect states the document that actually answered.
+  let finalUrl = url;
+  try { if (res.url) { const f = new URL(res.url); finalUrl = f.pathname + f.search; target = f.pathname; } } catch (err) { /* keep the requested URL */ }
   const paint = () => {
-    adopt(box, next ? next.innerHTML : '', st ? st.textContent : '{}', route);
+    adopt(box, next ? next.innerHTML : '', st ? st.textContent : '{}', target);
   };
   if (document.startViewTransition) document.startViewTransition(paint);
   else paint();
+  if (finalUrl !== location.pathname + location.search) {
+    try { history.pushState(null, '', finalUrl + location.hash); } catch (err) { /* file:// */ }
+  }
 }
 
 // Call a page's server action by name from any event handler: <button on:click={like}> compiles to $action('like').
