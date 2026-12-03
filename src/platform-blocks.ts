@@ -98,9 +98,14 @@ export function resolveCommentBlocks(src: string, platform = 'web', warnings: st
 export function resolveBraceBlocks(src: string, platform = 'web', warnings: string[] = []): string {
   const me = platform.toLowerCase();
   let out = src;
-  for (let pass = 0; pass < 40; pass++) {
+  // Every pass removes at least the opening and closing markers of one block, so the
+  // source strictly shrinks. A fixed pass count used to leave every block past the
+  // fortieth untranslated (and silent) in a large page; loop until none is left and
+  // guard on length instead, which also stops a malformed block from spinning.
+  for (;;) {
     const open = /\{#(ifdef|ifndef)\s+([^}]*)\}/.exec(out);
     if (!open) break;
+    const before = out.length;
     const kind = open[1];
     const want = open[2].trim().toLowerCase();
     const hit = platformSatisfies(want, me);
@@ -113,21 +118,27 @@ export function resolveBraceBlocks(src: string, platform = 'web', warnings: stri
     let depth = 1;
     let elseAt = -1;
     let closeAt = -1;
+    let closeEnd = -1;
     const re = /\{#(ifdef|ifndef)\b|\{:(else)\b|\{\/(ifdef|ifndef)\}/g;
     re.lastIndex = i;
     for (let m = re.exec(out); m; m = re.exec(out)) {
       if (m[1]) depth++;
       else if (m[3]) {
         depth--;
-        if (depth === 0) { closeAt = m.index; break; }
+        if (depth === 0) { closeAt = m.index; closeEnd = m.index + m[0].length; break; }
       } else if (m[2] && depth === 1) elseAt = m.index;
     }
     if (closeAt < 0) { warnings.push(`{#${kind} ${want}} has no {/${kind}} - left as written`); break; }
+    if (closeEnd < 0) { warnings.push(`{#${kind} ${want}} has no closing marker - left as written`); break; }
     const elseEnd = elseAt >= 0 ? elseAt + '{:else}'.length : closeAt;
     const taken = elseAt >= 0
       ? (keep ? out.slice(i, elseAt) : out.slice(elseEnd, closeAt))
       : (keep ? out.slice(i, closeAt) : '');
-    out = out.slice(0, open.index) + taken + out.slice(closeAt + kind.length + 3);
+    out = out.slice(0, open.index) + taken + out.slice(closeEnd);
+    if (out.length >= before) {
+      warnings.push(`{#${kind} ${want}} could not be resolved - left as written`);
+      break;
+    }
   }
   return out;
 }

@@ -30,6 +30,7 @@ import { exportProject, TARGETS } from '../src/export/index.js';
 import { validatePythonModule, pyCompileGate } from '../src/export/python-safety.js';
 import { NATIVE_TARGETS, NATIVE_CAPABILITIES } from '../src/export/native-api.js';
 import { buildProject } from '../src/compiler/index.js';
+import { resolveBraceBlocks } from '../src/platform-blocks.js';
 import { parseStylesheet, sanitizeFor, cascadeFor } from '../src/export/style-engine.js';
 import { forgetAppIdentity } from '../src/export/app-identity.js';
 import { icnsFromPng, iconSize } from '../src/export/app-icon.js';
@@ -8159,6 +8160,18 @@ h2 { font-size: 40px; }
   // Conditional compilation - `{#ifdef target}{:else}{/ifdef}`. The one thing every
   // cross-platform framework has and rosetack did not: a block that exists on one platform
   // only.
+  {
+    // The resolver used to stop after 40 blocks, leaving the tail of a large page
+    // untranslated without a warning. It also assumed the closer was the same word as
+    // the opener, so `{#ifdef web}...{/ifndef}` left a stray `}` in the output.
+    const many = Array.from({ length: 50 }, (_, i) => `{#ifdef web}W${i}{:else}N${i}{/ifdef}`).join('\n');
+    const notes: string[] = [];
+    const kept = resolveBraceBlocks(many, 'web', notes);
+    assert(kept === Array.from({ length: 50 }, (_, i) => `W${i}`).join('\n'), 'every one of 50 platform blocks resolves, not just the first 40');
+    assert(notes.length === 0, 'a page full of valid blocks emits no warnings');
+    assert(resolveBraceBlocks('{#ifdef web}W{/ifndef}', 'web', notes) === 'W', 'a closer that spells the other word is consumed in full');
+    assert(resolveBraceBlocks('{#ifdef web}W{:else}N{/ifdef}', 'weapp', notes) === 'N', 'the else branch still wins on a non-matching target');
+  }
   {
     const iProj = join(scratch, 'ifdefproj');
     mkdirSync(join(iProj, 'src/pages'), { recursive: true });
