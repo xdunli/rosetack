@@ -202,6 +202,9 @@ export async function createEdgeHandler(
       headers['content-security-policy'] = `${scriptSrc}; ${cspTailFromBuild}`;
     }
     if (!headers['cache-control']) headers['cache-control'] = 'no-cache';
+    // The edge adapter holds no render cache: every document here is rendered
+    // now. Say so, so a log reads the same as the Node servers'.
+    if ((globalThis as any).process?.env?.ROSETACK_CACHE_HEADER !== '0') headers['x-rosetack-cache'] = 'MISS';
     const own = mod.headersFor?.(pathname);
     if (own) for (const [k, v] of Object.entries(own)) headers[k.toLowerCase()] = v;
     return headers;

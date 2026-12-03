@@ -105,6 +105,10 @@ async function compressAsync(enc: Encoding, data: string | Buffer): Promise<Buff
 async function sendHtml(req: any, res: any, status: number, html: string, extraHeaders?: Record<string, string>): Promise<void> {
   res.statusCode = status;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  // A rendered document is a MISS by definition: no file answered, the server
+  // just built these bytes. The static/ISR lanes overwrite this with their own
+  // state before the body goes out.
+  cacheState(res, 'MISS');
   // 'no-cache', not 'no-store': the document MAY be stored, but it must be revalidated before every reuse - which is exactly what the weak ETag below.
   if (!Object.keys(extraHeaders || {}).some((k) => k.toLowerCase() === 'cache-control')) {
     res.setHeader('Cache-Control', 'no-cache');
@@ -245,6 +249,18 @@ async function sendPage(req: any, res: any, ssrModule: any, hookCtx: any, page: 
 
 // Static files: raw + whichever compressed form was asked for, cached per mtime (dev rebuilds change mtime; preview never does).
 const fileCache = new Map<string, { mtimeMs: number; raw: Buffer; br?: Buffer; gzip?: Buffer; compressible: boolean; etag: string }>();
+
+/**
+ * Say where the bytes came from, on the wire. "Was this document just
+ * rendered or served from the ISR file?" used to be answerable only by
+ * timing; a header answers it in devtools and in a load-test log.
+ * ROSETACK_CACHE_HEADER=0 turns it off (a site that spends its header budget
+ * elsewhere, or pins an exact header set).
+ */
+const CACHE_STATE_HEADER = process.env.ROSETACK_CACHE_HEADER !== '0';
+function cacheState(res: any, state: 'HIT' | 'MISS' | 'STALE' | 'REVALIDATED'): void {
+  if (CACHE_STATE_HEADER) res.setHeader('x-rosetack-cache', state);
+}
 
 /**
  * One byte range, in the inclusive form HTTP states it. `null` sends the whole
@@ -1529,6 +1545,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           fileCache.set(filePath, entry);
         }
         const ext2 = path.extname(filePath);
+        cacheState(res, 'HIT');
         const types2: Record<string, string> = { '.html': 'text/html' };
         const rev2 = ((ssrModule.revalidate as { pattern: string; seconds: number }[]) || [])
           .find((r) => ssrModule.matchRoute(r.pattern, pathnameOf(req.url)));
@@ -1559,10 +1576,15 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         const st = fs.statSync(filePath);
         const rev = isAsset ? undefined : ((ssrModule.revalidate as { pattern: string; seconds: number }[]) || [])
           .find((r) => ssrModule.matchRoute(r.pattern, pathnameOf(req.url)));
-        if (isr && rev && Date.now() - st.mtimeMs > rev.seconds * 1000) {
+        const stale = !!(isr && rev && Date.now() - st.mtimeMs > rev.seconds * 1000);
+        if (stale) {
           revalidateInBackground(pathnameOf(req.url), filePath);
         }
-        let entry = fileCache.get(filePath);
+        const cached = fileCache.get(filePath);
+        // An entry whose mtime moved was replaced by a background revalidation:
+        // this request is the first to see the new bytes.
+        cacheState(res, stale ? 'STALE' : cached && cached.mtimeMs !== st.mtimeMs ? 'REVALIDATED' : cached ? 'HIT' : 'MISS');
+        let entry = cached;
         if (!entry || entry.mtimeMs !== st.mtimeMs) {
           const raw = fs.readFileSync(filePath);
           const compressible = raw.length > 1024 && !NO_COMPRESS_EXT.has(path.extname(filePath).toLowerCase());
@@ -1666,6 +1688,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         }
         res.statusCode = status;
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        cacheState(res, 'MISS');
         for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
         // After the route headers and the response hooks: an app-declared Vary must not
         // drop the negotiated-encoding dimension (and vice versa) …

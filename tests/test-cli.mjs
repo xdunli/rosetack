@@ -605,6 +605,10 @@ try {
   );
   const multi = await fetch(hookBase + '/', { headers: { range: 'bytes=0-1,4-5' } });
   assert(multi.status === 200 && (await multi.text()).length === sized, 'a multi-range request falls back to the whole file');
+  const coldAsset = await fetch(hookBase + '/client.js');
+  assert(coldAsset.headers.get('x-rosetack-cache') === 'MISS', `the first read of a static file says MISS (got ${coldAsset.headers.get('x-rosetack-cache')})`);
+  const warmAsset = await fetch(hookBase + '/client.js');
+  assert(warmAsset.headers.get('x-rosetack-cache') === 'HIT', `the second read of the same file says HIT (got ${warmAsset.headers.get('x-rosetack-cache')})`);
   const blocked = await fetch(hookBase + '/blocked');
   assert(blocked.status === 418, 'onRequest short-circuits the request with its own Response (418)');
   assert((await blocked.text()).includes('blocked by the guard plugin'), 'the short-circuit body is the hook\'s own');
@@ -1642,12 +1646,15 @@ try {
   }
   const raw = async (p, init) => {
     const r = await fetch(tagBase + p, init);
-    return { status: r.status, etag: r.headers.get('etag'), text: await r.text() };
+    return { status: r.status, etag: r.headers.get('etag'), cache: r.headers.get('x-rosetack-cache'), text: await r.text() };
   };
   // Half one, cold path: a machine-read document now publishes a validator at
   // all, and it is weak + content-derived rather than absent.
   const f1 = await raw('/api/feed');
   assert(f1.status === 200 && /^W\/"[A-Za-z0-9_-]{16,}"$/.test(f1.etag || ''), `a non-HTML dynamic response publishes a weak content ETag (got ${f1.status} ${JSON.stringify(f1.etag)})`);
+  assert(f1.cache === 'MISS', `a cold render says MISS on x-rosetack-cache (got ${f1.cache})`);
+  const f1warm = await raw('/api/feed');
+  assert(f1warm.cache === 'HIT', `the next read of the same render says HIT (got ${f1warm.cache})`);
   // Half two, hot replay: the conditional GET answers a bodiless 304 that still names the
   // representation it revalidated …
   const f2 = await raw('/api/feed', { headers: { 'if-none-match': f1.etag } });

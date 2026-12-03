@@ -19,6 +19,15 @@ import { onShutdown, runShutdownHooks } from './shutdown.ts';
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
 const brotliFast = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } };
 
+/**
+ * Where the bytes came from, on the wire: HIT (cache), MISS (just rendered),
+ * STALE (served past TTL while a refresh runs), REVALIDATED (first request to
+ * see newly revalidated bytes). ROSETACK_CACHE_HEADER=0 removes it.
+ */
+function cacheState(res: http.ServerResponse, state: 'HIT' | 'MISS' | 'STALE' | 'REVALIDATED'): void {
+  if (process.env.ROSETACK_CACHE_HEADER !== '0') res.setHeader('x-rosetack-cache', state);
+}
+
 
 const dist = fileURLToPath(new URL('./', import.meta.url));
 const port = Number(process.env.PORT || 8080);
@@ -363,6 +372,7 @@ async function tryHot(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
   res.statusCode = entry.status ?? 200;
   for (const k in entry.headers) res.setHeader(k, entry.headers[k]);
+  cacheState(res, age > HOT_TTL ? 'STALE' : 'HIT');
   // The memoized headers come from the edge response, which carries the app's own
   // dimensions but never the server's negotiation dimension …
   addVary(res, 'Accept-Encoding');
@@ -557,6 +567,8 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   const ext = path.extname(pathname).toLowerCase();
   if (!TYPES[ext]) return false;
   let entry = fileCache.get(pathname);
+  const hadEntry = entry;
+  const hadMtime = entry?.mtimeMs;
   let st: fs.Stats | null = null;
   let valid = false;
   if (entry) {
@@ -644,6 +656,9 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   // Unreachable - the miss path above just built one - but it pins the type
   // for the whole serve half below without a second cache lookup.
   if (!entry) return false;
+  // Same vocabulary as the render/ISR lanes: a file that was already cached is
+  // a HIT, a replaced one is the first REVALIDATED answer, a cold read a MISS.
+  cacheState(res, !hadEntry ? 'MISS' : hadMtime !== entry.mtimeMs ? 'REVALIDATED' : 'HIT');
   res.statusCode = 200;
   res.setHeader('Content-Type', TYPES[ext]);
   res.setHeader('ETag', entry.etag);
@@ -783,6 +798,8 @@ const server = http.createServer(async (req, res) => {
     const setCookies = response.headers.getSetCookie?.() ?? [];
     response.headers.forEach((v, k) => { if (setCookies.length && k.toLowerCase() === 'set-cookie') return; res.setHeader(k, v); });
     if (setCookies.length) res.setHeader('set-cookie', setCookies);
+    // The bytes below were just rendered by handle(), not read from hotCache.
+    cacheState(res, 'MISS');
     // The bytes below are content-negotiated on Accept-Encoding, so a cache must know the
     // response varies by it.
     addVary(res, 'Accept-Encoding');
