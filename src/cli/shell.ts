@@ -229,6 +229,9 @@ window.addEventListener('popstate', () => __navigate(window.location.pathname, t
 // is cross-origin even though it starts with a slash, and pushState would throw.
 function __plainClick(e, a) {
   if (e.defaultPrevented || e.button !== 0) return false;
+  // A mount container owns navigation inside itself (it swaps the container and
+  // keeps the host URL); a host page that embeds one keeps its own links too.
+  if (a.closest('[data-rosetack]') || document.querySelector('[data-rosetack]')) return false;
   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
   const target = a.getAttribute('target');
   if (target && target !== '_self') return false;

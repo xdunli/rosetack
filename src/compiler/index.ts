@@ -7961,6 +7961,9 @@ function bindEvents(container) {
 async function postForm(body, container, pathname, submitUrl) {
  
   const box = container || document.getElementById('app');
+  // A mount owns its slice of the host page, not the host's URL or history:
+  // the container swaps in place and the address bar stays put.
+  const mounted = box !== document.getElementById('app') && !!(box && box.hasAttribute && box.hasAttribute('data-rosetack'));
   const route = pathname || location.pathname;
   // A form that names an action URL posts THERE, exactly as the browser would
   // without JavaScript: fetch the named document, adopt it, and move the
@@ -7987,7 +7990,7 @@ async function postForm(body, container, pathname, submitUrl) {
   };
   if (document.startViewTransition) document.startViewTransition(paint);
   else paint();
-  if (finalUrl !== location.pathname + location.search) {
+  if (!mounted && finalUrl !== location.pathname + location.search) {
     try { history.pushState(null, '', finalUrl + location.hash); } catch (err) { /* file:// */ }
   }
 }
