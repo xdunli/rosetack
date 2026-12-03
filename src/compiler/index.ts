@@ -7728,6 +7728,9 @@ const __gatedPrefixes = ${JSON.stringify(mwGatedPrefixes)};
 const routes = [
   ${v.routes}
 ];
+// The route table as plain patterns: the devtools seam and the panel read this,
+// and split mode imports it through the bundle's export list.
+export const routePatterns = routes.map((r) => r.pattern);
 
 // === Mode B: lazy route chunks === Split mode's registry entries arrive without a render function: loadChain loads the route's module graph (the page).
 const loadChain = async (loaders) => {
@@ -7904,7 +7907,7 @@ export function prefetch(pathname, source = 'hover') {
 }
 
 export function prefetchStats() {
-  return { cached: prefetchCache.size, pending: prefetchPending, mode: prefetchMode, network: __netOk() };
+  return { cached: prefetchCache.size, pending: prefetchPending, mode: prefetchMode, network: __netOk(), entries: [...prefetchCache.keys()] };
 }
 
 // One delegated listener per event type on the app container: survives DOM swaps and cloned blocks, so handlers never need re-binding.

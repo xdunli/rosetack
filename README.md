@@ -772,10 +772,11 @@ The browser exposes `window.__rosetack`:
 
 ```js
 window.__rosetack.state();
+window.__rosetack.routes();
 window.__rosetack.prefetch();
 ```
 
-`state()` returns current signal state. `prefetch()` returns cache size, pending count, mode, and the network decision. The `devtools/` directory contains the browser panel resources.
+`state()` returns current signal state, `routes()` the patterns this bundle can navigate to, and `prefetch()` the cache size, pending count, mode, network decision, and the cached paths. The `devtools/` directory contains the browser panel resources: it renders all three, read-only, refreshing once a second.
 
 ```bash
 npm run benchmark

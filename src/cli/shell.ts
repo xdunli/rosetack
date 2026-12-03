@@ -324,15 +324,13 @@ document.addEventListener('submit', (e) => {
   }
   postForm(body, undefined, undefined, f.getAttribute('action') || undefined);
 });
-// Dev seam: the live signal graph, readable as JSON. Three callers, one
-// implementation: the dev server's reload bridge snapshots it before a
-// rebuild-triggered reload so the edit lands on the state the developer had,
-// and the devtools extension (devtools/) reads it the same way - the signal
-// graph plus the prefetch counters, which is the whole observable state of a
-// running page. Both are DIRECT references (no wrapper arrow): the names take
-// no arguments, so the call is identical and every document that carries the
-// bundle pays eleven bytes for the pair instead of forty.
-window.__rosetack = { state: serializeState, prefetch: prefetchStats };
+// Dev seam: the live signal graph, the route table and the prefetch counters,
+// readable as JSON. Three callers, one implementation: the dev server's reload
+// bridge snapshots state before a rebuild-triggered reload so the edit lands on
+// the state the developer had, and the devtools extension (devtools/) reads the
+// same seam - the signal graph, the routes this bundle can navigate to, and the
+// prefetch cache, which is the whole observable state of a running page.
+window.__rosetack = { state: serializeState, prefetch: prefetchStats, routes: () => routePatterns };
 // initial=true: DOM is SSR output, resume state + wire markers (zero hydration).
 // If the document was rendered for a DIFFERENT route (a static-file server's
 // SPA fallback serves index.html for unknown paths), adopt nothing - let the
@@ -412,7 +410,7 @@ let EXTERNAL_BOOTSTRAP_CACHE: { v: string; s: string } | null = null;
 function externalBootstrap(): string {
   const v = getClientVersion();
   if (EXTERNAL_BOOTSTRAP_CACHE === null || EXTERNAL_BOOTSTRAP_CACHE.v !== v) {
-    EXTERNAL_BOOTSTRAP_CACHE = { v, s: `\nimport { start, startNotFound, prefetch, postForm, prefetchStats, serializeState } from '${clientSrcUrl()}';\n${bootstrap()}` };
+    EXTERNAL_BOOTSTRAP_CACHE = { v, s: `\nimport { start, startNotFound, prefetch, postForm, prefetchStats, serializeState, routePatterns } from '${clientSrcUrl()}';\n${bootstrap()}` };
   }
   return EXTERNAL_BOOTSTRAP_CACHE.s;
 }
