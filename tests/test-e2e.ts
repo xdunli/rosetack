@@ -334,6 +334,8 @@ assert(!(await (await fetch(BASE + '/api/posts')).json()).posts.some((p: any) =>
 import { $cookies, $sessionCookie } from '../src/runtime/index.js';
 const parsed = $cookies(new Request('http://localhost/', { headers: { cookie: 'session=Ada%20Lovelace; theme=dark; bare' } }));
 assert(parsed.session === 'Ada Lovelace' && parsed.theme === 'dark', '$cookies parses and decodes the Cookie header');
+const malformed = $cookies(new Request('http://localhost/', { headers: { cookie: 'sid=abc%; theme=dark' } }));
+assert(malformed.sid === 'abc%' && malformed.theme === 'dark', 'a malformed percent escape is kept raw and does not hide the other cookies');
 assert(!('bare' in parsed), 'a valueless cookie fragment is ignored, not turned into an undefined entry');
 const set = $sessionCookie('session', 'a b/c');
 assert(set === 'session=a%20b%2Fc; Path=/; Max-Age=604800; SameSite=Lax; HttpOnly', `$sessionCookie defaults are the safe ones: ${set}`);
@@ -636,6 +638,10 @@ assert(JSON.parse(apiMissingBody).error === 'not found', 'the api 404 body names
 const walled = await fetch(BASE + '/admin', { redirect: 'manual' });
 assert(walled.status === 302, `the middleware walls /admin with a 302 (got ${walled.status})`);
 assert(walled.headers.get('location') === '/sign', 'the redirect names its target');
+const slashBounce = await fetch(BASE + '/about/?q=%3Cimg%20src%3Dx%20onerror%3Dalert(1)%3E', { redirect: 'manual' });
+assert(slashBounce.status === 308, 'a trailing-slash URL is canonically redirected');
+const bounceBody = await slashBounce.text();
+assert(!bounceBody.includes('<img src=x') && bounceBody.includes('&lt;img'), 'the redirect body escapes the target instead of injecting its query');
 const allowed = await fetch(BASE + '/admin', { headers: { cookie: 'session=rose' } });
 assert(allowed.status === 200, 'a session passes the wall');
 assert((await allowed.text()).includes('Hello, rose'), 'the gated page greets the session user over real HTTP');

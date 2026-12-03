@@ -48,5 +48,6 @@
   <input class="key-probe" on:keydown={noteKey} placeholder="press a key">
   <p>Last key: {lastKey() || 'none'}</p>
   <div class="win-probe" on:keyup|window={noteWinKey}></div>
+  <div class="dual-probe" on:keyup={noteKey} on:keyup|window={noteWinKey}></div>
   <p>Win key: {winKey() || 'none'}</p>
 </div>

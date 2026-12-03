@@ -1551,8 +1551,10 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
       if (!target) continue;
       let seen = directBound.get(el);
       if (!seen) directBound.set(el, (seen = new Set()));
-      if (seen.has(ev)) continue;
-      seen.add(ev);
+      // The attribute name, not the event name, is the identity: one element can carry
+      // `data-on-keydown` and `data-onw-keydown` (or `data-ond-keydown`) at once.
+      if (seen.has(an)) continue;
+      seen.add(an);
       const spec = el.getAttribute(an)!;
       const listener = (e: Event) => {
         if (!el.hasAttribute(an)) return;
@@ -1567,7 +1569,7 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
       created.push(() => {
         target.removeEventListener(ev, listener);
         const s = directBound.get(el);
-        if (s) s.delete(ev);
+        if (s) s.delete(an);
       });
     }
   }
@@ -2151,9 +2153,17 @@ export function isLocale(lang: string): boolean {
  * preference; everything else serves the default locale's page in place.
  */
 export function bestLocale(header: string | null | undefined): string | null {
-  for (const part of (header || '').split(',')) {
-    const tag = part.split(';')[0].trim().toLowerCase();
-    if (!tag || tag === '*') continue;
+  // Accept-Language is a weighted list: "fr;q=0.1, en-US;q=0.9" asks for English,
+  // and q=0 explicitly refuses a language. The old first-match scan chose French.
+  const prefs = (header || '').split(',').map((part, i) => {
+    const pieces = part.split(';');
+    const tag = pieces[0].trim().toLowerCase();
+    const qPart = pieces.slice(1).find((p) => /^\s*q\s*=/i.test(p));
+    const q = qPart ? Number(qPart.split('=')[1]) : 1;
+    return { tag, i, q: Number.isFinite(q) ? q : 1 };
+  }).filter((p) => p.tag && p.tag !== '*' && p.q > 0)
+    .sort((a, b) => b.q - a.q || a.i - b.i);
+  for (const { tag } of prefs) {
     if (isLocale(tag)) return tag;
     const base = tag.split('-')[0];
     if (isLocale(base)) return base;
@@ -3054,7 +3064,11 @@ export function $cookies(request?: Request): Record<string, string> {
     const eq = part.indexOf('=');
     if (eq < 0) continue;
     const k = part.slice(0, eq).trim();
-    if (k) out[k] = decodeURIComponent(part.slice(eq + 1).trim());
+    if (!k) continue;
+    const rawValue = part.slice(eq + 1).trim();
+    // One stale or truncated percent escape must not 500 the whole request: keep
+    // that value verbatim and still parse the other cookies in the header.
+    try { out[k] = decodeURIComponent(rawValue); } catch { out[k] = rawValue; }
   }
   return out;
 }

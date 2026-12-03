@@ -18,6 +18,11 @@
   let keyedItems = $state([{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }, { id: 'c', label: 'C' }]);
   let keyedPrefix = $state('X');
   function changeKeyedPrefix() { $setState('keyedPrefix', keyedPrefix() === 'X' ? 'Y' : 'X'); }
+  let bubbleLog = $state('');
+  function logBubble(which: string, e: Event) { $setState('bubbleLog', bubbleLog() + which + ':' + (e.currentTarget as HTMLElement).className + '|'); }
+  function bubbleChild(e: Event) { logBubble('c', e); }
+  function bubbleParent(e: Event) { logBubble('p', e); }
+  function bubbleStop(e: Event) { logBubble('s', e); e.stopPropagation(); }
   function shuffle() {
     const xs = keyedItems();
     $setState('keyedItems', [xs[2], xs[0], xs[1]]);
@@ -61,6 +66,11 @@
   </ul>
   <button class="keyed-shuffle" on:click={shuffle}>shuffle</button>
   <button class="keyed-prefix" on:click={changeKeyedPrefix}>prefix</button>
+  <div class="bubble" on:click={bubbleParent}>
+    <span class="bubble-child" on:click={bubbleChild}>child</span>
+    <span class="bubble-stop" on:click={bubbleStop}>stop</span>
+  </div>
+  <p class="bubble-out">{bubbleLog()}</p>
   <select class="selm" multiple bind:value={selm}>
     <option value="x">X</option>
     <option value="y">Y</option>

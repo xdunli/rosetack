@@ -88,6 +88,41 @@ function codeOnly(src: string): string {
   return out;
 }
 
+/** Mask the positions where a name is bound by a parameter, not written. */
+function maskBindings(code: string, name: string): string {
+  const chars = code.split('');
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const blank = (from: number, to: number): void => {
+    for (let i = from; i < to; i++) if (chars[i] !== '\n') chars[i] = ' ';
+  };
+  // `xs.map(total => total + 1)` - a single arrow parameter has no parentheses.
+  for (const m of code.matchAll(new RegExp(`\\b${esc}(?=\\s*=>)`, 'g'))) {
+    blank(m.index, m.index + m[0].length);
+  }
+  // `(total) => ...`, `(xs, total) => ...`, `function f(total = 1)` - a parameter
+  // list shadows the signal of the same name for the whole function body.
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] !== '(') continue;
+    let depth = 0;
+    let close = -1;
+    for (let j = i; j < code.length; j++) {
+      if (code[j] === '(') depth++;
+      else if (code[j] === ')') { depth--; if (depth === 0) { close = j; break; } }
+    }
+    if (close < 0) continue;
+    const after = /^\s*=>/.test(code.slice(close + 1));
+    const before = code.slice(0, i);
+    const params = after || /\bfunction\s*[\w$]*\s*$/.test(before);
+    if (params) {
+      for (const m of code.slice(i + 1, close).matchAll(new RegExp(`\\b${esc}\\b`, 'g'))) {
+        blank(i + 1 + m.index, i + 1 + m.index + m[0].length);
+      }
+    }
+    i = close;
+  }
+  return chars.join('');
+}
+
 /** The first `$derived` name the script writes to, or null. */
 export function derivedWrite(script: string | null): string | null {
   if (!script) return null;
@@ -97,7 +132,7 @@ export function derivedWrite(script: string | null): string | null {
     // keeps the keyword form out; a re-assignment anywhere else is.
     const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`(?<![\\w$.]|\\b(?:let|const|var)\\s{1,4})${esc}(?![\\w$.])\\s*(?:\\+\\+|--|\\+=|-=|\\*=|/=|%=|=(?!=))|(?:\\+\\+|--)(?:\\s{1,4})${esc}(?![\\w$.])`);
-    if (re.test(code)) return name;
+    if (re.test(maskBindings(code, name))) return name;
   }
   return null;
 }

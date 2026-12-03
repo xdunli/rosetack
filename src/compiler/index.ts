@@ -2199,20 +2199,24 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     // instances of the same component shared ONE signal …
     const key = isComponent ? `${scopeKey}:${d.name}` : d.name;
     const kExpr = isComponent ? `__ik(${JSON.stringify(key)})` : JSON.stringify(key);
+    // The script body was callified before these placeholder declarations were spliced
+    // back in. An initializer reading another state is still a bare read here, so it
+    // needs the same pass - `state("b", a + 1)` used to capture the getter itself.
+    const callify = (expr: string): string => callifyStateReads(expr, callifyNames);
     if (d.kind === 'state') {
-      return `const [${d.name}, ${setterNames.get(d.name)!}] = state(${kExpr}, ${d.expr});`;
+      return `const [${d.name}, ${setterNames.get(d.name)!}] = state(${kExpr}, ${callify(d.expr)});`;
     }
     const isFn = d.expr.includes('=>') || d.expr.startsWith('function');
-    const fn = isFn ? d.expr : `() => (${d.expr})`;
+    const fn = isFn ? callify(d.expr) : `() => (${callify(d.expr)})`;
     if (d.kind === 'persist') {
-      return `const [${d.name}, ${setterNames.get(d.name)!}] = persistState(${kExpr}, ${d.expr});`;
+      return `const [${d.name}, ${setterNames.get(d.name)!}] = persistState(${kExpr}, ${callify(d.expr)});`;
     }
     if (d.kind === 'derived') {
-      return `const ${d.name} = () => (${callifyStateReads(d.expr, callifyNames)});`;
+      return `const ${d.name} = () => (${callify(d.expr)});`;
     }
     if (d.kind === 'kv') {
       const mTtl = /^(.*)\s*,\s*(\d+)\s*$/s.exec(d.expr);
-      const fnExpr = mTtl ? mTtl[1] : d.expr;
+      const fnExpr = callify(mTtl ? mTtl[1] : d.expr);
       const ttl = mTtl ? mTtl[2] : '300';
       return `const __seeded_${d.name} = isSeeded(${kExpr});
 const [${d.name}, set${capitalize(d.name)}] = state(${kExpr}, null);
@@ -7815,18 +7819,42 @@ function bindEvents(container) {
   container.__rosetack_bound = true;
   for (const ev of DELEGATED) {
     container.addEventListener(ev, (e) => {
-      const el = e.target.closest('[data-on-' + ev + ']');
-      if (!el || !container.contains(el)) return;
-      const fn = el.getAttribute('data-on-' + ev);
-      // CM-04: currentTarget is the element the LISTENER sits on (#app) under
-      // delegation, so every e.currentTarget.dataset.* read in a handler saw
-      // the app root. Redefine it to the element the handler is BOUND to -
-      // which is what the name promises and what the web page's own
-      // addEventListener would have delivered.
-      Object.defineProperty(e, 'currentTarget', { value: el, configurable: true });
-      if (fn.startsWith('$action:')) return $action(fn.slice(8), e);
-      const h = handlers[fn];
-      if (h) h(e);
+      const bound = '[data-on-' + ev + ']';
+      const inInnerContainer = (el) => {
+        if (el !== container && el.__rosetack_bound) return true;
+        let p = el.parentNode;
+        while (p && p !== container) {
+          if (p.__rosetack_bound) return true;
+          p = p.parentNode;
+        }
+        return false;
+      };
+      // Bubbling reaches every handler on the path, not just the innermost one. A
+      // nested app container owns its own handlers, so skip that subtree here.
+      let node = e.target && e.target.closest ? e.target.closest(bound) : null;
+      let stopped = false;
+      const stop = e.stopPropagation.bind(e);
+      e.stopPropagation = () => { stopped = true; stop(); };
+      try {
+        while (node && container.contains(node) && !inInnerContainer(node)) {
+          const fn = node.getAttribute('data-on-' + ev);
+          if (fn) {
+            Object.defineProperty(e, 'currentTarget', { value: node, configurable: true });
+            if (fn.startsWith('$action:')) {
+              $action(fn.slice(8), e);
+              break;
+            }
+            const h = handlers[fn];
+            if (h) h(e);
+          }
+          if (stopped) break;
+          const parent = node.parentNode;
+          node = parent && parent.closest ? parent.closest(bound) : null;
+        }
+      } finally {
+        delete e.currentTarget;
+        e.stopPropagation = stop;
+      }
     });
   }
 }

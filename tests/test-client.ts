@@ -1648,6 +1648,13 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   probe.dispatchEvent(new (dom.window as any).KeyboardEvent('keydown', { key: 'c', bubbles: true }));
   await tick();
   assert(appEl.textContent!.includes('Last key: c') && appEl.textContent!.includes('Win key: z'), 'F18: element and window bindings are independent');
+  const dual = appEl.querySelector('.dual-probe')! as any;
+  dual.dispatchEvent(new (dom.window as any).KeyboardEvent('keyup', { key: 'q', bubbles: true }));
+  await tick();
+  assert(
+    appEl.textContent!.includes('Last key: q') && appEl.textContent!.includes('Win key: q'),
+    'one element can bind the same event on itself and on window',
+  );
 }
 
 {
@@ -1745,6 +1752,18 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
     'F26: a reused row keeps its reactive bindings after a reorder',
   );
   assert(appEl.querySelectorAll('.keyed-item')[1] === liA, 'F26: changing a signal inside a row does not rebuild the list');
+  (appEl.querySelector('.bubble-child') as HTMLElement).click();
+  await tick();
+  assert(
+    (appEl.querySelector('.bubble-out') as HTMLElement).textContent === 'c:bubble-child|p:bubble|',
+    'a bubbling click reaches the parent handler, and currentTarget is each bound element',
+  );
+  (appEl.querySelector('.bubble-stop') as HTMLElement).click();
+  await tick();
+  assert(
+    (appEl.querySelector('.bubble-out') as HTMLElement).textContent === 'c:bubble-child|p:bubble|s:bubble-stop|',
+    'stopPropagation in a child handler prevents the parent handler',
+  );
   const sel = appEl.querySelector('.selm') as unknown as HTMLSelectElement;
   assert(!!sel && sel.options.length === 2, 'F28: multiple select rendered');
   (sel.options[0] as HTMLOptionElement).selected = true;
@@ -2133,6 +2152,25 @@ function flip(): void { known = true; v = '84'; }
   assert(appEl.innerHTML.includes('About'), 'a free route renders client-side exactly as before');
 
   (globalThis as any).fetch = real;
+}
+
+{
+  const rt = await import('../src/runtime/index.js');
+  rt.setLocales({ en: {}, fr: {} }, 'en');
+  assert(rt.bestLocale('fr;q=0.1, en-US;q=0.9') === 'en', 'Accept-Language quality values pick the preferred locale');
+  assert(rt.bestLocale('fr;q=0, en;q=0.5') === 'en', 'q=0 removes an unacceptable locale');
+  assert(rt.bestLocale('fr;q=0, *') === null, 'a refused locale plus a wildcard expresses no preference');
+  assert(rt.bestLocale('en-US;q=0.8, en;q=0.8') === 'en', 'equal weights keep the header order');
+}
+
+{
+  const { buildServiceWorker } = await import('../src/pwa.js');
+  const opts = { name: 'Test' };
+  const sw = buildServiceWorker(opts, ['/client.js', '/styles.css']);
+  assert(sw.includes("startsWith('rosetack-sw-')"), 'a service worker never deletes caches belonging to another app');
+  assert(sw.includes('no-store|private') && sw.includes('text\\/html'), 'authenticated documents and no-store answers are not cached at runtime');
+  assert(sw.includes('if(mayCache(resp))'), 'only the guarded branch writes to the runtime cache');
+  assert(buildServiceWorker(opts, ['/client.js', '/app.js']) !== sw, 'a new asset list gets a new cache name');
 }
 
 console.log(`\nAll client pipeline checks passed - ${checks} assertions.`);
