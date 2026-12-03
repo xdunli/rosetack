@@ -76,8 +76,12 @@ assert(!packed.some((p) => p.startsWith('templates/')), 'the tarball ships no te
 assert(!packed.some((p) => p.startsWith('devtools/')), 'the tarball ships no browser extension');
 assert(!packed.some((p) => p.startsWith('src/compiler/') || p.startsWith('src/export/')), 'the tarball ships no compiler or exporter source (the bundles carry it)');
 // ...but it does ship exactly the src files the runtime reads.
-for (const rel of ['src/types/rosetack.d.ts', 'src/cli/content.ts', 'src/cli/prod-server.ts', 'src/runtime/lorawan.ts', 'src/hash.ts']) {
+for (const rel of ['src/types/rosetack.d.ts', 'src/cli/content.ts', 'src/cli/prod-server.ts', 'src/cli/limit.ts', 'src/runtime/lorawan.ts', 'src/hash.ts']) {
   assert(has(rel), `the tarball ships ${rel} (the runtime reads it)`);
+}
+const typeEntries = ['rosetack', 'runtime', 'compiler', 'export', 'roseui'];
+for (const name of typeEntries) {
+  assert(has(`src/types/${name}.d.ts`), `the tarball ships the ${name} type declarations`);
 }
 const packedManifest = JSON.parse(fs.readFileSync(path.join(REPO, 'devtools', 'manifest.json'), 'utf8'));
 assert(packedManifest.devtools_page === 'devtools.html' && packedManifest.manifest_version === 3, 'the devtools manifest is a valid MV3 entry');
@@ -97,6 +101,15 @@ fs.writeFileSync(path.join(project, 'src', 'pages', 'index.rose'),
 const install = spawn(npm, ['install', '--no-audit', '--no-fund', '--loglevel', 'error'], { cwd: project, stdio: 'inherit', shell });
 assert(await new Promise((r) => install.on('close', (c) => r(c === 0))), 'npm install of the tarball succeeded');
 assert(fs.existsSync(path.join(project, 'node_modules', 'rosetack', 'dist-cli', 'rosetack.mjs')), 'the package installed its bundles');
+for (const name of typeEntries) {
+  const text = fs.readFileSync(path.join(project, 'node_modules', 'rosetack', 'src', 'types', `${name}.d.ts`), 'utf8');
+  assert(text.trim().length > 0, `the installed ${name}.d.ts is not empty`);
+  if (name !== 'roseui') {
+    assert(/^\/\/\/ <reference /m.test(text), `the installed ${name}.d.ts keeps its triple-slash directives live`);
+  }
+}
+const runtimeTypes = fs.readFileSync(path.join(project, 'node_modules', 'rosetack', 'src', 'types', 'runtime.d.ts'), 'utf8');
+assert(runtimeTypes.includes('/// <reference path="./rosetack.d.ts" />'), 'runtime.d.ts references the ambient declarations the generated code reads');
 
 const shebang = fs.readFileSync(path.join(project, 'node_modules', 'rosetack', 'dist-cli', 'rosetack.mjs'), 'utf8').split('\n')[0];
 assert(shebang === '#!/usr/bin/env node', `the bin bundle starts with a shebang (${JSON.stringify(shebang)})`);
