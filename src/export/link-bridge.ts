@@ -24,6 +24,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const LINK_BRIDGE_FILE = 'rosetack-links.js';
 const LINK_BRIDGE_TAG = `<script src="/${LINK_BRIDGE_FILE}" defer></script>`;
@@ -106,21 +107,5 @@ export async function injectLinkBridge(site: string, policy: ExternalLinkPolicy 
     linkBridgeScript(policy).replace('__POLICY__', policy),
     'utf8',
   );
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(LINK_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${LINK_BRIDGE_TAG}</head>`)
-        : LINK_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, LINK_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, LINK_BRIDGE_TAG));
 }

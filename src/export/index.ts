@@ -42,6 +42,8 @@ import { forgetAppIdentity } from './app-identity.js';
 import { effectBodies, effectDropWarning } from './state-ops.js';
 import { scanRoseFiles, scanComponentFiles, RoseError } from '../compiler/index.js';
 
+type SourceFile = { path: string; text: string };
+
 export type TargetName =
   | MiniProgramTarget
   | 'flutter'
@@ -210,18 +212,11 @@ const EFFECTLESS: Partial<Record<TargetName, string>> = {
  * is exactly why this is named, per file, with the flag that fixes it. A project
  * that makes no such call gets no warning.
  */
-async function auditMissingApiBase(target: TargetName, projectRoot: string, apiBase: string | undefined, warnings: string[]): Promise<void> {
+async function auditMissingApiBase(target: TargetName, projectRoot: string, apiBase: string | undefined, warnings: string[], sourceFiles: SourceFile[]): Promise<void> {
   if (apiBase) return;
-  const files = [...(await scanRoseFiles(projectRoot)), ...(await scanComponentFiles(projectRoot))];
   let calls = 0;
   const named: string[] = [];
-  for (const file of files) {
-    let src = '';
-    try {
-      src = await fs.promises.readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
+  for (const { path: file, text: src } of sourceFiles) {
     const n = (src.match(/\$data\s*\(|\$action\s*\(|fetch\(\s*['"`]\/api\//g) ?? []).length;
     if (!n) continue;
     calls += n;
@@ -244,19 +239,13 @@ const NUMBER_SPELLINGS: Partial<Record<TargetName, Array<[RegExp, string]>>> = {
   cpp: [[/\.toFixed\s*\(/, '.toFixed()'], [/\bparseInt\s*\(/, 'parseInt()']],
 };
 
-async function auditNumberSpellings(target: TargetName, projectRoot: string, warnings: string[]): Promise<void> {
+async function auditNumberSpellings(target: TargetName, projectRoot: string, warnings: string[], sourceFiles: SourceFile[]): Promise<void> {
   const spellings = NUMBER_SPELLINGS[target];
   if (!spellings) return;
-  for (const file of [...(await scanRoseFiles(projectRoot)), ...(await scanComponentFiles(projectRoot))]) {
+  for (const { path: file, text: src } of sourceFiles) {
     // API routes and the middleware never render in an app; warning about a
     // server-only file would bury the warning that matters.
     if (/[\\/]pages[\\/]api[\\/]/.test(file) || /[\\/]_middleware\.rose$/.test(file)) continue;
-    let src = '';
-    try {
-      src = await fs.promises.readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
     const hits = spellings.filter(([re]) => re.test(src)).map(([, name]) => name);
     if (!hits.length) continue;
     warnings.push(`${target}: ${path.relative(projectRoot, file).replace(/\\/g, '/')} uses ${hits.join(', ')} - this target has no faithful spelling, so the exported page may not compile; compute the value in the script instead`);
@@ -277,17 +266,11 @@ const DROPPED_ELEMENTS: Partial<Record<TargetName, Array<[RegExp, string]>>> = {
   cpp: [[/<canvas[\s>]/i, '<canvas> (dropped)'], [/<iframe[\s>]/i, '<iframe> (dropped)']],
 };
 
-async function auditDroppedElements(target: TargetName, projectRoot: string, warnings: string[]): Promise<void> {
+async function auditDroppedElements(target: TargetName, projectRoot: string, warnings: string[], sourceFiles: SourceFile[]): Promise<void> {
   const patterns = DROPPED_ELEMENTS[target];
   if (!patterns) return;
-  for (const file of [...(await scanRoseFiles(projectRoot)), ...(await scanComponentFiles(projectRoot))]) {
+  for (const { path: file, text: src } of sourceFiles) {
     if (/[\\/]pages[\/]api[\/]/.test(file) || /[\\/]_middleware\.rose$/.test(file)) continue;
-    let src = '';
-    try {
-      src = await fs.promises.readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
     const hits = patterns.filter(([re]) => re.test(src)).map(([, name]) => name);
     if (!hits.length) continue;
     warnings.push(`${target}: ${path.relative(projectRoot, file).replace(/\\/g, '/')} uses ${hits.join(', ')} - this target cannot render it as the web does; draw it natively or keep that route on the web build`);
@@ -301,14 +284,12 @@ async function auditDroppedElements(target: TargetName, projectRoot: string, war
  * enter/leave hook to hang the animation on - so there the loss is named, once
  * per file, instead of the element silently appearing un-animated.
  */
-async function auditDroppedTransitions(target: TargetName, projectRoot: string, warnings: string[]): Promise<void> {
+async function auditDroppedTransitions(target: TargetName, projectRoot: string, warnings: string[], sourceFiles: SourceFile[]): Promise<void> {
   const info = TARGETS[target];
   if (!info || info.family === 'mini-program') return;
   const label = info.family === 'native' || info.family === 'desktop' ? target : null;
   if (!label) return;
-  for (const file of await scanRoseFiles(projectRoot)) {
-    let src = '';
-    try { src = await fs.promises.readFile(file, 'utf8'); } catch { continue; }
+  for (const { path: file, text: src } of sourceFiles) {
     const names = new Set<string>();
     for (const m of src.matchAll(/\s(?:transition|animate|in|out):([\w-]+)/g)) names.add(`${m[1]}:`);
     if (!names.size) continue;
@@ -316,19 +297,12 @@ async function auditDroppedTransitions(target: TargetName, projectRoot: string, 
   }
 }
 
-async function auditDroppedEffects(target: TargetName, projectRoot: string, warnings: string[]): Promise<void> {
+async function auditDroppedEffects(target: TargetName, projectRoot: string, warnings: string[], sourceFiles: SourceFile[]): Promise<void> {
   const label = EFFECTLESS[target];
   if (!label) return;
   // A page's effects replay inside its build pass, but a component is inlined into its
   // parent's tree and its own script never runs …
-  const files = await scanComponentFiles(projectRoot);
-  for (const file of files) {
-    let src = '';
-    try {
-      src = await fs.promises.readFile(file, 'utf8');
-    } catch {
-      continue;
-    }
+  for (const { path: file, text: src } of sourceFiles) {
     let count = 0;
     for (const m of src.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)) count += effectBodies(m[1] ?? '').length;
     if (!count) continue;
@@ -343,13 +317,11 @@ async function auditDroppedEffects(target: TargetName, projectRoot: string, warn
  * it is a theme sheet next to the assets - and before this it had no way into
  * an export at all (CF).
  */
-async function discoverGlobalCss(root: string): Promise<string> {
-  let src = '';
-  try {
-    src = await fs.promises.readFile(path.join(root, 'src', 'pages', '_layout.rose'), 'utf8');
-  } catch {
-    return '';
-  }
+async function discoverGlobalCss(root: string, sourceFiles: SourceFile[]): Promise<string> {
+  const layoutPath = path.join(root, 'src', 'pages', '_layout.rose');
+  const entry = sourceFiles.find((f) => f.path === layoutPath);
+  if (!entry) return '';
+  const src = entry.text;
   const sheets: string[] = [];
   for (const tag of src.match(/<link\b[^>]*>/gi) ?? []) {
     if (!/rel\s*=\s*["']?stylesheet/i.test(tag)) continue;
@@ -517,23 +489,38 @@ async function exportInner(target: TargetName, projectRoot: string, opts: Export
   }
   // A missing project root or a root with no pages produces a broken export: the tree
   // "succeeds" with zero pages, and the user gets a useless app with no explanation.
-  const roseFiles = await scanRoseFiles(projectRoot);
+  // Scan and read the source tree once; every audit below reuses these bytes
+  // instead of re-walking and re-reading the same files.
+  const [roseFiles, compFiles] = await Promise.all([
+    scanRoseFiles(projectRoot),
+    scanComponentFiles(projectRoot),
+  ]);
   if (roseFiles.length === 0) {
     throw new RoseError('E-EXPORT-EMPTY', `no .rose pages found under ${path.join(projectRoot, 'src', 'pages')}`, {
       hint: 'run from a project root (a directory with src/pages/), or create one: rosetack new <name>',
     });
   }
+  const readSource = async (file: string): Promise<SourceFile> => {
+    let text = '';
+    try { text = await fs.promises.readFile(file, 'utf8'); } catch { /* unreadable: no audit can match it */ }
+    return { path: file, text };
+  };
+  const [roseSources, compSources] = await Promise.all([
+    Promise.all(roseFiles.map(readSource)),
+    Promise.all(compFiles.map(readSource)),
+  ]);
+  const sourceFiles: SourceFile[] = [...roseSources, ...compSources];
   // Refuse to write into a directory that is not ours. An export replaces the target's
   // whole tree, so pointing --out at an existing folder …
   const outDir = path.join(outRoot, info.dir);
   if (opts.clean === true) await fs.promises.rm(outDir, { recursive: true, force: true });
   await guardTargetDir(outDir, target, opts.force === true || opts.clean === true);
-  const globalCss = opts.globalCss ?? (await discoverGlobalCss(projectRoot));
-  await auditDroppedEffects(target, projectRoot, warnings);
-  await auditDroppedTransitions(target, projectRoot, warnings);
-  await auditNumberSpellings(target, projectRoot, warnings);
-  await auditDroppedElements(target, projectRoot, warnings);
-  await auditMissingApiBase(target, projectRoot, opts.apiBase, warnings);
+  const globalCss = opts.globalCss ?? (await discoverGlobalCss(projectRoot, sourceFiles));
+  await auditDroppedEffects(target, projectRoot, warnings, compSources);
+  await auditDroppedTransitions(target, projectRoot, warnings, roseSources);
+  await auditNumberSpellings(target, projectRoot, warnings, sourceFiles);
+  await auditDroppedElements(target, projectRoot, warnings, sourceFiles);
+  await auditMissingApiBase(target, projectRoot, opts.apiBase, warnings, sourceFiles);
   if (info.family === 'mini-program') {
 
     const result = await emitMiniProgram({

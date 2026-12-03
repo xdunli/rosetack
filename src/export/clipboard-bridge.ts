@@ -19,6 +19,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const CLIPBOARD_BRIDGE_FILE = 'rosetack-clipboard.js';
 const CLIPBOARD_BRIDGE_TAG = `<script src="/${CLIPBOARD_BRIDGE_FILE}" defer></script>`;
@@ -67,22 +68,5 @@ function clipboardBridgeScript(seconds: number): string {
 export async function injectClipboardBridge(site: string, seconds: number): Promise<number> {
   await fs.promises.mkdir(site, { recursive: true });
   await fs.promises.writeFile(path.join(site, CLIPBOARD_BRIDGE_FILE), clipboardBridgeScript(seconds), 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(CLIPBOARD_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${CLIPBOARD_BRIDGE_TAG}</head>`)
-        : CLIPBOARD_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, CLIPBOARD_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, CLIPBOARD_BRIDGE_TAG));
 }

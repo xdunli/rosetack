@@ -27,6 +27,7 @@ import { scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { RoseError } from '../compiler/errors.js';
 import { appBuildNumber, appIdentity, appLinksFiles, shellMessage } from './app-identity.js';
 import { writeDeployScaffold } from './deploy-scaffold.js';
+import { beginHtmlBatch, endHtmlBatch } from './html-walk.js';
 import { keepOnlyExcept } from './fs-util.js';
 import { injectBackBridge } from './back-bridge.js';
 import { injectErrorBridge } from './error-bridge.js';
@@ -108,6 +109,7 @@ export async function emitIonic(opts: EmitIonicOptions): Promise<{ pages: string
     // warning scrolls away, a hard failure does not.
     throw new RoseError('E-SHELL-EMPTY-WWW', 'ionic: the project has no built dist/index.html - the export would be an empty, white-screen shell (run `rosetack build` first, or export with --build, or pass --force to export the empty shell anyway)', { file: 'dist/index.html' });
   }
+  await beginHtmlBatch(site); // read every document once; injectors mutate in memory
   await injectBackBridge(site, { exitNote: shellMessage(app, 'exitNote') });
   // The error collector: a WebView app has no server log, so an uncaught
   // exception would only be visible with a debugger attached.
@@ -173,6 +175,7 @@ export async function emitIonic(opts: EmitIonicOptions): Promise<{ pages: string
   // The signed www overlay: verify the bundle, then
   // atomically swap the cached documents. Assets stay read-only.
   if (shellNative.includes('hot-update')) await injectHotUpdateBridge(site, app.name);
+  await endHtmlBatch(site); // flush the in-memory HTML once, before disk readers
   await writeNativeBridge(site, shellNative, app.allowedOrigins ?? [], { id: app.id, name: app.name, version: app.version, build: appBuildNumber(app.version) });
   for (const gap of shellNative.filter((c) => !SHELL_BRIDGE_CAPABILITIES.has(c))) {
     opts.warnings.push(`ionic: useNative('${gap}') has no shell bridge branch - the WebView answers the contract's null at runtime`);

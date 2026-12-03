@@ -22,6 +22,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const SECURE_STORE_FILE = 'rosetack-secure-store.js';
 const SECURE_STORE_TAG = `<script src="/${SECURE_STORE_FILE}" defer></script>`;
@@ -161,22 +162,5 @@ function secureStoreScript(): string {
 export async function injectSecureStoreBridge(site: string): Promise<number> {
   await fs.promises.mkdir(site, { recursive: true });
   await fs.promises.writeFile(path.join(site, SECURE_STORE_FILE), secureStoreScript(), 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(SECURE_STORE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${SECURE_STORE_TAG}</head>`)
-        : SECURE_STORE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, SECURE_STORE_FILE, (html) => insertBeforeHeadClose(html, SECURE_STORE_TAG));
 }

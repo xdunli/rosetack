@@ -23,6 +23,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertAfterHeadOpen } from './html-walk.js';
 
 export const PERF_BASELINE_FILE = 'rosetack-perf-baseline.json';
 /** The framework's first-frame budget on a cold shell launch (ms). This is
@@ -80,25 +81,5 @@ export async function readPerfBaseline(outDir: string): Promise<PerfBaselineRepo
  *  site. Idempotent (a re-export that kept the site is left alone). Returns
  *  the number of documents instrumented. */
 export async function injectPerfBridge(site: string): Promise<number> {
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      // Build state / vendored deps are not the staged site: never touch
-      // their html (and never pay for walking a multi-GB cargo target).
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes('__rosetackPerfStart')) continue;
-      // As early as possible: right after <head>, before any other asset.
-      const next = /<head[^>]*>/i.test(html)
-        ? html.replace(/<head[^>]*>/i, (m) => `${m}${PERF_BRIDGE_TAG}`)
-        : PERF_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, '__rosetackPerfStart', (html) => insertAfterHeadOpen(html, PERF_BRIDGE_TAG));
 }

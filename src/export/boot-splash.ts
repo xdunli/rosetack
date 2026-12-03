@@ -11,8 +11,7 @@
  * app's first letter on a rounded tile.
  */
 
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose, insertAfterBodyOpen } from './html-walk.js';
 
 export const BOOT_SPLASH_MARKER = 'rosetack-boot-splash';
 
@@ -44,22 +43,9 @@ export async function injectBootSplash(site: string, opts: { logo?: string; lett
   const letter = (opts.letter ?? 'D').slice(0, 1).toUpperCase();
   const style = `<style>${splashCss()}</style>`;
   const plate = splashHtml(letter, opts.logo) + splashScript();
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules' || entry.name === '.git' || entry.name === 'dist')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(BOOT_SPLASH_MARKER)) continue;
-      // style in <head> (paints with first byte of body), plate right after <body>.
-      let next = /<\/head>/i.test(html) ? html.replace(/<\/head>/i, `${style}</head>`) : style + html;
-      next = /<body[^>]*>/i.test(next) ? next.replace(/<body[^>]*>/i, (m) => `${m}${plate}`) : plate + next;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  // style in <head> (paints with first byte of body), plate right after <body>.
+  return injectBridgeHtml(site, BOOT_SPLASH_MARKER, (html) => {
+    const withStyle = insertBeforeHeadClose(html, style);
+    return insertAfterBodyOpen(withStyle, plate);
+  });
 }

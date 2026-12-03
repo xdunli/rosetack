@@ -20,6 +20,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const STORAGE_BRIDGE_FILE = 'rosetack-storage.js';
 const STORAGE_BRIDGE_TAG = `<script src="/${STORAGE_BRIDGE_FILE}" defer></script>`;
@@ -174,22 +175,5 @@ function storageBridgeScript(): string {
 export async function injectStorageBridge(site: string): Promise<number> {
   await fs.promises.mkdir(site, { recursive: true });
   await fs.promises.writeFile(path.join(site, STORAGE_BRIDGE_FILE), storageBridgeScript(), 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(STORAGE_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${STORAGE_BRIDGE_TAG}</head>`)
-        : STORAGE_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, STORAGE_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, STORAGE_BRIDGE_TAG));
 }

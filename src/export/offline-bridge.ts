@@ -28,6 +28,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const OFFLINE_SW_FILE = 'rosetack-sw.js';
 export const OFFLINE_REGISTRAR_FILE = 'rosetack-offline.js';
@@ -114,22 +115,5 @@ export async function injectOfflineBridge(site: string, scope = '/'): Promise<nu
   await fs.promises.mkdir(site, { recursive: true });
   await fs.promises.writeFile(path.join(site, OFFLINE_SW_FILE), offlineWorkerScript(), 'utf8');
   await fs.promises.writeFile(path.join(site, OFFLINE_REGISTRAR_FILE), offlineRegistrarScript(scope), 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(OFFLINE_REGISTRAR_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${OFFLINE_TAG}</head>`)
-        : OFFLINE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, OFFLINE_REGISTRAR_FILE, (html) => insertBeforeHeadClose(html, OFFLINE_TAG));
 }

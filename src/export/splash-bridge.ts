@@ -18,6 +18,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const SPLASH_BRIDGE_FILE = 'rosetack-splash.js';
 const SPLASH_BRIDGE_TAG = `<script src="/${SPLASH_BRIDGE_FILE}" defer></script>`;
@@ -54,22 +55,5 @@ function splashBridgeScript(): string {
 export async function injectSplashBridge(site: string): Promise<number> {
   await fs.promises.mkdir(site, { recursive: true });
   await fs.promises.writeFile(path.join(site, SPLASH_BRIDGE_FILE), splashBridgeScript(), 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(SPLASH_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${SPLASH_BRIDGE_TAG}</head>`)
-        : SPLASH_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, SPLASH_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, SPLASH_BRIDGE_TAG));
 }

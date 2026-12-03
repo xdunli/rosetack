@@ -28,6 +28,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose, readHtmlDocuments } from './html-walk.js';
 
 export const UPLOAD_BRIDGE_FILE = 'rosetack-upload.js';
 export const UPLOAD_DOC_FILE = 'ROSETACK-UPLOAD.md';
@@ -192,36 +193,13 @@ export function htmlHasFileInput(html: string): boolean {
  *  or 0 when no page carries a file input. */
 export async function injectUploadBridge(site: string, appName: string): Promise<number> {
   await fs.promises.mkdir(site, { recursive: true });
+  // One scan of the documents decides whether the bridge ships at all.
   let needed = false;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      if (htmlHasFileInput(await fs.promises.readFile(p, 'utf8'))) needed = true;
-    }
-  };
-  await walk(site);
+  for (const html of (await readHtmlDocuments(site)).values()) {
+    if (htmlHasFileInput(html)) { needed = true; break; }
+  }
   if (!needed) return 0;
   await fs.promises.writeFile(path.join(site, UPLOAD_BRIDGE_FILE), uploadBridgeScript(), 'utf8');
   await fs.promises.writeFile(path.join(site, UPLOAD_DOC_FILE), renderUploadMarkdown(appName), 'utf8');
-  let tagged = 0;
-  const tag = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await tag(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(UPLOAD_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${UPLOAD_BRIDGE_TAG}</head>`)
-        : UPLOAD_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await tag(site);
-  return tagged;
+  return injectBridgeHtml(site, UPLOAD_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, UPLOAD_BRIDGE_TAG));
 }

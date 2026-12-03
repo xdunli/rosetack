@@ -21,6 +21,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const RESUME_BRIDGE_FILE = 'rosetack-resume.js';
 const RESUME_BRIDGE_TAG = `<script src="/${RESUME_BRIDGE_FILE}" defer></script>`;
@@ -113,22 +114,5 @@ function resumeBridgeScript(): string {
 export async function injectResumeBridge(site: string): Promise<number> {
   await fs.promises.mkdir(site, { recursive: true });
   await fs.promises.writeFile(path.join(site, RESUME_BRIDGE_FILE), resumeBridgeScript(), 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(RESUME_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${RESUME_BRIDGE_TAG}</head>`)
-        : RESUME_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, RESUME_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, RESUME_BRIDGE_TAG));
 }

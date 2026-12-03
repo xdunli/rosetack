@@ -22,6 +22,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const SELECTION_BRIDGE_FILE = 'rosetack-selection.js';
 const SELECTION_BRIDGE_TAG = `<script src="/${SELECTION_BRIDGE_FILE}" defer></script>`;
@@ -130,22 +131,5 @@ function selectionBridgeScript(): string {
 export async function injectSelectionBridge(site: string): Promise<number> {
   await fs.promises.mkdir(site, { recursive: true });
   await fs.promises.writeFile(path.join(site, SELECTION_BRIDGE_FILE), selectionBridgeScript(), 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(SELECTION_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${SELECTION_BRIDGE_TAG}</head>`)
-        : SELECTION_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, SELECTION_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, SELECTION_BRIDGE_TAG));
 }

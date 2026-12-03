@@ -20,6 +20,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 
 export const DEBUG_PROXY_FILE = 'rosetack-debug-proxy.js';
 export const DEBUG_PROXY_CONFIG = 'debug-proxy.json';
@@ -89,22 +90,5 @@ export async function injectDebugProxyBridge(site: string, config: DebugProxyCon
     }, null, 2) + '\n',
     'utf8',
   );
-  let tagged = 0;
-  const walk = async (dir: string): Promise<void> => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && (entry.name === 'target' || entry.name === 'node_modules')) continue;
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(DEBUG_PROXY_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', `${DEBUG_PROXY_TAG}</head>`)
-        : DEBUG_PROXY_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, DEBUG_PROXY_FILE, (html) => insertBeforeHeadClose(html, DEBUG_PROXY_TAG));
 }

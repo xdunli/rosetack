@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { injectBridgeHtml, insertBeforeHeadClose } from './html-walk.js';
 import { appIdentity } from './app-identity.js';
 
 export const THEME_BRIDGE_FILE = 'rosetack-theme.js';
@@ -28,21 +29,5 @@ export async function injectThemeBridge(site: string, projectRoot: string): Prom
     '})();',
   ].join('\n');
   await fs.promises.writeFile(path.join(site, THEME_BRIDGE_FILE), script, 'utf8');
-  let tagged = 0;
-  const walk = async (dir: string) => {
-    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
-      const p = path.join(dir, entry.name);
-      if (entry.isDirectory()) { await walk(p); continue; }
-      if (!entry.name.endsWith('.html')) continue;
-      const html = await fs.promises.readFile(p, 'utf8');
-      if (html.includes(THEME_BRIDGE_FILE)) continue;
-      const next = html.includes('</head>')
-        ? html.replace('</head>', THEME_BRIDGE_TAG + '</head>')
-        : THEME_BRIDGE_TAG + html;
-      await fs.promises.writeFile(p, next, 'utf8');
-      tagged++;
-    }
-  };
-  await walk(site);
-  return tagged;
+  return injectBridgeHtml(site, THEME_BRIDGE_FILE, (html) => insertBeforeHeadClose(html, THEME_BRIDGE_TAG));
 }
