@@ -35,7 +35,7 @@
  * becomes:
  *   import { createEdgeHandler } from 'rosetack/edge';
  */
-import { createEdgeHandler } from '../src/cli/edge.ts';
+import { cspTailFromHeaders, createEdgeHandler } from '../src/cli/edge.ts';
 import * as server from '../dist/server.js';
 
 let handle: ((request: Request) => Promise<Response>) | null = null;
@@ -43,16 +43,20 @@ let handle: ((request: Request) => Promise<Response>) | null = null;
 export const onRequest = async (context: { request: Request }): Promise<Response> => {
   if (!handle) {
     const base = new URL(context.request.url);
-    const [client, styles, broken] = await Promise.all([
+    const [client, styles, broken, baked] = await Promise.all([
       fetch(new URL('/client.js', base)).then((r) => r.text()),
       fetch(new URL('/styles.css', base)).then((r) => (r.ok ? r.text() : '')),
       fetch(new URL('/broken.json', base)).then((r) => (r.ok ? r.json() : [])),
+      // The build's CSP extensions (csp.connectSrc, csp.imgSrc, ...) live here.
+      // workerd cannot read that file, so fetch it with the other static assets.
+      fetch(new URL('/headers.json', base)).then((r) => (r.ok ? r.json() : {})),
     ]);
     handle = await createEdgeHandler('./dist', {
       server,
       client,
       styles,
       broken: broken as string[],
+      cspTail: cspTailFromHeaders(baked),
     });
   }
   return handle(context.request);

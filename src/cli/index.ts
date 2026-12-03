@@ -195,7 +195,8 @@ async function sendPage(req: any, res: any, ssrModule: any, hookCtx: any, page: 
   let status = page.status ?? 200;
   // The control-flow pair: a page (or one of its actions) called redirect() - the render threw the signal and the server bundle turned.
   if (page.redirect) {
-    const body = `<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${page.redirect}">${page.redirect}</a>.</p>`;
+    const target = escapeHtml(page.redirect);
+    const body = `<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${target}">${target}</a>.</p>`;
     let headers: Record<string, any> = pageHeaders(ssrModule, routePath, '');
     if (hookCtx) {
       const out = await ssrModule.runResponseHooks(hookCtx, new Response(body, {
@@ -1207,10 +1208,11 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
       try { search = new URL(req.url || '/', 'http://localhost').search; } catch {  }
       
       const to = canonical + search;
+      const safe = escapeHtml(to);
       res.statusCode = 308;
       res.setHeader('Location', to);
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.end(`<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${to}">${to}</a>.</p>`);
+      res.end(`<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${safe}">${safe}</a>.</p>`);
       return;
     }
     // Everything below needs the server module (API dispatch, POST actions, SSR)
@@ -1648,7 +1650,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
 
 /** HTML-escape for the dev error overlay (F10). */
 function escapeHtml(v: unknown): string {
-  return String(v ?? '').replace(/[<>&"]/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[ch] as string));
+  return String(v ?? '').replace(/[<>&"']/g, (ch) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&#39;' }[ch] as string));
 }
 
 /** Strip the query string: routing matches the pathname, handlers read the full URL. */

@@ -493,6 +493,35 @@ function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): 
   return true;
 }
 
+// The Go binary and the edge adapter both apply the build's baked headers to
+// documents. The Node production server used to serve the same bytes with only
+// Content-Type/ETag/Cache-Control, so a route's CSP silently disappeared here.
+const bakedHeaders: {
+  default?: Record<string, string>;
+  routes?: Array<{ pattern: string; headers: Record<string, string> }>;
+} = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(dist, 'headers.json'), 'utf8')); }
+  catch { return {}; }
+})();
+const bakedHeaderCache = new Map<string, Record<string, string>>();
+const bakedPatternMatches = (pattern: string, pathname: string): boolean => {
+  const p = pattern.split('/');
+  const q = pathname.split('/');
+  return p.length === q.length && p.every((part, i) => part.startsWith(':') || part === q[i]);
+};
+function bakedHeadersFor(pathname: string): Record<string, string> {
+  const hit = bakedHeaderCache.get(pathname);
+  if (hit) return hit;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(bakedHeaders.default ?? {})) out[k.toLowerCase()] = String(v);
+  for (const r of bakedHeaders.routes ?? []) {
+    if (!bakedPatternMatches(r.pattern, pathname)) continue;
+    for (const [k, v] of Object.entries(r.headers ?? {})) out[k.toLowerCase()] = String(v);
+  }
+  bakedHeaderCache.set(pathname, out);
+  return out;
+}
+
 function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string | null, rawUrl: string): boolean {
   if (pathname === null) return false;
   if (pathname.includes('\0') || pathname.includes('..')) return false;
@@ -591,6 +620,9 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   res.setHeader('ETag', entry.etag);
   addVary(res, 'Accept-Encoding');
   const isEntryDoc = pathname === '/' || pathname.endsWith('/') || TYPES[ext].startsWith('text/html');
+  if (isEntryDoc) {
+    for (const [k, v] of Object.entries(bakedHeadersFor(pathname))) res.setHeader(k, v);
+  }
   const immutableAsset =
     pathname.startsWith('/chunks/') ||
     (pathname.startsWith('/public/') && rawUrl.includes('?v='));

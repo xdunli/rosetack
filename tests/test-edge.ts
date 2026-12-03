@@ -12,7 +12,7 @@ import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { createEdgeHandler } from '../src/cli/edge.js';
+import { createEdgeHandler, cspTailFromHeaders } from '../src/cli/edge.js';
 
 let checks = 0;
 const assert = (cond: boolean, msg: string) => {
@@ -36,6 +36,10 @@ execFileSync(process.execPath, ['--import', tsxLoader, cli, 'build', join(repo, 
 });
 
 const handle = await createEdgeHandler(join(scratch, 'dist'));
+assert(
+  cspTailFromHeaders({ default: { 'Content-Security-Policy': "script-src 'self'; connect-src 'self' https://api.local" } }) === "connect-src 'self' https://api.local",
+  'the baked CSP tail is extracted case-insensitively for filesystem-less runtimes',
+);
 
 const res = await handle(new Request('http://localhost/'));
 assert(res.status === 200, 'GET / -> 200');

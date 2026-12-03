@@ -130,9 +130,16 @@ function canonicalTarget(target: string): string {
   return p.replace(/\/+$/, '') || '/';
 }
 
+export function cspTailFromHeaders(baked: unknown): string {
+  const defaults = (baked as { default?: Record<string, string> } | null)?.default ?? {};
+  const csp = Object.entries(defaults).find(([k]) => k.toLowerCase() === 'content-security-policy')?.[1] ?? '';
+  const semi = csp.indexOf(';');
+  return semi > 0 ? csp.slice(semi + 1).trim() : '';
+}
+
 export async function createEdgeHandler(
   outDir: string,
-  preloaded?: { server?: ServerModule; client?: string; styles?: string; broken?: string[] },
+  preloaded?: { server?: ServerModule; client?: string; styles?: string; broken?: string[]; cspTail?: string },
 ): Promise<(request: Request) => Promise<Response>> {
   const mod: ServerModule = preloaded?.server ?? await import(pathToFileURL(join(outDir, 'server.js')).href);
   let client: string | null = null;
@@ -178,13 +185,10 @@ export async function createEdgeHandler(
   // csp.imgSrc) into dist/headers.json's default policy - computed in the build process …
   let cspTailFromBuild = '';
   if (preloaded && 'cspTail' in preloaded) {
-    cspTailFromBuild = (preloaded as { cspTail?: string }).cspTail ?? '';
+    cspTailFromBuild = preloaded.cspTail ?? '';
   } else {
     try {
-      const baked = JSON.parse(await (await import('fs/promises')).readFile(join(outDir, 'headers.json'), 'utf-8')) as { default?: Record<string, string> };
-      const csp = Object.entries(baked.default ?? {}).find(([k]) => k.toLowerCase() === 'content-security-policy')?.[1] ?? '';
-      const semi = csp.indexOf(';');
-      if (semi > 0) cspTailFromBuild = csp.slice(semi + 1).trim();
+      cspTailFromBuild = cspTailFromHeaders(JSON.parse(await (await import('fs/promises')).readFile(join(outDir, 'headers.json'), 'utf-8')));
     } catch {
       cspTailFromBuild = '';
     }

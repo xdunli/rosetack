@@ -87,9 +87,9 @@ jobs:
           node-version: 22
           cache: 'npm'
       - uses: actions/setup-go@v5
-        if: ${{ hashFiles('main.go') != '' }}
+        if: ${{ hashFiles('go.mod') != '' }}
         with:
-          go-version: '1.22'
+          go-version-file: go.mod
           cache: false
       - name: Install dependencies
         run: npm install --no-audit --no-fund

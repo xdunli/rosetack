@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { fnv1a32 } from './hash.js';
 
 export interface PwaOptions {
   name: string;
@@ -31,16 +32,21 @@ export function buildManifest(opts: PwaOptions): string {
 }
 
 export function buildServiceWorker(opts: PwaOptions, precache: string[]): string {
-  const cache = 'rosetack-sw-v1';
+  // The asset list changes with every build, so the cache name must too: a stale
+  // cache would keep old hashed bundles alive after the document already moved on.
+  const cache = 'rosetack-sw-' + fnv1a32(precache.join('\n'));
   const list = JSON.stringify(
     [...new Set(['/', ...precache, opts.offlineFallback].filter(Boolean) as string[])],
   );
   return `const CACHE='${cache}';const PRECACHE=${list};
 self.addEventListener('install',e=>{e.waitUntil(caches.open(CACHE).then(c=>c.addAll(PRECACHE)).then(()=>self.skipWaiting()));});
-self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});
+self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k.startsWith('rosetack-sw-')&&k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));});
 self.addEventListener('fetch',e=>{const r=e.request;if(r.method!=='GET')return;const u=new URL(r.url);if(u.origin!==location.origin)return;
 if(PRECACHE.includes(u.pathname)){e.respondWith(caches.match(r).then(c=>c||fetch(r).then(resp=>{const cp=resp.clone();e.waitUntil(caches.open(CACHE).then(c=>c.put(r,cp)));return resp;})));return;}
-e.respondWith(fetch(r).then(resp=>{const cp=resp.clone();e.waitUntil(caches.open(CACHE).then(c=>c.put(r,cp)));return resp;}).catch(()=>caches.match(r).then(c=>c||caches.match(${JSON.stringify(opts.offlineFallback ?? '/')}))));});`;
+// A document or API answer can carry one user's data. Services see a shared URL
+// cache, so only immutable-looking static assets are stored at runtime.
+const mayCache=resp=>resp.ok&&resp.type==='basic'&&!/no-store|private/.test(resp.headers.get('cache-control')||'')&&!/text\\/html|application\\/json/.test(resp.headers.get('content-type')||'');
+e.respondWith(fetch(r).then(resp=>{if(mayCache(resp)){const cp=resp.clone();e.waitUntil(caches.open(CACHE).then(c=>c.put(r,cp)));}return resp;}).catch(()=>caches.match(r).then(c=>c||caches.match(${JSON.stringify(opts.offlineFallback ?? '/')}))));});`;
 }
 
 function collectAssets(outDir: string, extra?: string[]): string[] {

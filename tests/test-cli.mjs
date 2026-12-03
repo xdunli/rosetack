@@ -1688,6 +1688,7 @@ assert(edgeSrc.includes('renderPageCached(pathname, cookieHeader, qs, dims)'), '
 const prodSrc = fs.readFileSync(path.join(REPO, 'src/cli/prod-server.ts'), 'utf8');
 assert(prodSrc.includes('headers[names[i]!] = dims[i + 1]!;'), 'the warm render replays the declared headers the entry it fills is keyed by');
 assert(/if \(d === 'accept-language' \|\| carried\.includes\(d\)\) continue;/.test(prodSrc), 'the store guard exempts every dimension the key carries, not just accept-encoding');
+assert(prodSrc.includes("path.join(dist, 'headers.json')") && prodSrc.includes('bakedHeadersFor(pathname)'), 'the prod server applies baked per-route headers to prerendered documents');
 
 const vercel = JSON.parse(fs.readFileSync(path.join(REPO, 'deploy/vercel.json'), 'utf8'));
 assert(vercel.outputDirectory === 'dist', 'vercel.json builds into dist/');
@@ -1698,6 +1699,7 @@ assert(vercel.outputDirectory === 'dist' && vercel.buildCommand === 'npm run bui
 assert(!vercel.rewrites && !vercel.functions, 'the template carries no rewrites or functions (the root entrypoint handles every path; a rewrite corrupted it)');
 const fn = fs.readFileSync(path.join(REPO, 'deploy/api/rosetack.ts'), 'utf8');
 assert(fn.includes("from '../src/cli/edge.ts'"), 'the function imports the edge adapter that ships in this repo');
+assert(fn.includes('requestOrigin(req') && !fn.includes("new URL(req.url ?? '/', 'http://localhost')"), 'the classic Node bridge builds the request URL from Host/forwarded headers, not localhost');
 // The default export must be a FUNCTION: the Vercel Node runtime rejects the { fetch }
 // object shape at boot …
 assert(fn.includes('export default async function rosetack') && fn.includes('a instanceof Request'), 'the Vercel entry is a dual-mode function (the { fetch } object is rejected by the Node runtime)');
@@ -1736,6 +1738,7 @@ assert(cfFn.includes("from '../src/cli/edge.ts'"), 'the Pages function imports t
 assert(cfFn.includes('export const onRequest'), 'the Pages function uses the onRequest signature');
 assert(/fetch\(new URL\('\/client\.js', base\)\)/.test(cfFn), 'the Pages function fetches the client bundle from its own static assets (workerd has no filesystem)');
 assert(cfFn.includes('createEdgeHandler'), 'the Pages function reuses createEdgeHandler with the preloaded modules');
+assert(cfFn.includes('/headers.json') && cfFn.includes('cspTailFromHeaders'), 'the Pages function preloads the baked CSP tail (workerd has no filesystem)');
 
 const analysis = (await run(['build', 'example'], REPO)).out;
 assert(/(?:rosetack )?build analysis \(measured from dist\//.test(analysis), 'the build prints its wire analysis');
@@ -1786,7 +1789,10 @@ out.push(['n/', await nodeCall('/')]);
 out.push(['n/sign', await nodeCall('/sign')]);
 out.push(['n/api/posts', await nodeCall('/api/posts')]);
 out.push(['n/api/login', await nodeCall('/api/login', {
-  method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+  method: 'POST', headers: {
+    'content-type': 'application/x-www-form-urlencoded',
+    origin: base,
+  },
   body: new URLSearchParams({ user: 'ada', pass: 'lovelace' }).toString(),
 })]);
 // The undici keep-alive sockets from the fetch loop hold the runner's event

@@ -25,6 +25,7 @@
 import { fileURLToPath } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createEdgeHandler } from '../src/cli/edge.ts';
+import { requestOrigin } from '../src/cli/origin.ts';
 
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 const handle = await createEdgeHandler(dist);
@@ -39,7 +40,9 @@ export default async function rosetack(a: unknown, b?: unknown): Promise<Respons
     else if (Array.isArray(v)) headers.set(k, v.join(', '));
   }
   const method = req.method ?? 'GET';
-  const url = new URL(req.url ?? '/', 'http://localhost');
+  // On Vercel req.url is path-only. The edge adapter compares Origin.host with
+  // URL.host, so building from localhost rejected every real browser write.
+  const url = new URL(req.url ?? '/', requestOrigin(req, 3000));
   const init: RequestInit = { method, headers };
   if (method !== 'GET' && method !== 'HEAD') {
     const chunks: Buffer[] = [];
