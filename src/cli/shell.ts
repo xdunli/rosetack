@@ -174,14 +174,35 @@ function __navigate(pathname, restore) {
   return paint();
 }
 window.addEventListener('popstate', () => __navigate(window.location.pathname, true));
-document.addEventListener('click', (e) => {
-  const a = e.target.tagName === 'A' ? e.target : e.target.closest && e.target.closest('a');
-  if (a && a.getAttribute('href') && a.getAttribute('href').startsWith('/')) {
-    e.preventDefault();
-    __saveScroll();
-    history.pushState(null, '', a.getAttribute('href'));
-    __navigate(window.location.pathname);
+// A click this router may take over: an unmodified primary click on a plain
+// same-origin path link. Everything else belongs to the browser - a new tab or
+// window (target), a download, an external rel, and cmd/ctrl/shift/alt clicks
+// all have a platform meaning, and swallowing them would be a regression the
+// visitor notices before any feature lands. A protocol-relative "//host/path"
+// is cross-origin even though it starts with a slash, and pushState would throw.
+function __plainClick(e, a) {
+  if (e.defaultPrevented || e.button !== 0) return false;
+  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
+  const target = a.getAttribute('target');
+  if (target && target !== '_self') return false;
+  if (a.hasAttribute('download')) return false;
+  if (/(^|\\s)external(\\s|$)/.test((a.getAttribute('rel') || '').toLowerCase())) return false;
+  const href = a.getAttribute('href');
+  if (!href || href.charAt(0) !== '/' || href.charAt(1) === '/') return false;
+  try {
+    return new URL(href, location.href).origin === location.origin;
+  } catch (err) {
+    return false;
   }
+}
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  const a = t && t.tagName === 'A' ? t : t && t.closest && t.closest('a');
+  if (!a || !__plainClick(e, a)) return;
+  e.preventDefault();
+  __saveScroll();
+  history.pushState(null, '', a.getAttribute('href'));
+  __navigate(window.location.pathname);
 });
 // Prefetch the target route's full render (including $data) on hover, keyboard
 // focus, or touch - the click that follows paints from cache: no await, no
