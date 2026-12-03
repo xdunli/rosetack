@@ -1618,6 +1618,10 @@ try {
 const tagDir = path.join(tmp, 'condtag');
 fs.mkdirSync(path.join(tagDir, 'src', 'pages', 'api'), { recursive: true });
 fs.writeFileSync(path.join(tagDir, 'rosetack.config.js'), `export default [];\nexport const site = 'https://tag.example';\n`);
+fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'index.rose'), `<script>
+  let n = $state(0);
+</script>
+<h1>tag home {n()}</h1>`);
 fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'hidden.rose'), `<script>
   export const sitemap = false;
 </script>
@@ -1690,7 +1694,7 @@ assert(tagBuilt.out.includes('largest assets:'), 'build --analyze lists the larg
 const analyzeReport = JSON.parse(fs.readFileSync(path.join(tagDir, '.rosetack-build', 'analyze.json'), 'utf8'));
 assert(Array.isArray(analyzeReport.top) && analyzeReport.top.length > 0, 'the analyze report ranks the assets');
 assert(analyzeReport.routes.every((r) => typeof r.jsBytes === 'number'), 'every route reports its JS bytes');
-assert(analyzeReport.routes.some((r) => r.pattern === '/'), 'the report covers the home route');
+assert(analyzeReport.routes.some((r) => r.pattern === '/hidden'), 'the report covers the routes that were built');
 const tagSitemap = fs.readFileSync(path.join(tagDir, 'dist', 'sitemap.xml'), 'utf8');
 assert(tagSitemap.includes('<loc>https://tag.example/</loc>'), 'the sitemap uses the configured site origin');
 assert(tagSitemap.includes('<loc>https://tag.example/limited-action</loc>'), 'a prerendered page is listed');
@@ -1717,7 +1721,7 @@ tagSrv.stderr.on('data', (c) => { tagOut += c; });
 try {
   const tagBase = `http://localhost:${tagPort}`;
   for (let i = 0; i < 100; i++) {
-    try { await fetch(tagBase + '/api/feed'); break; } catch { await new Promise((r) => setTimeout(r, 150)); }
+    try { await fetch(tagBase + '/api/own'); break; } catch { await new Promise((r) => setTimeout(r, 150)); }
   }
   const raw = async (p, init) => {
     const r = await fetch(tagBase + p, init);
@@ -3057,7 +3061,7 @@ export function label(name: string): string { return name + ':' + answer; }
   const plain = await run(['new', path.join(tplRoot, 'plain')], REPO);
   assert(plain.code === 0 && fs.existsSync(path.join(tplRoot, 'plain', 'src', 'pages', 'index.rose')), 'rosetack new without --template still writes the one-page starter');
   const tplUsage = await run(['new'], REPO);
-  assert(tplUsage.out.includes('rosetack new <name> [--template <name>]'), 'the usage line documents the template flag');
+  assert(tplUsage.out.includes('rosetack new <name> [--template <name|path>]'), 'the usage line documents the template flag and accepts a path');
 }
 
 {
