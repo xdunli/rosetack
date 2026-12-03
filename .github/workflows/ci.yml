@@ -39,8 +39,6 @@ jobs:
     timeout-minutes: 45
     # The export suite runs five cargo integration tests in fresh temp crates;
     # a shared target dir (restored from cache) lets them reuse compilation.
-    env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -57,6 +55,8 @@ jobs:
       - name: Build the example
         run: npx tsx src/cli/index.ts build example
       - name: Run the export suite
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
         run: ROSETACK_GROUP=export node tests/test-all.mjs
 
   cli:
