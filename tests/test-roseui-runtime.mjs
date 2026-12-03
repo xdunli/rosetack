@@ -1336,7 +1336,7 @@ async function main() {
           '--scene', 'showcase', '--target', 'web', '--width', '500', '--json',
         ], { cwd: REPO, encoding: 'utf8', timeout: 180_000, maxBuffer: 16 * 1024 * 1024 });
         assert.equal(r.status, 0, `custom-width CLI exited ${r.status}: ${r.stderr}`);
-        const out = JSON.parse(r.stdout.trim().split('\n').pop());
+        const out = JSON.parse(r.stdout.trim());
         const saved = JSON.parse(fs.readFileSync(path.join(custom, 'frame.json'), 'utf8'));
         assert.equal(out.viewport.width, 1920, 'the report names the nearest compiled frame');
         assert.equal(saved.width, out.viewport.width, 'frame.json agrees with the report');

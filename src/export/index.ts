@@ -403,6 +403,16 @@ export async function exportProject(target: TargetName, projectRoot: string, opt
     // rosetack-perf-baseline.json; fold its budget into the manifest so a CI reads one
     // file.
     try {
+      // The checklist and the store template must name THIS app's declared
+      // capabilities, not an empty list. Read them once per export, outside
+      // the emitter (which does its own scan for its own bridge decisions).
+      const [verifyRose, verifyComp] = await Promise.all([
+        scanRoseFiles(projectRoot), scanComponentFiles(projectRoot),
+      ]);
+      const capabilitySources = await Promise.all(
+        [...verifyRose, ...verifyComp].map((file) => fs.promises.readFile(file, 'utf8')),
+      );
+      const capabilities = nativeUsage(capabilitySources);
       // Data safety / privacy template: store submissions require a declaration. Generated
       // here, after all emitters …
       if (target === 'capacitor' || target === 'ionic' || target === 'cordova' || target === 'xcode' || target === 'flutter') {
@@ -410,12 +420,12 @@ export async function exportProject(target: TargetName, projectRoot: string, opt
         // the export attaches the exact human checklist instead of pretending a device run.
         await writeIosVerify(result.outDir, {
           app: appIdentity(projectRoot),
-          capabilities: [],
+          capabilities,
           webview: target === 'capacitor' || target === 'ionic',
         });
       }
       if (isStoreTarget(target)) {
-        await writePrivacyTemplate(result.outDir, appIdentity(projectRoot), opts.apiBase ?? '');
+        await writePrivacyTemplate(result.outDir, appIdentity(projectRoot), opts.apiBase ?? '', capabilities);
       }
     } catch { /* a malformed identity already failed the emitter */ }
     // Store rating / feedback links: declared ids drive the market:// links; the bridge is

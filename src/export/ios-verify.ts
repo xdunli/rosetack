@@ -15,7 +15,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { AppIdentity } from './app-identity.js';
+import { nativeBuildNumber, type AppIdentity } from './app-identity.js';
 
 export const IOS_VERIFY_FILE = 'IOS-VERIFY.md';
 
@@ -49,7 +49,7 @@ export function renderIosVerify(f: IosVerifyFacts): string {
 > framework will not fake). Walk this list on a real device before
 > trusting the shell; every step names what THIS app should do.
 
-- App: **${app.name}** (\`${app.id}\`), version ${app.version}, build ${app.version.split('.').join('')}
+- App: **${app.name}** (\`${app.id}\`), version ${app.version}, build ${nativeBuildNumber(app.version)}
 
 ## Build & install
 

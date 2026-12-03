@@ -15299,7 +15299,7 @@ fn console_face_runs() {
   {
     const proj = join(scratch, 'privacy-proj');
     mkdirSync(join(proj, 'src/pages'), { recursive: true });
-    writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>privacy</h1>\n');
+    writeFileSync(join(proj, 'src/pages/index.rose'), `<script>\n  useNative('camera');\n</script>\n<h1>privacy</h1>\n`);
     writeFileSync(join(proj, 'rosetack.app.json'), JSON.stringify({ id: 'com.example.privacy', name: 'Privacy App', version: '2.1.0', slug: 'privacy-app' }));
     for (const target of ['rust-core', 'android', 'vue'] as const) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `privacy-${target}`), warnings: [], apiBase: 'https://api.example.com' });
@@ -15314,6 +15314,7 @@ fn console_face_runs() {
       assert(report.framework === 'rosetack' && report.app === 'Privacy App' && report.complete === false, `${target} machine report is not falsely complete`);
       assert(Array.isArray(report.todo) && report.todo.length >= 4, `${target} names the required declarations`);
       assert(report.facts.frameworkFacts.some((f: string) => f.includes('does not add analytics')), `${target} states the framework's no-analytics fact`);
+      assert(report.facts.capabilities.includes('camera') && report.facts.dataRelevant.some((d: { capability: string }) => d.capability === 'camera'), `${target} asks about the declared camera capability`);
     }
     // A non-store target keeps its own shape (no bogus store declaration).
     const weapp = await exportProject('weapp', proj, { outRoot: join(scratch, 'privacy-weapp'), warnings: [] });
@@ -15674,7 +15675,7 @@ fn console_face_runs() {
   {
     const proj = join(scratch, 'ios-verify-proj');
     mkdirSync(join(proj, 'src/pages'), { recursive: true });
-    writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>ios verify</h1>\n');
+    writeFileSync(join(proj, 'src/pages/index.rose'), `<script>\n  useNative('camera');\n</script>\n<h1>ios verify</h1>\n`);
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist', 'index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
     writeFileSync(join(proj, 'rosetack.app.json'), JSON.stringify({
@@ -15696,7 +15697,12 @@ fn console_face_runs() {
       assert(md.includes('`ignore`'), `${target} states the externalLinks policy the tester should see`);
       assert(md.includes('will not fake') || md.includes('not fake'), `${target} says honestly that no device run happened`);
       assert(md.includes('Do not ship a build that skipped a step'), `${target} ends with the shipping gate`);
+      assert(md.includes('- `camera`'), `${target} names the capability THIS app declared`);
     }
+    const xcode = await exportProject('xcode', proj, { outRoot: join(scratch, 'ios-verify-xcode'), warnings: [], force: true });
+    const xMd = readFileSync(join(xcode.outDir, 'IOS-VERIFY.md'), 'utf8');
+    const xPlist = readFileSync(join(xcode.outDir, 'rosetackApp', 'Info.plist'), 'utf8');
+    assert(xMd.includes('build 3002001') && xPlist.includes('<string>3002001</string>'), 'the checklist quotes the CFBundleVersion the exported plist actually carries');
     // A non-iOS target does not get a store-declaration-shaped checklist.
     const core = await exportProject('rust-core', proj, { outRoot: join(scratch, 'ios-verify-core'), warnings: [], force: true });
     assert(!existsSync(join(core.outDir, 'IOS-VERIFY.md')), 'non-iOS targets ship no iOS checklist');

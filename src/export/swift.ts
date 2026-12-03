@@ -53,7 +53,7 @@ import {
   listMarkerOf,
 
   filterDowngradesFor,}  from './style-engine.js';
-import { appIdentity, xmlEscape, type AppIdentity } from './app-identity.js';
+import { appIdentity, nativeBuildNumber, xmlEscape, type AppIdentity } from './app-identity.js';
 import { appIcon } from './app-icon.js';
 
 export interface EmitSwiftOptions {
@@ -2276,7 +2276,7 @@ struct RoseRootView: View {
 function renderInfoPlist(app: AppIdentity, native: NativeCapability[], fonts: Array<{ family: string; file: string }> = [], launchColor = ''): string {
   // App Store Connect refuses a second upload of one version with the same build number,
   // and a literal "1" never moves.
-  const buildNumber = app.version.split(/[.-]/).slice(0, 3).map((p) => Number(p) || 0).reduce((acc, n) => acc * 1000 + n, 0);
+  const buildNumber = nativeBuildNumber(app.version);
   // iOS does not deny a capability whose usage description is missing - it terminates the
   // process.
   const usage: Record<string, string> = {

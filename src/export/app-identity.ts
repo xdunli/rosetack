@@ -933,16 +933,25 @@ export interface AppLinksFiles {
  *  require: the site hosts them at /.well-known/, and the browser verifies
  *  the app id (and team) before it opens an https link in the app. */
 /**
- * The build number the stores read (versionCode / CFBundleVersion): a
- * monotonic integer derived from the semver, so a project maintains one
- * version number and every platform agrees on the build.
+ * The numeric semver core. Validation accepts prerelease/build suffixes;
+ * only these three numbers belong in a store build number.
  */
-export function appBuildNumber(version: string): number {
-  // Validation accepts prerelease/build suffixes; only the numeric semver core
-  // is a build number. Splitting on '.' alone turned "1.2.0-beta.1" into NaN.
+function semverCore(version: string): [number, number, number] {
   const [maj = '0', min = '0', pat = '0'] = version.split(/[.+-]/).slice(0, 3);
   const num = (part: string): number => Number(part) || 0;
-  return num(maj) * 10000 + num(min) * 100 + num(pat);
+  return [num(maj), num(min), num(pat)];
+}
+
+/** The build number used by native stores (versionCode / CFBundleVersion). */
+export function nativeBuildNumber(version: string): number {
+  const [maj, min, pat] = semverCore(version);
+  return (maj * 1000 + min) * 1000 + pat;
+}
+
+/** The shorter build number emitted into desktop shells and bridge metadata. */
+export function appBuildNumber(version: string): number {
+  const [maj, min, pat] = semverCore(version);
+  return maj * 10000 + min * 100 + pat;
 }
 
 export function appLinksFiles(app: AppIdentity): AppLinksFiles {

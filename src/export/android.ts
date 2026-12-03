@@ -28,7 +28,7 @@ import { transformSync } from 'esbuild';
 import { extractAppLifecycle } from './miniprogram.js';
 import { keepOnlyExcept, SIGNING_KEEP } from './fs-util.js';
 import { SHELL_STYLES } from '../cli/shell.js';
-import { appIdentity, gradleString, xmlEscape } from './app-identity.js';
+import { appIdentity, gradleString, nativeBuildNumber, xmlEscape } from './app-identity.js';
 import { appIcon } from './app-icon.js';
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteParams, substituteIdents, propChangeHandler, callSiteBinds, inputBoundProps, type Node as IrNode, type SlotUsage } from './ir.js';
@@ -123,7 +123,7 @@ export async function emitAndroid(opts: EmitAndroidOptions): Promise<{ pages: st
   const app = appIdentity(root);
   // versionCode is the monotonic integer Google Play requires; deriving it from
   // the semver means a project maintains one version number, not two.
-  const versionCode = app.version.split(/[.-]/).slice(0, 3).map((p) => Number(p) || 0).reduce((acc, n) => acc * 1000 + n, 0);
+  const versionCode = nativeBuildNumber(app.version);
   // Cleartext traffic: off unless the project needs plain HTTP. An app whose own API base
   // is http:// would be cut off from its own server …
   const apiIsHttp = /^http:\/\//i.test(opts.apiBase ?? '');
