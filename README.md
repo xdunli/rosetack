@@ -174,6 +174,46 @@ The runtime maintains only:
 - a marker-to-closure map;
 - the current render scope and cleanup functions.
 
+## Template language
+
+Beyond `{#if}` and `{#each}`, the template supports the blocks and directives below. They compile to the same update closures; none of them require a hydration step.
+
+```rose
+{#island name="comments" hydrate="visible"}<Comments post={id()} />{/island}
+
+{#defer hold=200}
+  <ExpensiveChart data={rows()} />
+{/defer}
+
+{#await posts}
+  <p>loading…</p>
+{:then rows}
+  <ul>{#each rows as row (row.id)}<li>{row.title}</li>{/each}</ul>
+{:catch err}
+  <p>{err.message}</p>
+{/await}
+```
+
+| Construct | What it does |
+|-----------|--------------|
+| `{#island name="x" hydrate="visible"}` | Hydration boundary: the subtree wires on its own; `hydrate="visible"` or `"idle"` defers that work until it scrolls into view or the browser is idle |
+| `{#defer hold=N}` | Leaves a `.rv-defer-loading` placeholder in the SSR document and swaps the body in after mount; `hold` keeps the placeholder for at least `N` ms |
+| `{#await p}…{:then v}…{:catch e}…{/await}` | Server renders the pending branch; the client flips to the resolved value or the error |
+| `{#key expr}` | Re-creates the body whenever `expr` changes |
+| `{#boundary}…{:fallback}…{/boundary}` | Catches a throw in the subtree and renders the fallback; `$boundaryError()` reads the error |
+| `{#snippet name(a, b)}` / `{@render name(x, y)}` | Parameterized fragment, inlined at the call site |
+| `{@html expr}` | Trusted-HTML escape hatch (everything else is escaped) |
+| `{@const name = expr}` | Template-level binding, visible to later expressions in the same scope |
+| `{@debug a, b}` | Logs values at that point in the render without emitting markup |
+| `transition:fade` / `in:` / `out:` | Enter/leave transitions; built-ins include fade, slide, fly, zoom, scale, spin, blur, stagger |
+| `animate:flip={300}` | FLIP animation for keyed list reorders |
+| `bind:value` / `bind:checked` / `bind:group` / `bind:this` | Two-way bindings; `bind:this` captures the element into a `$state` slot |
+| `use:action={param}` | Element action with `update` / `destroy`; a reactive parameter re-runs `update` |
+| `class:name={expr}` / `style:prop={expr}` | Conditional class/style merged into one reactive attribute |
+| `on:event\|modifier` | Any event; modifiers: `preventDefault`, `stopPropagation`, `self`, `once`; `\|window` / `\|document` bind globally |
+
+`export const vitals = true` opts a route into the Web Vitals hook. Keyed `{#each}` reconciles by key so unchanged rows keep their DOM nodes.
+
 ## Routing and layouts
 
 <p align="center"><img src="assets/blog-param.png" alt="Parameterized route" width="760"><br><sub>Dynamic path parameters are seeded into state before rendering</sub></p>
@@ -412,7 +452,7 @@ The root layout selects a strategy:
 | `viewport` | Viewport entry plus browser idle time |
 | `all` | Both trigger families |
 
-The pending queue and cache are bounded, oldest entries are evicted first, and `navigator.connection.saveData` or a `2g` / `slow-2g` link disables prefetch. `window.__rosetack.prefetch()` reports cache size, pending count, mode, and the network decision.
+The pending queue and cache are bounded, oldest entries are evicted first, and a cached entry expires after 30 seconds so a click never paints stale `$data`. `navigator.connection.saveData` or a `2g` / `slow-2g` link disables prefetch. A link, or any ancestor, can opt out with `data-no-prefetch`. `window.__rosetack.prefetch()` reports cache size, pending count, mode, and the network decision.
 
 Client navigation uses `document.startViewTransition` where available. Reduced-motion preferences disable the transition; browsers without the API navigate normally.
 
@@ -546,6 +586,21 @@ A `[lang]` route segment selects the dictionary:
 ```
 
 Dictionaries ship with the client route table, so switching language is client-side navigation without another language download. Unknown locales answer 404 rather than rendering fallback strings under a false language.
+
+Numbers, dates, and relative time format through the same locale:
+
+```rose
+<script>
+  let created = $state('2026-01-02T03:04:05Z');
+  function day() { return $date(created(), { dateStyle: 'medium' }); }
+</script>
+
+<p>{$num(1234.5)}</p>
+<p>{day()}</p>
+<p>{$rel(created())}</p>
+```
+
+`$num` and `$date` take the `Intl.NumberFormat` / `Intl.DateTimeFormat` options. `$date` defaults to UTC so the server render and the client resume print the same string; pass `timeZone` to format a specific zone. `$rel` defaults to the current instant and accepts a second reference argument, which keeps tests and SSR deterministic.
 
 <div align="center">
 
