@@ -53,9 +53,25 @@ const suiteEntry = (args) => (path.isAbsolute(args[0]) && args[0].endsWith('cli.
 // that blames this revision for a test from a later one.
 const exportReady = ['src/export/rust-ts.ts', 'src/export/python-safety.ts']
   .every((f) => existsSync(path.resolve(REPO, f)));
+// CI splits the suites over parallel jobs; each job selects one group with
+// ROSETACK_GROUP. With no group set the runner keeps its original all-in-one
+// behaviour, so local runs and the release zips remain unchanged.
+const GROUP = process.env.ROSETACK_GROUP || '';
+const GROUP_SUITES = {
+  fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'query-isolation', 'dev-als', 'client pipeline'],
+  export: ['export'],
+  cli: ['cli'],
+  go: ['go'],
+  e2e: [],
+};
+if (GROUP && !Object.prototype.hasOwnProperty.call(GROUP_SUITES, GROUP)) {
+  console.error(`test-all: unknown ROSETACK_GROUP=${GROUP} (expected ${Object.keys(GROUP_SUITES).join(', ')})`);
+  process.exit(2);
+}
 const suites = allSuites.filter(([name, args]) => {
   if (!existsSync(path.resolve(REPO, suiteEntry(args)))) return false;
   if (name === 'export' && !exportReady) return false;
+  if (GROUP && !GROUP_SUITES[GROUP].includes(name)) return false;
   return true;
 });
 
@@ -94,10 +110,12 @@ const runOne = async (i) => {
   return r.code;
 };
 
-const firstCode = await runOne(byName['build + client']);
-if (firstCode !== 0) {
-  console.error(`\ntest-all: "build + client" failed - the build is broken, later suites would run against it\n`);
-  process.exit(1);
+if (byName['build + client'] !== undefined) {
+  const firstCode = await runOne(byName['build + client']);
+  if (firstCode !== 0) {
+    console.error(`\ntest-all: "build + client" failed - the build is broken, later suites would run against it\n`);
+    process.exit(1);
+  }
 }
 
 // cli and the independent suites run concurrently (cli is the only builder here);
@@ -128,10 +146,12 @@ if (byName['export'] !== undefined) {
     process.exit(1);
   }
 }
-const cpCode = await runOne(byName['client pipeline']);
-if (cpCode !== 0) {
-  console.error(`\ntest-all: "client pipeline" failed\n`);
-  process.exit(1);
+if (byName['client pipeline'] !== undefined) {
+  const cpCode = await runOne(byName['client pipeline']);
+  if (cpCode !== 0) {
+    console.error(`\ntest-all: "client pipeline" failed\n`);
+    process.exit(1);
+  }
 }
 
 // go embeds dist/ into a single binary at build time, so it must see the EXAMPLE's build,
@@ -151,26 +171,36 @@ if (byName['go'] !== undefined) {
 }
 
 // The e2e suite is the one that needs a live server: start preview, wait for the port to
-// answer, run it, stop it.
-const e2eAt = Date.now();
-const preview = spawn(process.execPath, [...TSX, 'src/cli/index.ts', 'preview', 'example'], { cwd: REPO, stdio: 'ignore' });
-const upBy = Date.now() + 30_000;
-let up = false;
-while (Date.now() < upBy) {
-  const probe = await fetch('http://localhost:3000/').then((r) => r.ok).catch(() => false);
-  if (probe) { up = true; break; }
-  await new Promise((r) => setTimeout(r, 250));
-}
-let e2e = { code: 1, out: 'preview never answered on :3000' };
-if (up) e2e = await runOnce([...TSX, 'tests/test-e2e.ts']);
-preview.kill('SIGKILL');
-results.push({ name: 'e2e', code: e2e.code, ms: Date.now() - e2eAt, lastLine: e2e.out.trim().split('\n').filter(Boolean).pop() ?? '' });
-console.log(`${e2e.code === 0 ? 'ok  ' : 'FAIL'} e2e              ${String(Date.now() - e2eAt).padStart(6)}ms  ${e2e.out.trim().split('\n').filter(Boolean).pop()?.slice(0, 90) ?? ''}`);
-if (e2e.code !== 0) {
-  console.error('\ntest-all: the e2e suite failed against a live preview server');
-  const tail = e2e.out.trim().split('\n').filter(Boolean).slice(-25);
-  for (const l of tail) console.error(`  ${l.slice(0, 400)}`);
-  process.exit(1);
+// answer, run it, stop it. In the e2e-only CI job nothing built dist/, so build it here.
+const runE2E = !GROUP || GROUP === 'e2e';
+if (runE2E) {
+  if (GROUP === 'e2e') {
+    const pre = await runOnce([...TSX, 'src/cli/index.ts', 'build', 'example']);
+    if (pre.code !== 0) {
+      console.error('\ntest-all: "build example" before e2e failed\n');
+      process.exit(1);
+    }
+  }
+  const e2eAt = Date.now();
+  const preview = spawn(process.execPath, [...TSX, 'src/cli/index.ts', 'preview', 'example'], { cwd: REPO, stdio: 'ignore' });
+  const upBy = Date.now() + 30_000;
+  let up = false;
+  while (Date.now() < upBy) {
+    const probe = await fetch('http://localhost:3000/').then((r) => r.ok).catch(() => false);
+    if (probe) { up = true; break; }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  let e2e = { code: 1, out: 'preview never answered on :3000' };
+  if (up) e2e = await runOnce([...TSX, 'tests/test-e2e.ts']);
+  preview.kill('SIGKILL');
+  results.push({ name: 'e2e', code: e2e.code, ms: Date.now() - e2eAt, lastLine: e2e.out.trim().split('\n').filter(Boolean).pop() ?? '' });
+  console.log(`${e2e.code === 0 ? 'ok  ' : 'FAIL'} e2e              ${String(Date.now() - e2eAt).padStart(6)}ms  ${e2e.out.trim().split('\n').filter(Boolean).pop()?.slice(0, 90) ?? ''}`);
+  if (e2e.code !== 0) {
+    console.error('\ntest-all: the e2e suite failed against a live preview server');
+    const tail = e2e.out.trim().split('\n').filter(Boolean).slice(-25);
+    for (const l of tail) console.error(`  ${l.slice(0, 400)}`);
+    process.exit(1);
+  }
 }
 
 const total = results.reduce((n, r) => n + r.ms, 0);

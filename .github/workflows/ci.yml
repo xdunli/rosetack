@@ -13,60 +13,107 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# One gate, invoked the same way at every revision this repository has ever shipped. The
-# suites that exist at that revision run …
+# The suites are independent programs with their own servers and temp dirs. Run them
+# as parallel jobs on separate runners instead of one long serial job; the wall clock
+# is now the slowest suite (the export gate), not the sum of all suites. Each job
+# selects its group with ROSETACK_GROUP, which tests/test-all.mjs understands.
 jobs:
-  suite:
-    name: suite
+  fast:
+    name: fast suites
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-
       - name: Install dependencies
         run: npm install --no-audit --no-fund
+      - name: Run the fast suite group (builds the example first)
+        run: ROSETACK_GROUP=fast node tests/test-all.mjs
 
-      - name: Run the suites this revision ships
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -f tests/test-all.mjs ]; then
-            echo "runner: tests/test-all.mjs"
-            node tests/test-all.mjs
-            exit 0
-          fi
-          if [ -d tests ] && node -e "const s=require('./package.json').scripts||{};process.exit(s.test?0:1)"; then
-            echo "runner: npm test"
-            npm test
-            exit 0
-          fi
-          echo "no suite entry point at this revision"
+  export:
+    name: export suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build the example
+        run: npx tsx src/cli/index.ts build example
+      - name: Run the export suite
+        run: ROSETACK_GROUP=export node tests/test-all.mjs
 
-      - name: Platform exports
-        if: ${{ hashFiles('tests/test-platforms.ts') != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for group in miniprogram mobile desktop rust webview deploy; do
-            echo "export group: $group"
-            npx tsx tests/test-platforms.ts "$group"
-          done
+  cli:
+    name: cli suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build the example
+        run: npx tsx src/cli/index.ts build example
+      - name: Run the cli suite
+        run: ROSETACK_GROUP=cli node tests/test-all.mjs
 
+  go:
+    name: go suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - uses: actions/setup-go@v5
         if: ${{ hashFiles('main.go') != '' }}
         with:
           go-version: '1.22'
           cache: false
-
-      - name: Build the single binary
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Run the go suite (builds the example before embedding)
         if: ${{ hashFiles('main.go') != '' }}
-        continue-on-error: true
-        shell: bash
-        run: |
-          set -euo pipefail
-          npx tsx src/cli/index.ts build example
-          go build -o rosetack-server .
+        run: ROSETACK_GROUP=go node tests/test-all.mjs
+
+  e2e:
+    name: e2e suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Run the e2e suite (builds the example, starts preview)
+        run: ROSETACK_GROUP=e2e node tests/test-all.mjs
+
+  platforms:
+    name: platform ${{ matrix.group }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [miniprogram, mobile, desktop, rust, webview, deploy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Build the example (the webview group bakes dist/)
+        run: npx tsx src/cli/index.ts build example
+      - name: Run the ${{ matrix.group }} platform group
+        run: npx tsx tests/test-platforms.ts ${{ matrix.group }}
