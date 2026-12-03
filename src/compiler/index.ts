@@ -7818,6 +7818,9 @@ let prefetchMode = ${JSON.stringify(prefetchMode)};
 export function setPrefetchMode(mode) { prefetchMode = mode; }
 const PREFETCH_BUDGET = 8;
 const PREFETCH_MAX_CACHED = 4;
+// A hover that is clicked ten minutes later must not paint a ten-minute-old
+// $data snapshot. The entry expires; the click then renders for real.
+const PREFETCH_TTL_MS = 30000;
 const prefetchCache = new Map(); 
 
 let prefetchQueue = Promise.resolve();
@@ -7853,7 +7856,12 @@ export function prefetch(pathname, source = 'hover') {
   if (prefetchMode === 'viewport' && source !== 'viewport') return;
   if (!__netOk()) return; 
   // save-data / 2g: no bytes before the click
-  if (prefetchCache.has(pathname)) return;
+  const prev = prefetchCache.get(pathname);
+  if (prev) {
+    if (typeof prev.then === 'function') return; // already rendering
+    if (Date.now() - (prev.at || 0) < PREFETCH_TTL_MS) return;
+    prefetchCache.delete(pathname);
+  }
   if (pathname === location.pathname) return; 
   
   const route = routes.find((r) => matchRoute(r.pattern, pathname));
@@ -7873,7 +7881,7 @@ export function prefetch(pathname, source = 'hover') {
         const html = await render(closes, '');
         return { html, closes };
       });
-      const entry = { ...result, state, mounts, cleanups };
+      const entry = { ...result, state, mounts, cleanups, at: Date.now() };
       prefetchCache.set(pathname, entry); 
       // Promise -> result evict oldest-first; in-flight promises are never evicted (evicting one would only force a duplicate render)
       while (prefetchCache.size > PREFETCH_MAX_CACHED) {
@@ -8100,6 +8108,11 @@ ${langDirBlock}
       let hit = initial ? undefined : prefetchCache.get(pathname);
       if (hit && typeof hit.then === 'function') hit = await hit; 
       // in-flight: land it first
+      if (hit && Date.now() - (hit.at || 0) > PREFETCH_TTL_MS) {
+        // Hovered, then the visitor read the page for a minute before clicking.
+        prefetchCache.delete(pathname);
+        hit = undefined;
+      }
       if (hit) {
         prefetchCache.delete(pathname); 
         

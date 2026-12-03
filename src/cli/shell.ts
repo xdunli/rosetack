@@ -268,7 +268,9 @@ document.addEventListener('click', (e) => {
 // because the inlined bundle already contains every route.
 function __prefetchHandler(e) {
   const a = e.target.closest && e.target.closest('a[href^="/"]');
-  if (a && prefetch) prefetch(a.getAttribute('href'), 'hover');
+  // A link (or any ancestor) can opt out: data-no-prefetch keeps a
+  // side-effecting or huge route out of the speculative render.
+  if (a && !a.closest('[data-no-prefetch]') && prefetch) prefetch(a.getAttribute('href'), 'hover');
 }
 document.addEventListener('mouseover', __prefetchHandler);
 document.addEventListener('focusin', __prefetchHandler);
@@ -282,12 +284,13 @@ if (prefetch && 'IntersectionObserver' in window && 'requestIdleCallback' in win
     for (const e of entries) {
       if (!e.isIntersecting) continue;
       io.unobserve(e.target); // one-shot per element; fresh links re-observe after nav
+      if (e.target.closest('[data-no-prefetch]')) continue;
       requestIdleCallback(() => prefetch(e.target.getAttribute('href'), 'viewport'));
     }
   });
   // observing an already-observed element is a no-op, so re-sweeping is cheap
   const observeLinks = () => {
-    for (const a of document.querySelectorAll('a[href^="/"]')) io.observe(a);
+    for (const a of document.querySelectorAll('a[href^="/"]:not([data-no-prefetch])')) io.observe(a);
   };
   observeLinks();
   // navigation swaps the container's innerHTML: re-observe the fresh links

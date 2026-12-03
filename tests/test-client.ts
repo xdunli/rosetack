@@ -404,6 +404,7 @@ assert(aboutDoc.includes('data-rosetack-head="link:alternate@/api/feed.xml"'), '
 assert(aboutDoc.includes('<p class="rfetch">data fetches:'), 'the styled element is served with its class');
 assert(aboutDoc.includes('aria-busy'), 'the navigation bootstrap marks the app region busy while a route renders');
 assert(aboutDoc.includes('aria-live'), 'the navigation bootstrap ships a polite live region for the new title');
+assert(aboutDoc.includes('data-no-prefetch'), 'links can opt out of the speculative render');
 const bodyOf = (doc: string) => doc.replace(/<script[\s\S]*?<\/script>/g, '').slice(doc.indexOf('<body>'));
 assert(!/<title|<meta/i.test(bodyOf(aboutDoc)), 'no head content leaks into the prerendered body');
 const blogDoc = readFileSync('dist/blog/1/index.html', 'utf-8');
@@ -1002,6 +1003,15 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const zh = await renderPage('/zh/about');
   const ar = await renderPage('/ar/about');
   assert(ar.status === 200, 'the packed locale still renders on the server');
+  const fmtNum = (lang: string) => new Intl.NumberFormat(lang).format(1234.5);
+  const fmtDate = (lang: string) => new Intl.DateTimeFormat(lang, { year: 'numeric', month: '2-digit', day: '2-digit', timeZone: 'UTC' }).format(new Date(Date.UTC(2020, 0, 2, 3, 4, 5)));
+  const fmtRel = (lang: string) => new Intl.RelativeTimeFormat(lang, { numeric: 'auto' }).format(-3, 'day');
+  for (const [lang, page] of [['en', en], ['zh', zh], ['ar', ar]] as const) {
+    const text = stripMarkers(page.html);
+    assert(text.includes(`>${fmtNum(lang)}</p>`), `$num matches Intl.NumberFormat in ${lang}`);
+    assert(text.includes(`>${fmtDate(lang)}</p>`), `$date matches Intl.DateTimeFormat (UTC) in ${lang}`);
+    assert(text.includes(`>${fmtRel(lang)}</p>`), `$rel matches Intl.RelativeTimeFormat in ${lang}`);
+  }
   assert(stripMarkers(en.html).includes('This page speaks your language'), 'the en route renders the en dictionary');
   assert(stripMarkers(en.html).includes('Hello, RoseTack - this sentence was translated with a variable.'), '$t interpolates {name} variables');
   assert(stripMarkers(zh.html).includes('这一页说你的语言'), 'the zh route renders the zh dictionary');
@@ -1143,7 +1153,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   // check: the 10KB+ bundle must not be inlined. The ceiling carries the inline
   // bootstrap's navigation surface (scroll, fragment, focus) - still an order
   // of magnitude below the bundle it exists to keep out.
-  assert(splitDoc.length < 6400, `the split document stays small (${splitDoc.length} bytes - the bundle is not in it; the bootstrap grows with shell features, the bundle would add 10KB+)`);
+  assert(splitDoc.length < 8000, `the split document stays small (${splitDoc.length} bytes - the bundle is not in it; the bootstrap grows with shell features, the bundle would add 10KB+)`);
   const splitBlocks = [...splitDoc.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
   const splitBoot = splitBlocks.find((b) => b.includes("from '/client.js"))!;
   const splitHash = createHash('sha256').update(splitBoot, 'utf-8').digest('base64');
