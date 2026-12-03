@@ -46,6 +46,15 @@ declare function $query(): Record<string, string>;
 
 declare function $t(key: string, vars?: Record<string, string | number>): string;
 
+/** Locale-aware number formatting (`Intl.NumberFormat`), using the current [lang]. */
+declare function $num(value: number, options?: Intl.NumberFormatOptions): string;
+
+/** Locale-aware date formatting (`Intl.DateTimeFormat`); the default time zone is UTC so SSR and the client agree. */
+declare function $date(value: Date | number | string, options?: Intl.DateTimeFormatOptions): string;
+
+/** Locale-aware relative time ("3 days ago"); `now` pins the reference instant. */
+declare function $rel(value: Date | number | string, now?: Date | number): string;
+
 /** 'rtl' for a right-to-left locale (ar, he, fa, ur, ...), 'ltr' otherwise. */
 declare function localeDir(lang: string): string;
 

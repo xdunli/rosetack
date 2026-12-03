@@ -32,6 +32,17 @@
   function role() {
     return $t('about.role', { who: 'rose' });
   }
+  // Intl helpers share $t's locale signal: numbers, dates and relative time
+  // format for the [lang] route, and SSR/client print the same bytes.
+  function price() {
+    return $num(1234.5);
+  }
+  function day() {
+    return $date(Date.UTC(2020, 0, 2, 3, 4, 5), { year: 'numeric', month: '2-digit', day: '2-digit' });
+  }
+  function ago() {
+    return $rel(Date.UTC(2020, 0, 1), Date.UTC(2020, 0, 4));
+  }
 </script>
 
 <head>
@@ -68,5 +79,9 @@
   <p>{plural(7)}</p>
   <p>{ordinal()}</p>
   <p>{role()}</p>
+  <h2>Intl helpers</h2>
+  <p class="rnum">{price()}</p>
+  <p class="rdate">{day()}</p>
+  <p class="rrel">{ago()}</p>
   <p><a href="/about">Back to the plain About page</a></p>
 </div>

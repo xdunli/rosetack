@@ -2273,6 +2273,72 @@ export function $t(key: string, vars?: Record<string, string | number>): string 
   return out;
 }
 
+/** The locale of the page being rendered: the [lang] route param, else the default. */
+function currentLocale(): string {
+  const c = localeCell.value;
+  const [lang] = state('lang', c.def);
+  return lang();
+}
+
+/**
+ * Locale-aware number formatting: `$num(1234.5)` -> "1,234.5" (en),
+ * "1 234,5" (fr), Arabic-Indic digits in ar. Options are Intl.NumberFormat's.
+ */
+export function $num(value: number, options?: Intl.NumberFormatOptions): string {
+  try {
+    return new Intl.NumberFormat(currentLocale(), options).format(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/**
+ * Locale-aware date formatting. The default time zone is UTC so the server
+ * render and the client resume print the same string; pass `{ timeZone }` to
+ * format in a specific zone (or the visitor's, from an onMount).
+ */
+export function $date(value: Date | number | string, options?: Intl.DateTimeFormatOptions): string {
+  const date = value instanceof Date ? value : new Date(value);
+  if (!isFinite(date.getTime())) return '';
+  const opts: Intl.DateTimeFormatOptions = options && options.timeZone ? options : { ...options, timeZone: 'UTC' };
+  try {
+    return new Intl.DateTimeFormat(currentLocale(), opts).format(date);
+  } catch {
+    return '';
+  }
+}
+
+const REL_UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
+  ['year', 31536000],
+  ['month', 2592000],
+  ['week', 604800],
+  ['day', 86400],
+  ['hour', 3600],
+  ['minute', 60],
+  ['second', 1],
+];
+
+/**
+ * Locale-aware relative time: `$rel(past)` -> "3 days ago". The second
+ * argument is the reference instant (defaults to now) and exists so a test,
+ * or an SSR render, can pin the answer.
+ */
+export function $rel(value: Date | number | string, now: Date | number = Date.now()): string {
+  const then = value instanceof Date ? value.getTime() : typeof value === 'string' ? new Date(value).getTime() : value;
+  const base = now instanceof Date ? now.getTime() : now;
+  if (!isFinite(then) || !isFinite(base)) return '';
+  const seconds = Math.round((then - base) / 1000);
+  const abs = Math.abs(seconds);
+  const pick = REL_UNITS.find(([, s]) => abs >= s) ?? (['second', 1] as [Intl.RelativeTimeFormatUnit, number]);
+  const unit = pick[0];
+  const size = pick[1];
+  try {
+    return new Intl.RelativeTimeFormat(currentLocale(), { numeric: 'auto' }).format(Math.round(seconds / size), unit);
+  } catch {
+    return '';
+  }
+}
+
 const STORES: Map<string, { value: unknown; subs: Set<Subscriber> }> = shared('__rosetack_stores', () => new Map());
 // The SSE transport for $store - shared like the dispatcher and the refresh hook: it is
 // installed once per page by the client entry …
