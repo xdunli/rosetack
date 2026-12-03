@@ -1603,6 +1603,16 @@ export function clearRequestState(): void {
   renderMaps().data.clear();
   pendingDeltas.clear();
   renderMaps().seeded.clear();
+}
+
+/**
+ * Explicitly drop every cached loader() result. The BFF cache is keyed by the
+ * caller's key and is intentionally NOT cleared by clearRequestState(): the
+ * whole point is to dedupe backend calls across renders, so a slow request's
+ * in-flight promise must survive the next render's state reset. Call this
+ * when a full flush is actually wanted (e.g. after an upstream deploy).
+ */
+export function clearLoaderCache(): void {
   bffCache.clear();
 }
 
@@ -1765,6 +1775,21 @@ type ContextStore = {
 let contextStore: ContextStore | null = null;
 
 /**
+ * Whether a per-request async-local context store has been installed.
+ *
+ * The CLI edge adapter lives in a different module graph from the generated
+ * server bundle, so it cannot import this module's `contextStore` binding
+ * (and the generated server.js re-exports only installContextStore). The flag
+ * is mirrored on globalThis by installContextStore() so the adapter can read
+ * it at request time: with a store each chain carries its own maps and query
+ * bag and the edge request queue is unnecessary; without one the queue is
+ * still required for correctness.
+ */
+export function hasContextStore(): boolean {
+  return (globalThis as any).__rosetack_hasContextStore === true;
+}
+
+/**
  * The render-local maps for the CURRENT async chain.
  *
  * isolateRender() used to swap module-level `dataCache` / `signalMap` and
@@ -1814,6 +1839,7 @@ function renderMaps(): RenderMaps {
  */
 export function installContextStore(store: ContextStore | null): void {
   contextStore = store;
+  (globalThis as any).__rosetack_hasContextStore = store !== null;
 }
 
 export function getContext(): Record<string, unknown> {

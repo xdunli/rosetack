@@ -92,6 +92,19 @@ const withEdgeQueue = <T>(fn: () => Promise<T>): Promise<T> => {
 };
 
 /**
+ * Run one request unit. Under a per-request async-local context store (Node,
+ * installed by prod-server on the SSR module after this handler is created)
+ * each chain carries its own maps and query bag, so the global queue is not
+ * needed and would needlessly cap throughput at one request at a time. The
+ * flag is mirrored on globalThis by the runtime's installContextStore(); it
+ * is read here at request time, not at handler creation, because the store is
+ * installed just after createEdgeHandler() resolves. Edge/client runtimes
+ * have no store, so they keep the queue and its correctness guarantee.
+ */
+const runRequestUnit = <T>(fn: () => Promise<T>): Promise<T> =>
+  (globalThis as any).__rosetack_hasContextStore === true ? fn() : withEdgeQueue(fn);
+
+/**
  * Create a fetch handler from a built rosetack project.
  * @param outDir directory containing server.js and client.js
  * @param preloaded for runtimes with NO filesystem (Cloudflare Workers /
@@ -200,7 +213,7 @@ export async function createEdgeHandler(
     }
     // setQuery onward: the serialized unit. The streaming branch returns as soon as the
     // Response exists (its start() is lazy and runs outside the queue) …
-    return withEdgeQueue(async () => {
+    return runRequestUnit(async () => {
     mod.setQuery?.(Object.fromEntries(searchParams));
     const hookCtx = mod.hasRequestHooks || mod.hasResponseHooks
       ? { request, url: new URL(request.url), method: request.method, pathname, state: {} as Record<string, unknown> }
