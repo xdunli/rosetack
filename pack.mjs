@@ -22,6 +22,23 @@ const OUT = 'dist-cli';
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(OUT, { recursive: true });
 
+// The .d.ts files ship verbatim ("files" in package.json) and esbuild never reads them, so a
+// triple-slash directive that lost a slash - `// / <reference lib="dom" />` - silently degrades
+// into a plain comment: downstream projects then lose lib.dom / @types/node and get
+// "Cannot find name 'HTMLElement'" inside our own declarations. Nothing else here would notice.
+for (const file of fs.readdirSync('src/types').filter((name) => name.endsWith('.d.ts'))) {
+  const lines = fs.readFileSync(`src/types/${file}`, 'utf8').split('\n');
+  const at = lines.findIndex((line) => /^\/\/\s+\/\s*<reference/.test(line));
+  if (at !== -1) {
+    console.error(
+      `\npack failed: src/types/${file}:${at + 1} is a commented-out directive:\n` +
+      `  ${lines[at].trim()}\n` +
+      `  Fix: one directive per line, three slashes - /// <reference lib="dom" />\n` +
+      ` Re-pack after fixing.`);
+    process.exit(1);
+  }
+}
+
 const entries = [
   ['src/cli/index.ts', `${OUT}/rosetack.mjs`, true],
   ['src/cli/edge.ts', `${OUT}/edge.mjs`, false],

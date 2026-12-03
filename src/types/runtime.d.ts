@@ -1,4 +1,5 @@
-// / <reference lib="dom" /> / <reference types="node" />
+/// <reference lib="dom" />
+/// <reference types="node" />
 /**
  * Types for `rosetack/runtime` - the runtime surface a page's compiled script
  * and the generated server entry both draw on: signals, stores, effects,
