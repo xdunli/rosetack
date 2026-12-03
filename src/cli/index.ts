@@ -2157,7 +2157,10 @@ function copyTemplate(dir: string, name: string, display: string): void {
   const src = fs.existsSync(shipped) ? shipped : path.resolve(name);
   if (!fs.existsSync(src) || !fs.statSync(src).isDirectory()) {
     const available = base ? fs.readdirSync(base).join(', ') : '(none found)';
-    console.error(`rosetack: no template '${name}' - available: ${available} (or pass a path to any project directory)`);
+    const hint = base
+      ? ''
+      : `\n  this install ships no official templates - clone https://github.com/xdunli/rosetack and pass the path:\n  rosetack new <name> --template ./rosetack/templates/blog`;
+    console.error(`rosetack: no template '${name}' - available: ${available} (or pass a path to any project directory)${hint}`);
     process.exit(1);
   }
   fs.cpSync(src, dir, {
@@ -2211,8 +2214,9 @@ async function scaffold(): Promise<void> {
   const template = tplIdx >= 0 ? args[tplIdx + 1] : null;
   const name = args.find((a, i) => !a.startsWith('-') && i !== (tplIdx >= 0 ? tplIdx + 1 : -1));
   if (!name || (tplIdx >= 0 && !template)) {
-    const available = templatesDir() ? fs.readdirSync(templatesDir()!).join(', ') : 'blog, api, admin, site';
-    console.log(`Usage: rosetack new <name> [--template <name>]   (creates <name>/ with a page that builds; --template copies an official template - ${available} - or any project directory)`);
+    const base = templatesDir();
+    const shipped = base ? `an official template (${fs.readdirSync(base).join(', ')})` : 'a project directory (this install ships no official templates)';
+    console.log(`Usage: rosetack new <name> [--template <name|path>]   (creates <name>/ with a page that builds; --template copies ${shipped}, or any project directory)`);
     return;
   }
   const dir = path.resolve(name);
@@ -2539,6 +2543,15 @@ async function doctorCmd(): Promise<void> {
   localBin('cap', 'cap', 'no Capacitor CLI');
   localBin('cordova', 'cordova', 'no Cordova CLI');
   localBin('ionic', 'ionic', 'no Ionic CLI');
+  // `new --template blog` needs a templates/ directory; the npm tarball ships
+  // none on purpose (the pack test asserts it), so this row states where the
+  // checkout has to come from instead of failing later with "(none found)".
+  const templates = templatesDir();
+  rows.push({
+    name: 'templates',
+    ok: !!templates,
+    note: templates ? templates : 'not in this install - clone the repo and pass --template <path>',
+  });
   console.log('rosetack doctor:');
   for (const row of rows) console.log(`  ${row.ok ? '✓' : '·'} ${row.name.padEnd(9)} ${row.note}`);
   const missing = rows.filter((r) => !r.ok).length;
