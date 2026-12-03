@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/signal"
 	"path"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,7 +87,14 @@ func etagOf(body []byte) string {
 func writeBody(w http.ResponseWriter, r *http.Request, name string, body []byte, encoding string, etag string) {
 	h := w.Header()
 	h.Set("Content-Type", mimeOf(name))
-	h.Set("Cache-Control", "public, max-age=3600")
+	// A content-hashed asset can never change under its own URL - the bundler
+	// writes a new name when the bytes move. An hour would send every repeat
+	// visitor back to revalidate a file that is already immutable.
+	if hashedAsset.MatchString(path.Base(name)) {
+		h.Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		h.Set("Cache-Control", "public, max-age=3600")
+	}
 	h.Set("ETag", etag)
 
 	if strings.HasPrefix(mimeOf(name), "text/html") {
@@ -261,6 +269,10 @@ func mimeOf(name string) string {
 	}
 	return "application/octet-stream"
 }
+
+// hashedAsset matches the bundler's content-hash suffix (client-9f3a1c2d.js).
+// Only the hash shape earns `immutable`; a hand-named logo.png keeps an hour.
+var hashedAsset = regexp.MustCompile(`-[0-9a-f]{8,}\.`)
 
 type headerRule struct {
 	Pattern string            `json:"pattern"`

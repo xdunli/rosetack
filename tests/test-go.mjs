@@ -72,10 +72,15 @@ const dotFile = join(dotDir, 'dot-probe.txt');
 const dotBytes = 'dotfile embed probe\n';
 mkdirSync(dotDir, { recursive: true });
 writeFileSync(dotFile, dotBytes);
+// A content-hashed name is a different caching contract: the URL changes when
+// the bytes change, so the binary may call it immutable.
+const hashedProbe = join('dist', 'public', 'probe-9f3a1c2d.js');
+writeFileSync(hashedProbe, '/* hashed asset probe */\n');
 // The try/finally cleanup is unreachable for an assert failure BEFORE the server starts
 // (assert calls process.exit).
 process.on('exit', () => {
   rmSync(dotDir, { recursive: true, force: true });
+  rmSync(hashedProbe, { force: true });
   if (existsSync(dotDir)) {
     console.error(`FAIL: dotfile probe leaked to ${dotDir}`);
     process.exitCode = 1;
@@ -238,8 +243,16 @@ try {
   const diskIcon = readFileSync(join('dist', 'public', 'icons', 'rose.svg'));
   assert(servedIcon.equals(diskIcon), `the nested asset keeps its bytes (served ${servedIcon.length} B vs disk ${diskIcon.length} B)`);
   assert(servedIcon.toString('utf8').includes('</svg>'), 'the nested asset is complete, not truncated');
-  const flatLogo = await fetch(BASE + '/public/logo.svg');
+  const flatLogo = await fetch(BASE + '/public/logo.svg',
+    { headers: { 'accept-encoding': 'identity' } });
   assert(flatLogo.status === 200, 'the flat public/ asset still serves beside the nested one');
+  assert(flatLogo.headers.get('cache-control') === 'public, max-age=3600', 'a hand-named asset keeps the one-hour default');
+  const hashedProbeRes = await fetch(BASE + '/public/probe-9f3a1c2d.js');
+  assert(hashedProbeRes.status === 200, 'the planted content-hashed asset serves');
+  assert(
+    hashedProbeRes.headers.get('cache-control') === 'public, max-age=31536000, immutable',
+    `a content-hashed asset is immutable (got ${hashedProbeRes.headers.get('cache-control')})`,
+  );
   const logoFull = await fetch(BASE + '/public/logo.svg', { headers: { 'accept-encoding': 'identity' } });
   const logoBytes = Buffer.from(await logoFull.arrayBuffer());
   assert(logoFull.headers.get('accept-ranges') === 'bytes', 'a static asset advertises byte ranges');
