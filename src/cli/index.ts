@@ -377,7 +377,7 @@ async function build(): Promise<void> {
   // `--pages /a,/blog/:id` prunes the tree to a route subset (a desktop
   // client ships no /admin document and no admin JS).
   const onlyPages = (flagArg('--pages') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
-  const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs') });
+  const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs'), sourcemap: argv.includes('--sourcemap') });
   // Before anything serves it: every emitted JS file must be JavaScript, not TS that
   // happens to look like it - the server bundle …
   await assertEmittedJsParseable(OUT_DIR);

@@ -1649,8 +1649,15 @@ fs.writeFileSync(path.join(tagDir, 'src', 'pages', 'limited-action.rose'), `<scr
 </script>
 <form method="POST"><input name="v" value="1"><button>send</button></form>
 `);
-const tagBuilt = await run(['build', '--analyze'], tagDir);
+const tagBuilt = await run(['build', '--analyze', '--sourcemap'], tagDir);
 assert(tagBuilt.code === 0, `the conditional-tag fixture builds (stderr: ${tagBuilt.err.slice(0, 200)})`);
+const clientMap = path.join(tagDir, 'dist', 'client.js.map');
+assert(fs.existsSync(clientMap), '--sourcemap writes client.js.map beside the bundle');
+const clientMapJson = JSON.parse(fs.readFileSync(clientMap, 'utf8'));
+assert(Array.isArray(clientMapJson.sources) && clientMapJson.sources.length > 0, 'the sourcemap names its sources');
+assert(fs.readFileSync(path.join(tagDir, 'dist', 'client.js'), 'utf8').includes('sourceMappingURL=client.js.map'), 'the bundle points at its map');
+const tagHeaders = JSON.parse(fs.readFileSync(path.join(tagDir, 'dist', 'headers.json'), 'utf8'));
+assert(/sha256-/.test(tagHeaders.default['Content-Security-Policy'] ?? ''), 'the CSP still pins the inline script by hash');
 assert(tagBuilt.out.includes('largest assets:'), 'build --analyze lists the largest assets');
 const analyzeReport = JSON.parse(fs.readFileSync(path.join(tagDir, '.rosetack-build', 'analyze.json'), 'utf8'));
 assert(Array.isArray(analyzeReport.top) && analyzeReport.top.length > 0, 'the analyze report ranks the assets');

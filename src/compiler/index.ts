@@ -5877,7 +5877,7 @@ export async function assertEmittedJsParseable(outDir: string, warnings: string[
   for (const file of (await walk(outDir)).sort()) await assertJsParseable(file);
 }
 
-export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
+export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean; sourcemap?: boolean } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
   // The scans below return paths joined onto `root`, and every import is resolved with
   // `path.resolve` (absolute).
   const root = path.resolve(rootArg);
@@ -6111,6 +6111,10 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
   // The createRequire shim, injected into a bundle that really calls require() (a CJS
   // dependency doing a dynamic require of a node builtin).
   const REQUIRE_SHIM = "import { createRequire as __cr } from 'node:module'; import { fileURLToPath as __f2p } from 'node:url'; import { dirname as __dn } from 'node:path'; const require = __cr(import.meta.url); const __filename = __f2p(import.meta.url); const __dirname = __dn(__filename);";
+  // --sourcemap: esbuild writes <out>.map beside every emitted bundle and appends
+  // //# sourceMappingURL to it. Off by default - a deploy that ships maps also
+  // ships its sources to anyone who opens devtools.
+  const maps = opts.sourcemap ? { sourcemap: 'linked' as const } : {};
   // prod.mjs is the serverless/Vercel entry - the dev server and `rosetack serve`
   // run server.js, so a dev hot-rebuild never needs it.
   const prodBuild: Promise<esbuild.BuildResult> = incremental
@@ -6127,6 +6131,7 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
       },
       ...TS_LOADER,
       ...(minify ? { minify: true, keepNames: true } : {}),
+      ...maps,
     }, incremental);
   runtimeBuild.catch(() => {});
   prodBuild.catch(() => {});
@@ -6145,6 +6150,7 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
       banner: { js: "const __rosetackMetaUrl = require('node:url').pathToFileURL(__filename).href;" },
       ...TS_LOADER,
       ...(minify ? { minify: true, keepNames: true } : {}),
+      ...maps,
     }, incremental));
     for (const b of cjsBuilds) b.catch(() => {});
   }
@@ -7545,6 +7551,7 @@ export { installContextStore };
     // calls require().
     ...TS_LOADER,
     ...(minify ? { minify: true, keepNames: true } : {}),
+    ...maps,
   }, incremental);
   bundleBuilds.catch(() => {}); // an esbuild failure in the window before the await below must surface there, not as a fatal unhandled rejection
   if (opts.cjs) {
@@ -7557,6 +7564,7 @@ export { installContextStore };
       write: true,
       ...TS_LOADER,
       ...(minify ? { minify: true, keepNames: true } : {}),
+      ...maps,
     }, incremental));
     cjsBuilds[cjsBuilds.length - 1].catch(() => {});
   }
@@ -8245,6 +8253,7 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
       format: 'esm',
       platform: 'browser',
       minify: true,
+      ...maps,
       write: true,
       ...TS_LOADER,
     }, incremental);
@@ -8281,6 +8290,7 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
         format: 'esm',
         platform: 'browser',
         minify: true,
+        ...maps,
         write: true,
         ...TS_LOADER,
       }, incremental));
@@ -8300,6 +8310,7 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
           format: 'esm',
           platform: 'browser',
           minify: true,
+          ...maps,
           splitting: true,
           outdir: outDir,
           entryNames: 'client',
@@ -8315,6 +8326,7 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
         format: 'esm',
         platform: 'browser',
         minify: true,
+        ...maps,
         write: true,
         ...TS_LOADER,
       }, incremental);
