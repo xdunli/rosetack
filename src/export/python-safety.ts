@@ -50,16 +50,56 @@ function pyParseArgs(script: string): string[] {
   return ['-X', 'utf8', '-c', script];
 }
 
-/** Parse a Python module with the real interpreter; return the error text or ''. */
-function astError(src: string): string {
-  const r = spawnSync(pythonBin(), pyParseArgs('import ast,sys; ast.parse(sys.stdin.read())'), {
-    input: src,
-    encoding: 'utf8',
-    timeout: 15000,
+/**
+ * Mark the indices that sit inside a string literal or a comment. Generated
+ * modules mix Python (\`#\`) and leftover JavaScript (\`//\`) comments; triple
+ * quotes may span lines, single/double quotes stop at the end of the line.
+ */
+function stringOrCommentMask(src: string): Uint8Array {
+  const mask = new Uint8Array(src.length);
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '#' || (ch === '/' && src[i + 1] === '/')) {
+      while (i < src.length && src[i] !== '\n') { mask[i] = 1; i++; }
+      continue;
+    }
+    const ch3 = ch + ch + ch;
+    const triple = (ch === "'" || ch === '"') && src.slice(i, i + 3) === ch3;
+    const quote = triple ? ch3 : (ch === "'" || ch === '"' || ch === '\x60') ? ch : '';
+    if (!quote) { i++; continue; }
+    const width = quote.length;
+    for (let k = 0; k < width && i < src.length; k++, i++) mask[i] = 1;
+    while (i < src.length) {
+      const c = src[i];
+      if (c === '\\') { mask[i++] = 1; if (i < src.length) mask[i++] = 1; continue; }
+      if (triple && src.slice(i, i + width) === quote) {
+        for (let k = 0; k < width && i < src.length; k++, i++) mask[i] = 1;
+        break;
+      }
+      if (!triple && (c === quote || c === '\n')) { mask[i++] = 1; break; }
+      mask[i++] = 1;
+    }
+  }
+  return mask;
+}
+
+/** Apply a regex only at code positions; \`$1\` in \`to\` expands like String.replace. */
+function replaceInCode(src: string, re: RegExp, to: string): string {
+  const mask = stringOrCommentMask(src);
+  return src.replace(re, (matched: string, ...rest: unknown[]) => {
+    const offset = rest[rest.length - 2] as number;
+    if (mask[offset]) return matched;
+    return to.replace(/\$(\d)/g, (_m, n: string) => String(rest[Number(n) - 1] ?? ''));
   });
-  if (r.status === 0) return '';
-  const line = (r.stderr || '').split('\n').filter((l) => l.includes('line') || /Error/.test(l)).slice(-2).join(' ').trim();
-  return line || (r.error ? String(r.error) : 'python AST parse failed');
+}
+
+/** Blank string/comment contents so leftover detectors only inspect code. */
+function codeOnly(line: string): string {
+  const mask = stringOrCommentMask(line);
+  let out = '';
+  for (let i = 0; i < line.length; i++) out += mask[i] ? ' ' : line[i];
+  return out;
 }
 
 /**
@@ -116,7 +156,7 @@ export function repairPythonSource(src: string): { code: string; applied: string
     [/\belse if\b/g, 'elif', 'else-if'],
   ];
   for (const [re, to, name] of fixes) {
-    const next = code.replace(re, to as string);
+    const next = replaceInCode(code, re, to);
     if (next !== code) { mark(name); code = next; }
   }
 
@@ -172,7 +212,7 @@ export function repairPythonSource(src: string): { code: string; applied: string
   code = code.replace(/^(\s*)try:\s*\n(?:\s*#[^\n]*\n)*((?:\1    #[^\n]*\n)*)(?=\1except|\1finally|\S)/gm,
     (_m, ind: string) => `${ind}try:\n${ind}    pass  # rosetack: empty try\n`);
 
-  // 9) `.key` attribute access on dicts is accepted at runtime by the kit's dict wrapper;
+  // 11) `.key` attribute access on dicts is accepted at runtime by the kit's dict wrapper;
   // leave as-is (rosetack.py's helpers coerce).
   if (code.includes('?.')) { mark('optional-chain'); code = code.replace(/\?\./g, '.'); }
 
@@ -202,7 +242,8 @@ export function repairPythonSource(src: string): { code: string; applied: string
     // Generated widget-tree assignments create local widget handles (`__b1 =
     // rose_button(...)`).
     if (/^\s*__\w+\s*=\s*(?:tk\.|ttk\.|rose_|__)/.test(line)) return line;
-    if (jsLeftover.some((re) => re.test(line))) {
+    const codeLine = codeOnly(line);
+    if (jsLeftover.some((re) => re.test(codeLine))) {
       mark('bulk-neutralize');
       const indent = /^(\s*)/.exec(line)?.[1] ?? '';
       return `${indent}pass  # rosetack: JS-only statement (web build keeps it)`;
@@ -219,7 +260,7 @@ export function repairPythonSource(src: string): { code: string; applied: string
     if (!t || t.startsWith('#')) return line;
     if (/^\s*(?:def |async def |class |if |elif |else\s*:|try\s*:|except|finally\s*:|for |while |with )/.test(line)) return line;
     if (/^\s*__\w+\s*=\s*(?:tk\.|ttk\.|rose_|__)/.test(line)) return line;
-    if (!exprBad.test(line)) return line;
+    if (!exprBad.test(codeOnly(line))) return line;
     mark('expression-neutralize');
     const ind = /^(\s*)/.exec(line)?.[1] ?? '';
     const isReturn = t.startsWith('return ') || t.startsWith('return(');
@@ -279,7 +320,7 @@ export function repairPythonSource(src: string): { code: string; applied: string
   const jsHeaderToken = /\.test\(|\.indexOf\(|\.includes\(|\.startsWith\(|\bNumber\.|\bMath\.|\bparseInt\(|\bparseFloat\(|\btypeof\b|\binstanceof\b|\bvoid\b|\?|=>|\bawait\b|\bNaN\b|\bundefined\b|\bdocument\.|\bwindow\.|\bfetch\s*\(/;
   let normalized = code.split('\n').map((line) => {
     const t = line.trim();
-    if (!t || t.startsWith('#') || !jsHeaderToken.test(line)) return line;
+    if (!t || t.startsWith('#') || !jsHeaderToken.test(codeOnly(line))) return line;
     const ind = /^(\s*)/.exec(line)?.[1] ?? '';
     if (/^\s*if\s/.test(line)) return `${ind}if True:`;
     if (/^\s*elif\s/.test(line)) return `${ind}elif True:`;
@@ -539,7 +580,8 @@ export function validatePythonModule(src: string, file: string, warnings: string
   // Step 3: bounded line repair for whatever remains (mostly widget-tree
   // expressions). Structural headers are never removed.
   let last = '';
-  for (let round = 0; round < 80; round++) {
+  for (let round = 0; round < 60; round++) {
+    const prev = code;
     const err = astParseError(code);
     if (!err.text) { last = ''; break; }
     last = err.text;
@@ -551,6 +593,7 @@ export function validatePythonModule(src: string, file: string, warnings: string
     if (/expected an indented block/i.test(err.text)) {
       ls.splice(idx + 1, 0, `${ind}    pass  # rosetack: empty block`);
       code = ls.join('\n');
+      if (code === prev) break;
       continue;
     }
     if (/^\s*(?:def |class |if |elif |else\s*:|try\s*:|except|finally\s*:|for |while |with )/.test(line)) {
@@ -559,10 +602,12 @@ export function validatePythonModule(src: string, file: string, warnings: string
       if (j < ls.length) ls[j] = `${/^(\s*)/.exec(ls[j])?.[1] ?? ind}pass  # rosetack: unsupported statement`;
       else ls[idx] = `${ind}pass  # rosetack: orphan header`;
       code = ls.join('\n');
+      if (code === prev) break;
       continue;
     }
     ls[idx] = `${ind}pass  # rosetack: unsupported statement`;
     code = ls.join('\n');
+    if (code === prev) break;
   }
 
   if (last) {
@@ -580,7 +625,8 @@ export function validatePythonModule(src: string, file: string, warnings: string
     let finalErr = astParseError(code);
     // Still unparsable? Keep the module's structure (imports, STATE, def signatures,
     // widget-tree assignments) and drop ONLY the offending lines …
-    for (let pass = 0; pass < 400 && finalErr.text; pass++) {
+    for (let pass = 0; pass < 60 && finalErr.text; pass++) {
+      const prev = code;
       const cur = code.split('\n');
       const at = Math.max(0, Math.min(cur.length - 1, finalErr.line - 1));
       const line = cur[at];
@@ -597,6 +643,7 @@ export function validatePythonModule(src: string, file: string, warnings: string
         cur[at] = `${ind}pass  # rosetack: unparsable line dropped`;
       }
       code = cur.join('\n');
+      if (code === prev) break;
       finalErr = astParseError(code);
     }
     if (!finalErr.text) last = '';
@@ -614,16 +661,29 @@ export function validatePythonModule(src: string, file: string, warnings: string
 }
 
 interface AstErr { line: number; text: string }
+const astParseCache = new Map<string, AstErr>();
 function astParseError(src: string): AstErr {
+  // The repair loops re-parse the same source many times; skip the spawn
+  // unless the bytes actually changed. Include the interpreter in the key.
+  const key = JSON.stringify([pythonBin(), src]);
+  const hit = astParseCache.get(key);
+  if (hit) return hit;
   const r = spawnSync(pythonBin(), pyParseArgs(
     'import ast,sys\ntry:\n ast.parse(sys.stdin.read())\nexcept SyntaxError as e:\n print(e.lineno or 1); print(e.msg)\nexcept Exception as e:\n print(1); print(str(e))'), {
     input: src, encoding: 'utf8', timeout: 15000,
   });
-  if (r.status === 0 && !(r.stdout || '').trim()) return { line: 0, text: '' };
-  const out = (r.stdout || '').split('\n');
-  const line = parseInt(out[0] || '1', 10) || 1;
-  const text = (out.slice(1).join(' ') || r.stderr || 'parse failed').trim();
-  return { line, text };
+  let err: AstErr;
+  if (r.status === 0 && !(r.stdout || '').trim()) err = { line: 0, text: '' };
+  else {
+    const out = (r.stdout || '').split('\n');
+    err = {
+      line: parseInt(out[0] || '1', 10) || 1,
+      text: (out.slice(1).join(' ') || r.stderr || 'parse failed').trim(),
+    };
+  }
+  if (astParseCache.size > 2048) astParseCache.delete(astParseCache.keys().next().value as string);
+  astParseCache.set(key, err);
+  return err;
 }
 
 function scanDefBlocks(lines: string[]): Array<{ start: number; end: number; header: string; indent: string }> {
