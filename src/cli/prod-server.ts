@@ -9,6 +9,7 @@ import zlib from 'node:zlib';
 import { promisify } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
+import { fnv1a32 } from '../hash.js';
 import { createEdgeHandler } from './edge.ts';
 import { requestOrigin } from './origin.ts';
 import { hotVaryValues } from './hot-vary.js';
@@ -238,15 +239,6 @@ function writeAccessLine(req: any, res: any, bytes: number): void {
   console.log(`${new Date().toISOString().slice(0, 19)}Z ${req.method} ${req.url} ${res.statusCode} ${bytes}B`);
 }
 
-function fnv(s: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < s.length; i++) {
-    h ^= s.charCodeAt(i);
-    h = (h * 0x01000193) >>> 0;
-  }
-  return h.toString(16);
-}
-
 // Normalize a request target: absolute-form request lines (proxy style, which
 // RFC allows) must not be joined onto an origin twice - strip to path+search.
 function relTarget(u: string): string {
@@ -264,7 +256,7 @@ function relTarget(u: string): string {
 // The hot cache is a SHARED store, so its key must name the representation exactly: same
 // path, same cookie, same negotiated language.
 function hotKey(pathname: string, cookieHeader: string, dims: string[]): string {
-  return pathname + '|' + fnv(cookieHeader + '\u0000' + dims.join('\u0000'));
+  return pathname + '|' + fnv1a32(cookieHeader + '\u0000' + dims.join('\u0000'));
 }
 
 // The headers the matched route declared with `export const hotVary`. Matching is on

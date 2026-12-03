@@ -80,7 +80,7 @@ function parseJpeg(filePath: string): ImageDims | null {
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
         // SOF: precision(1) height(2) width(2) at offset 5
         const seg = Buffer.alloc(8);
-        fs.readSync(fd, seg, 0, 8, pos + 4);
+        if (fs.readSync(fd, seg, 0, 8, pos + 4) < 8) return null;
         return { width: seg.readUInt16BE(3), height: seg.readUInt16BE(1) };
       }
       pos += 2 + len;

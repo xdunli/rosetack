@@ -20,6 +20,7 @@ export function parseFrontmatter(raw: string): {
   frontmatter: Record<string, string | string[]>;
   body: string;
 } {
+  raw = raw.replace(/^\uFEFF/, "");
   if (!raw.startsWith("---")) return { frontmatter: {}, body: raw };
   const end = raw.indexOf("\n---", 3);
   if (end < 0) return { frontmatter: {}, body: raw };
@@ -47,13 +48,30 @@ function interpolate(md: string, vars: Record<string, unknown>): string {
   });
 }
 
+/** Escape a value for HTML text or a quoted attribute (& first, then the rest). */
+function esc(v: unknown): string {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+}
+
+/** Keep relative links plus http/https/mailto; drop script-like schemes. */
+function safeLinkUrl(url: string): string | null {
+  const normalized = url.replace(/[\u0000-\u0020\u007f]/g, "").toLowerCase();
+  if (/^[a-z][a-z0-9+.-]*:/.test(normalized) && !/^(https?:|mailto:)/.test(normalized)) return null;
+  return url;
+}
+
 export function renderMarkdown(md: string, vars?: Record<string, unknown>): string {
   if (vars) md = interpolate(md, vars);
   const blocks: string[] = [];
   // fenced code blocks first: stash them, placeholder back in later
   let src = md.replace(/```(\w*)\n([\s\S]*?)```/g, (_m, lang, code) => {
     blocks.push(
-      `<pre data-lang="${lang}"><code>${code
+      `<pre data-lang="${esc(lang)}"><code>${code
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")}</code></pre>`,
@@ -62,17 +80,14 @@ export function renderMarkdown(md: string, vars?: Record<string, unknown>): stri
   });
 
   const inline = (s: string) =>
-    s
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
+    esc(s)
       .replace(/`([^`]+)`/g, "<code>$1</code>")
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/\*([^*]+)\*/g, "<em>$1</em>")
-      .replace(
-        /\[([^\]]+)\]\(([^)]+)\)/g,
-        '<a href="$2" rel="noopener">$1</a>',
-      );
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label: string, url: string) => {
+        const safe = safeLinkUrl(url);
+        return safe ? `<a href="${safe}" rel="noopener">${label}</a>` : label;
+      });
 
   const out: string[] = [];
   let listOpen: "ul" | "ol" | null = null;
@@ -155,7 +170,9 @@ export function byTag(
 ): Record<string, ContentEntry[]> {
   const out: Record<string, ContentEntry[]> = {};
   for (const e of entries) {
-    for (const t of (e.frontmatter[field] as string[] | undefined) ?? []) {
+    const raw = e.frontmatter[field];
+    const tags = Array.isArray(raw) ? raw : raw ? [String(raw)] : [];
+    for (const t of tags) {
       (out[t] ??= []).push(e);
     }
   }
