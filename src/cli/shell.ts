@@ -169,7 +169,38 @@ function __applyHash() {
   el.scrollIntoView();
   return true;
 }
+// Announcing a client-side navigation, for the visitors who cannot see it
+// happen: mark the region busy while the new document is being built, then move
+// focus to the main content and say the new title in a polite live region.
+// Without this a keyboard user's focus stays on a link that no longer exists
+// and a screen reader has no reason to re-read the page.
+function __announceStart() {
+  const app = document.getElementById('app');
+  if (app) app.setAttribute('aria-busy', 'true');
+}
+function __announceEnd() {
+  try {
+    const app = document.getElementById('app');
+    if (app) app.removeAttribute('aria-busy');
+    const main = document.querySelector('main') || document.querySelector('h1') || app;
+    if (main && main.focus) {
+      if (!main.hasAttribute('tabindex')) main.setAttribute('tabindex', '-1');
+      main.focus({ preventScroll: true });
+    }
+    let live = document.getElementById('__rosetack_live');
+    if (!live) {
+      live = document.createElement('div');
+      live.id = '__rosetack_live';
+      live.setAttribute('role', 'status');
+      live.setAttribute('aria-live', 'polite');
+      live.style.cssText = 'position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0';
+      document.body.appendChild(live);
+    }
+    live.textContent = document.title;
+  } catch (e) { /* focus and announcement are best effort */ }
+}
 function __navigate(pathname, restore) {
+  __announceStart();
   const paint = () => {
     const p = start(__app, pathname);
     if (restore) {
@@ -178,11 +209,11 @@ function __navigate(pathname, restore) {
       const s = history.state || {};
       const y = typeof s.__rosetackScroll === 'number' ? s.__rosetackScroll : 0;
       const land = () => { if (!__applyHash()) window.scrollTo(0, y); };
-      return Promise.resolve(p).then(land, land);
+      return Promise.resolve(p).then(land, land).then(__announceEnd, __announceEnd);
     }
     // a fresh navigation starts at the top, like a full page load
     window.scrollTo(0, 0);
-    return Promise.resolve(p).then(() => { __applyHash(); });
+    return Promise.resolve(p).then(() => { __applyHash(); }).then(__announceEnd, __announceEnd);
   };
   if (document.startViewTransition) {
     return document.startViewTransition(paint).updateCallbackDone;

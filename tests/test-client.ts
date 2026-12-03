@@ -402,6 +402,8 @@ assert(/<style data-rosetack-head="style:#0">\.rfetch/.test(aboutDoc), 'the prer
 assert((aboutDoc.match(/data-rosetack-head="link:alternate@/g) || []).length === 2, 'the prerendered about document carries both same-rel feed links (bug report 2026-10-13)');
 assert(aboutDoc.includes('data-rosetack-head="link:alternate@/api/feed.xml"'), 'the prerendered feed link carries its href-qualified key');
 assert(aboutDoc.includes('<p class="rfetch">data fetches:'), 'the styled element is served with its class');
+assert(aboutDoc.includes('aria-busy'), 'the navigation bootstrap marks the app region busy while a route renders');
+assert(aboutDoc.includes('aria-live'), 'the navigation bootstrap ships a polite live region for the new title');
 const bodyOf = (doc: string) => doc.replace(/<script[\s\S]*?<\/script>/g, '').slice(doc.indexOf('<body>'));
 assert(!/<title|<meta/i.test(bodyOf(aboutDoc)), 'no head content leaks into the prerendered body');
 const blogDoc = readFileSync('dist/blog/1/index.html', 'utf-8');
