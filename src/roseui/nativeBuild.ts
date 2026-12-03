@@ -106,7 +106,7 @@ export function buildTarget(
       // `./gradlew` is an extensionless Unix script: Windows cannot spawn it,
       // but the wrapper directory normally ships gradlew.bat beside it.
       const r = process.platform === 'win32' && winWrapper
-        ? run('cmd.exe', ['/c', 'gradlew.bat', 'assembleDebug'], dir, timeoutMs)
+        ? run('cmd.exe', ['/c', path.join(dir, 'gradlew.bat'), 'assembleDebug'], dir, timeoutMs)
         : run(unixWrapper ? './gradlew' : 'gradle', ['assembleDebug'], dir, timeoutMs);
       return r.ok
         ? { target, status: 'built', artifact: path.join(dir, 'app', 'build', 'outputs', 'apk', 'debug'), detail: r.detail }
