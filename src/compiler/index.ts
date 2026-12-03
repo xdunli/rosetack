@@ -7895,10 +7895,15 @@ async function postForm(body, container, pathname, submitUrl) {
 }
 
 // Call a page's server action by name from any event handler: <button on:click={like}> compiles to $action('like').
+let __rvPendingCount = 0;
 export async function $action(name, e) {
   if (e && e.preventDefault) e.preventDefault();
-  // F34: the pending flag is ordinary signal state - {#if $actionPending()}
-  const [__rvPending, __rvSetPending] = state('actionPending', false);
+  // F34: the pending flag is ordinary signal state - {#if $actionPending()}.
+  // A COUNT, not a flag: two actions in flight are two pending requests, and
+  // the first one to settle must not re-enable a button whose other request is
+  // still running.
+  const [, __rvSetPending] = state('actionPending', false);
+  __rvPendingCount += 1;
   __rvSetPending(true);
   const body = new FormData();
   body.append('__action', name);
@@ -7907,7 +7912,8 @@ export async function $action(name, e) {
   try {
     return await postForm(body, box || undefined, box ? box.getAttribute('data-rosetack') : undefined);
   } finally {
-    __rvSetPending(false);
+    __rvPendingCount = __rvPendingCount > 0 ? __rvPendingCount - 1 : 0;
+    if (__rvPendingCount === 0) __rvSetPending(false);
   }
 }
 // F17: hand the dispatcher to the runtime, so wire() can serve a server action bound to a non-delegated event (on:keydown="$action:save") the same way.
