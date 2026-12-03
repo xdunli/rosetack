@@ -905,18 +905,47 @@ function readBody(req: any, res: any, onDone: (body: any) => void): void {
  * test suites) is not attackable by CSRF - the attack rides the victim's
  * cookies in a browser - so it passes. Returns the refusal, or null.
  */
+/**
+ * The authority a browser used to reach this deployment. A reverse proxy
+ * rewrites Host to the upstream socket and states the public one in
+ * x-forwarded-host; comparing Origin against the raw Host therefore rejects
+ * every form post behind nginx / Fly / Cloud Run while GET keeps working.
+ * An HTML form cannot add that header - only the proxy in front can - so
+ * honouring it does not weaken the check, and ROSETACK_ORIGIN pins it for a
+ * multi-domain deployment that knows its public origin.
+ */
+function requestAuthority(req: any): string {
+  const configured = process.env.ROSETACK_ORIGIN;
+  if (configured) {
+    try { return new URL(configured).host; } catch { /* fall through to the request */ }
+  }
+  try { return new URL(requestOrigin(req, PORT)).host; } catch { return String(req.headers.host || ''); }
+}
+
+/** host:port with the scheme's default port spelled out, so `example.com`,
+ *  `example.com:443` and an Origin of `https://example.com` compare equal. */
+function authorityKey(host: string, scheme: string): string {
+  const fallback = scheme === 'https' ? '443' : '80';
+  const m = /^([^:]+)(?::(\d+))?$/.exec(host.trim().toLowerCase());
+  return m ? `${m[1]}:${m[2] ?? fallback}` : host.trim().toLowerCase();
+}
+
 function crossSiteWrite(req: any): { status: number; body: string } | null {
   const m = req.method;
   if (m !== 'POST' && m !== 'PUT' && m !== 'PATCH' && m !== 'DELETE') return null;
   const origin = req.headers.origin;
   if (origin) {
-    let host: string;
+    let expected: string;
+    let key: string;
     try {
-      host = new URL(origin).host;
+      const u = new URL(origin);
+      expected = requestAuthority(req);
+      key = authorityKey(expected, u.protocol === 'https:' ? 'https' : 'http');
+      const mine = authorityKey(u.host, u.protocol === 'https:' ? 'https' : 'http');
+      return mine === key ? null : { status: 403, body: 'Cross-site request blocked (Origin does not match Host)' };
     } catch {
       return { status: 403, body: 'Cross-site request blocked (unparsable Origin header)' };
     }
-    return host === req.headers.host ? null : { status: 403, body: 'Cross-site request blocked (Origin does not match Host)' };
   }
   const site = req.headers['sec-fetch-site'];
   if (site && site !== 'same-origin' && site !== 'same-site' && site !== 'none') {
