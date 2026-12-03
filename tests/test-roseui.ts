@@ -2336,6 +2336,20 @@ ok('native build reports a real web artifact and skips absent SDKs', () => {  co
 
   const noTree = buildTarget('linux', path.join(out, 'none'), 'RoseTack');
     assert.equal(noTree.status, 'skipped');
+    // A wrapper is the normal local Android toolchain. On Windows the
+    // extensionless Unix script cannot be spawned, so gradlew.bat must win.
+    const androidDir = path.join(out, 'android');
+    const marker = path.join(androidDir, 'built.marker');
+    fs.mkdirSync(androidDir, { recursive: true });
+    if (process.platform === 'win32') {
+      fs.writeFileSync(path.join(androidDir, 'gradlew.bat'), '@echo off\r\necho built > "%~dp0built.marker"\r\n');
+    } else {
+      fs.writeFileSync(path.join(androidDir, 'gradlew'), '#!/bin/sh\necho built > "$(dirname "$0")/built.marker"\n');
+      fs.chmodSync(path.join(androidDir, 'gradlew'), 0o755);
+    }
+    const android = buildTarget('android', out, 'RoseTack');
+    assert.equal(android.status, 'built', `the local gradle wrapper builds (${android.detail})`);
+    assert.ok(fs.existsSync(marker), 'the gradle wrapper actually ran');
   } finally {
     fs.rmSync(out, { recursive: true, force: true });
   }

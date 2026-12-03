@@ -34,8 +34,26 @@ export interface SafetyReport {
   error?: string;
 }
 
-function pythonBin(): string {
-  return process.env.rosetack_PYTHON || 'python3';
+let resolvedPython: string[] | null = null;
+/** The interpreter AND its leading arguments: `py -3` is two tokens on Windows. */
+export function pythonCommand(): string[] {
+  const configured = process.env.rosetack_PYTHON?.trim();
+  if (configured) return configured.split(/\s+/);
+  if (resolvedPython) return resolvedPython;
+  const candidates = process.platform === 'win32'
+    ? [['python3'], ['python'], ['py', '-3']]
+    : [['python3'], ['python']];
+  for (const cmd of candidates) {
+    let r;
+    try {
+      r = spawnSync(cmd[0], [...cmd.slice(1), '-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8', timeout: 10_000 });
+    } catch { continue; }
+    if (r.status === 0 && Number(r.stdout?.trim()) >= 3) { resolvedPython = cmd; return cmd; }
+  }
+  // Keep the historical default: the parse/compile gates report an honest
+  // ENOENT with this name when no interpreter is installed at all.
+  resolvedPython = ['python3'];
+  return resolvedPython;
 }
 
 /**
@@ -665,11 +683,12 @@ const astParseCache = new Map<string, AstErr>();
 function astParseError(src: string): AstErr {
   // The repair loops re-parse the same source many times; skip the spawn
   // unless the bytes actually changed. Include the interpreter in the key.
-  const key = JSON.stringify([pythonBin(), src]);
+  const py = pythonCommand();
+  const key = JSON.stringify([py, src]);
   const hit = astParseCache.get(key);
   if (hit) return hit;
-  const r = spawnSync(pythonBin(), pyParseArgs(
-    'import ast,sys\ntry:\n ast.parse(sys.stdin.read())\nexcept SyntaxError as e:\n print(e.lineno or 1); print(e.msg)\nexcept Exception as e:\n print(1); print(str(e))'), {
+  const r = spawnSync(py[0], [...py.slice(1), ...pyParseArgs(
+    'import ast,sys\ntry:\n ast.parse(sys.stdin.read())\nexcept SyntaxError as e:\n print(e.lineno or 1); print(e.msg)\nexcept Exception as e:\n print(1); print(str(e))')], {
     input: src, encoding: 'utf8', timeout: 15000,
   });
   let err: AstErr;
@@ -732,7 +751,8 @@ export function pyCompileGate(dir: string, warnings: string[]): string[] {
   };
   if (!fs.existsSync(dir)) return [];
   walk(dir);
-  const r = spawnSync(pythonBin(), ['-m', 'py_compile', ...files], { encoding: 'utf8', timeout: 60000 });
+  const py = pythonCommand();
+  const r = spawnSync(py[0], [...py.slice(1), '-m', 'py_compile', ...files], { encoding: 'utf8', timeout: 60000 });
   if (r.status !== 0) {
     const msg = (r.stderr || '').trim().slice(0, 600);
     warnings.push(`python: py_compile gate failed: ${msg}`);

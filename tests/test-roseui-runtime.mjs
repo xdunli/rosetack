@@ -1328,6 +1328,23 @@ async function main() {
       assert.equal(frameJson.version, 1);
     });
     const breakpoints = frameJson.breakpoints;
+    ok('ground truth: a custom --width reports the compiled frame, not the requested width', () => {
+      const custom = fs.mkdtempSync(path.join(os.tmpdir(), 'roseui-width-'));
+      try {
+        const r = spawnSync(process.execPath, [
+          TSX, 'src/cli/index.ts', 'ui', '--out', custom,
+          '--scene', 'showcase', '--target', 'web', '--width', '500', '--json',
+        ], { cwd: REPO, encoding: 'utf8', timeout: 180_000, maxBuffer: 16 * 1024 * 1024 });
+        assert.equal(r.status, 0, `custom-width CLI exited ${r.status}: ${r.stderr}`);
+        const out = JSON.parse(r.stdout.trim().split('\n').pop());
+        const saved = JSON.parse(fs.readFileSync(path.join(custom, 'frame.json'), 'utf8'));
+        assert.equal(out.viewport.width, 1920, 'the report names the nearest compiled frame');
+        assert.equal(saved.width, out.viewport.width, 'frame.json agrees with the report');
+        assert.equal(saved.requestedWidth, 500, 'the original request is still recorded');
+      } finally {
+        fs.rmSync(custom, { recursive: true, force: true });
+      }
+    });
     ok('ground truth: non-trivial frame, 4 distinct adaptive breakpoints', () => {
       assert.deepEqual([...breakpoints].sort((a, b) => a - b), [390, 768, 1280, 1920]);
       assert.ok(opsJson.ops.length > 100, 'frame too small to be a real test');

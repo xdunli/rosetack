@@ -231,6 +231,9 @@ export async function roseuiCmd(args: string[]): Promise<void> {
     compiled.push({ width: w, frame });
   }
   const primary = compiled.find((c) => c.width === opts.width) ?? compiled[compiled.length - 1];
+  // A custom --width picks the nearest compiled frame; the report must describe
+  // the frame that was actually written, not the number the caller asked for.
+  const primaryWidth = primary.frame.display.width;
   const adaptive: RoseAdaptiveFrame[] = compiled.map((c) => ({
     minWidth: c.width, width: c.width,
     height: c.frame.display.height, frame: c.frame.bytes,
@@ -246,8 +249,8 @@ export async function roseuiCmd(args: string[]): Promise<void> {
     magic: 'ROSE', version: 1, hash: primary.frame.hash,
     // The compiled height, not the requested one: the catalog is taller than
     // any viewport, and the frame carries its real content height.
-    width: opts.width, height: primary.frame.display.height,
-    requestedHeight: opts.height,
+    width: primaryWidth, height: primary.frame.display.height,
+    requestedWidth: opts.width, requestedHeight: opts.height,
     nodes: primary.frame.scene.count, ops: primary.frame.display.count,
     bytes: primary.frame.bytes.length, theme: opts.theme,
     scene: opts.scene, preview: preview.renderer,
@@ -269,7 +272,7 @@ export async function roseuiCmd(args: string[]): Promise<void> {
     const shell = emitShell(target, {
       appId: 'dev.rosetack.showcase', appName: 'RoseTack', version: '0.1.0',
       frame: primary.frame.bytes,
-      viewport: { width: opts.width, height: opts.height, density: opts.density },
+      viewport: { width: primaryWidth, height: opts.height, density: opts.density },
       frames: adaptive,
       sceneTrees: trees,
       theme: themeJson,
@@ -319,7 +322,7 @@ export async function roseuiCmd(args: string[]): Promise<void> {
   const report = {
     ok: true, out: opts.out, hash: primary.frame.hash, theme: opts.theme,
     scene: opts.scene, preview: preview.renderer,
-    viewport: { width: opts.width, height: primary.frame.display.height },
+    viewport: { width: primaryWidth, height: primary.frame.display.height },
     nodes: primary.frame.scene.count, ops: primary.frame.display.count,
     bytes: primary.frame.bytes.length,
     breakpoints: uniqueWidths, framesEmitted: emittedFrames,

@@ -28,9 +28,12 @@ import { exportedInterfaces, exportedModuleInfo, transpileModule, parseCacheStat
 import { createContext, runInContext, Script } from 'vm';
 import { exportProject, TARGETS } from '../src/export/index.js';
 import { validatePythonModule, pyCompileGate } from '../src/export/python-safety.js';
+import { pythonCommand } from '../src/export/python-safety.js';
 import { NATIVE_TARGETS, NATIVE_CAPABILITIES } from '../src/export/native-api.js';
 import { buildProject } from '../src/compiler/index.js';
 import { resolveBraceBlocks } from '../src/platform-blocks.js';
+import { derivedWrite } from '../src/compiler/state-writes.js';
+import { appBuildNumber } from '../src/export/app-identity.js';
 import { parseStylesheet, sanitizeFor, cascadeFor } from '../src/export/style-engine.js';
 import { forgetAppIdentity } from '../src/export/app-identity.js';
 import { icnsFromPng, iconSize } from '../src/export/app-icon.js';
@@ -4617,6 +4620,23 @@ function setName() { $setState('tag', 'n=' + n()); }
     const declCount = (src2.match(/const \[ticks, setTicks\] = state\(/g) ?? []).length;
     assert(declCount === 1, `a mixed state/data script declares each field exactly once (got ${declCount})`);
     assert(src2.indexOf('const [ticks,') < src2.indexOf('const [ticks2,'), 'a dependent state field still follows the field it reads');
+    // Declaration order alone is not enough: the initializer is spliced in AFTER the
+    // script's callify pass, so a bare read of another signal stayed a function object.
+    const bareRoot = join(scratch, 'declorder-bare');
+    mkdirSync(join(bareRoot, 'src/pages'), { recursive: true });
+    writeFileSync(join(bareRoot, 'src/pages/b.rose'), `<script>
+  let a = $state(1);
+  let b = $state(a + 1);
+  let p = $persist(a + 2);
+  let d = $data(async () => a + 3);
+</script>
+<p>{b()} {p()} {d()}</p>
+`);
+    const r3 = await compileComponent(join(bareRoot, 'src/pages/b.rose'), '', 'b', false, [], new Map());
+    const src3 = (r3 as { client?: string }).client ?? '';
+    assert(src3.includes('state("b", a() + 1)'), 'a state initializer calls the signal it reads');
+    assert(src3.includes('persistState("p", a() + 2)'), 'a persisted initializer calls the signal it reads');
+    assert(src3.includes('async () => a() + 3'), 'a $data initializer calls the signal it reads');
   }
   // {@html x} on the web compiler. `callifyStateReads` rewrote the bare identifier inside
   // the directive, producing `(@html() html())` - invalid JavaScript …
@@ -6090,6 +6110,17 @@ ${NATIVE_CAPABILITIES.map((c) => `    out = out + String(await useNative('${c}',
     try { await exportProject('java', derivedProj, { apiBase: 'x', outRoot: join(scratch, 'derived-write') }); }
     catch (err: any) { derivedRefused = `${err?.code ?? ''}: ${String(err?.message ?? err)}`; }
     assert(derivedRefused.startsWith('E-STATE:') && derivedRefused.includes('zB is a $derived value and is written here'), 'an export refuses a write to a $derived instead of emitting broken native code');
+    // A parameter that shadows a $derived name is a binding, not a write - the
+    // guard used to read the arrow's `=` as an assignment and refuse the build.
+    assert(
+      derivedWrite('let total = $derived(a() * 2); const f = (xs) => xs.map(total => total + 1);') === null,
+      'a callback parameter shadowing a $derived name compiles',
+    );
+    assert(
+      derivedWrite('let total = $derived(a() * 2); function f(total = 1) { return total; }') === null,
+      'a default parameter shadowing a $derived name compiles',
+    );
+    assert(derivedWrite('let total = $derived(a() * 2); total = 3;') === 'total', 'a real write to a $derived is still refused');
   }
 
   // String coercion is now EVERY target's business, not just the desktop four. A template
@@ -8156,6 +8187,22 @@ h2 { font-size: 40px; }
       process.chdir(savedCwd);
     }
   }
+
+  // A configured interpreter with leading arguments (`py -3`) must stay one
+  // command token list, not a program name with a space in it.
+  const savedPython = process.env.rosetack_PYTHON;
+  try {
+    process.env.rosetack_PYTHON = 'py -3';
+    assert(pythonCommand().join('|') === 'py|-3', 'the Python override keeps its leading arguments');
+  } finally {
+    if (savedPython === undefined) delete process.env.rosetack_PYTHON;
+    else process.env.rosetack_PYTHON = savedPython;
+  }
+
+  // A prerelease is a valid app identity, but its suffix is not part of the
+  // integer build number every store reads.
+  assert(appBuildNumber('1.2.3') === 10203, 'the store build number comes from the semver core');
+  assert(appBuildNumber('1.2.0-beta.1') === 10200 && appBuildNumber('2.0.1+build.7') === 20001, 'a prerelease/build suffix does not turn the build number into NaN');
 
   // Conditional compilation - `{#ifdef target}{:else}{/ifdef}`. The one thing every
   // cross-platform framework has and rosetack did not: a block that exists on one platform
@@ -15539,6 +15586,7 @@ fn console_face_runs() {
         assert(worker.includes('fetch(req)') && worker.includes('caches.open'), 'assets go network-first with a cache fallback');
         assert(worker.includes('MAX_ENTRIES') || worker.includes('60'), 'the cache is bounded');
         assert(worker.includes('CACHE_VERSION') || worker.includes('rosetack-offline-v1'), 'the cache is versioned with the export');
+        assert(worker.includes("indexOf('rosetack-offline-') === 0"), 'activation leaves hot-update caches alone instead of rolling back an applied update');
         const reg = readFileSync(join(r.outDir, 'www', 'rosetack-offline.js'), 'utf8');
         assert(reg.includes("register('/rosetack-sw.js', { scope: '/' })"), 'the registrar registers at the root scope');
         assert(reg.includes('.catch'), 'a registration failure is an honest no-op, not a broken app');

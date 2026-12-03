@@ -99,10 +99,15 @@ export function buildTarget(
         : { target, status: 'failed', artifact: '', detail: r.detail };
     }
     case 'android': {
-      if (!has('gradle') && !fs.existsSync(path.join(dir, 'gradlew')))
+      const unixWrapper = fs.existsSync(path.join(dir, 'gradlew'));
+      const winWrapper = fs.existsSync(path.join(dir, 'gradlew.bat'));
+      if (!has('gradle') && !unixWrapper && !winWrapper)
         return { target, status: 'skipped', artifact: '', detail: 'gradle not installed' };
-      const cmd = fs.existsSync(path.join(dir, 'gradlew')) ? './gradlew' : 'gradle';
-      const r = run(cmd, ['assembleDebug'], dir, timeoutMs);
+      // `./gradlew` is an extensionless Unix script: Windows cannot spawn it,
+      // but the wrapper directory normally ships gradlew.bat beside it.
+      const r = process.platform === 'win32' && winWrapper
+        ? run('cmd.exe', ['/c', 'gradlew.bat', 'assembleDebug'], dir, timeoutMs)
+        : run(unixWrapper ? './gradlew' : 'gradle', ['assembleDebug'], dir, timeoutMs);
       return r.ok
         ? { target, status: 'built', artifact: path.join(dir, 'app', 'build', 'outputs', 'apk', 'debug'), detail: r.detail }
         : { target, status: 'failed', artifact: '', detail: r.detail };

@@ -938,8 +938,11 @@ export interface AppLinksFiles {
  * version number and every platform agrees on the build.
  */
 export function appBuildNumber(version: string): number {
-  const [maj = '0', min = '0', pat = '0'] = version.split('.');
-  return Number(maj) * 10000 + Number(min) * 100 + Number(pat);
+  // Validation accepts prerelease/build suffixes; only the numeric semver core
+  // is a build number. Splitting on '.' alone turned "1.2.0-beta.1" into NaN.
+  const [maj = '0', min = '0', pat = '0'] = version.split(/[.+-]/).slice(0, 3);
+  const num = (part: string): number => Number(part) || 0;
+  return num(maj) * 10000 + num(min) * 100 + num(pat);
 }
 
 export function appLinksFiles(app: AppIdentity): AppLinksFiles {
