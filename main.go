@@ -13,6 +13,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
@@ -22,11 +23,13 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"path"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -343,6 +346,10 @@ func metricsHandler(w http.ResponseWriter, r *http.Request) {
 
 var upstreamProxy *httputil.ReverseProxy
 
+// upstreamBase is the configured UPSTREAM URL, kept for /readyz: a hybrid
+// deployment is only ready when the half that renders can be reached.
+var upstreamBase string
+
 func setupUpstream() {
 	u := os.Getenv("UPSTREAM")
 	if u == "" {
@@ -352,6 +359,7 @@ func setupUpstream() {
 	if err != nil {
 		log.Fatalf("rosetack: UPSTREAM %q is not a URL: %v", u, err)
 	}
+	upstreamBase = target.String()
 	upstreamProxy = httputil.NewSingleHostReverseProxy(target)
 	upstreamProxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		// The error trail: a dead backend must be visible in the logs, not
@@ -431,7 +439,65 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	http.HandleFunc("/", observe(handler))
-	log.Printf("rosetack single-binary server listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+	mux := http.NewServeMux()
+	// Probes answer from memory, before the SPA fallback can render a document:
+	// a k8s readiness gate should not pay for a page, and a dead upstream should
+	// surface as 503 rather than a slow 200 that hides the failure.
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if upstreamProxy != nil {
+			client := &http.Client{Timeout: 1500 * time.Millisecond}
+			resp, err := client.Get(strings.TrimSuffix(upstreamBase, "/") + "/")
+			if err != nil {
+				http.Error(w, "upstream unavailable: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode >= http.StatusInternalServerError {
+				http.Error(w, fmt.Sprintf("upstream answered %d", resp.StatusCode), http.StatusServiceUnavailable)
+				return
+			}
+		}
+		_, _ = w.Write([]byte("ready"))
+	})
+	mux.HandleFunc("/", observe(handler))
+
+	srv := &http.Server{
+		Addr:    ":" + port,
+		Handler: mux,
+		// A stalled header read holds a connection (and a goroutine) forever;
+		// the Node server bounds the same thing in `serve`, so the binary does too.
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       75 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		log.Printf("rosetack single-binary server listening on :%s", port)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("rosetack: listen on :%s failed: %v", port, err)
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		// SIGINT/SIGTERM: stop accepting, let in-flight requests finish, then
+		// leave. The Node serve path drains the same way (src/cli/shutdown.ts).
+		log.Printf("rosetack: draining in-flight requests")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("rosetack: shutdown did not drain cleanly: %v", err)
+		}
+		<-done
+	case <-done:
+		// The listener failed on its own (port in use): log.Fatalf already fired.
+	}
 }

@@ -317,6 +317,11 @@ assert(doc.length < 14000, `${p} is tiny (${doc.length} bytes raw, no inlined bu
 
   const metrics = await fetch(BASE + '/metrics');
   assert(metrics.status === 200, 'GET /metrics -> 200');
+  const healthz = await fetch(BASE + '/healthz');
+  assert(healthz.status === 200 && (await healthz.text()) === 'ok', 'GET /healthz -> 200 ok without touching disk');
+  assert(healthz.headers.get('cache-control') === 'no-store', 'the probe is never cached');
+  const readyz = await fetch(BASE + '/readyz');
+  assert(readyz.status === 200 && (await readyz.text()) === 'ready', 'GET /readyz -> 200 when no UPSTREAM is configured');
   assert(metrics.headers.get('content-type') === 'text/plain; version=0.0.4; charset=utf-8', '/metrics answers the Prometheus text format');
   const metricAt = async () => Object.fromEntries(
     [...(await (await fetch(BASE + '/metrics')).text()).matchAll(/^(rosetack_\w+)(?:\{code="(\d+)"\})? ([\d.]+)$/gm)]
