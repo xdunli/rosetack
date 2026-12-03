@@ -2166,7 +2166,13 @@ function copyTemplate(dir: string, name: string, display: string): void {
     // lives under node_modules/ …
     filter: (s) => {
       const rel = path.relative(src, s);
-      return rel === '' || !/(^|[\\/])(node_modules|dist|\.git)([\\/]|$)/.test(rel);
+      if (rel === '') return true;
+      // Build residue is not part of a template: the repo's own templates/ get built
+      // while the suites run, and a copy that carried .rosetack-build/ into a fresh
+      // project would hand the new app last build's chunks.
+      if (/(^|[\\/])(node_modules|dist|\.git|\.rosetack-build|\.rosetack-dev|\.rosetack-export|\.data)([\\/]|$)/.test(rel)) return false;
+      if (/(^|[\\/])[^\\/]+\.log$/.test(rel) || /(^|[\\/])\.DS_Store$/.test(rel)) return false;
+      return true;
     },
   });
   const pkgFile = path.join(dir, 'package.json');
