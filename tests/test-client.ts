@@ -908,11 +908,30 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert((await compiledThorn('<template>\n<form on:submit={go}></form>\n</template>')).needsClient === true, 'a form wired to an on: handler compiles to needsClient');
   assert((await compiledThorn('<script>\nexport async function like() { return {}; }\n</script>\n<p>hi</p>')).needsClient === false, 'a page with a server action compiles to zero JS (the native POST runs it)');
   assert((await compiledThorn('<template>\n<form method="POST" data-on-submit="$action:like"></form>\n</template>')).needsClient === true, 'a form wired to a client $action dispatch compiles to needsClient');
-  assert((await compiledThorn('<script>\nrefresh();\n</script>\n<p>hi</p>')).clientReasons?.includes('refresh()') === true, 'the reason names the exact API (refresh())');
+  assert((await compiledThorn('<script>\nrefresh();\n</script>\n<p>hi</p>')).clientReasons?.some((r) => r.startsWith('refresh()')) === true, 'the reason names the exact API (refresh())');
   assert((await compiledThorn('<template>\n<form method="POST"></form>\n</template>')).clientReasons?.length === 0, 'a native form records no reason (nothing needs the client)');
-  assert((await compiledThorn('<template>\n<form on:submit={go}></form>\n</template>')).clientReasons?.includes('event wiring (on:)') === true, 'the reason names the event wiring');
-  assert((await compiledThorn('<template>\n<form method="POST" data-on-submit="$action:like"></form>\n</template>')).clientReasons?.includes('a form bound to a client dispatch ($action)') === true, 'the reason names the client dispatch');
+  assert((await compiledThorn('<template>\n<form on:submit={go}></form>\n</template>')).clientReasons?.some((r) => r.startsWith('event wiring (on:)')) === true, 'the reason names the event wiring');
+  assert((await compiledThorn('<template>\n<form method="POST" data-on-submit="$action:like"></form>\n</template>')).clientReasons?.some((r) => r.startsWith('a form bound to a client dispatch ($action)')) === true, 'the reason names the client dispatch');
   assert((await compiledThorn('<script>\nlet p = $data(async () => "x");\n</script>\n<p>{p()}</p>')).clientReasons?.length === 0, 'a content component records no reason (nothing needs the client)');
+  // The decision reads the compiled artifacts, not just the source text. A
+  // marker over $data/$state/$kv is not client evidence (nothing can change it
+  // on the client), while wiring the compile actually generated is.
+  const staticMarker = await compiledThorn('<script>\nlet n = $state(0);\n</script>\n<h1>static</h1>\n<p>{n()}</p>');
+  assert(staticMarker.needsClient === false && staticMarker.clientReasons?.length === 0, 'a page whose only marker reads $state ships zero JS (no client artifact)');
+  const commentOnly = await compiledThorn('<script>\n// on:click={go} is the old spelling\nlet p = $data(async () => "x");\n</script>\n<p>{p()}</p>');
+  assert(commentOnly.needsClient === false, 'an on: that exists only in a comment keeps no bundle (the compiled output has no event)');
+  const refPage = await compiledThorn('<script>\nlet el = $state(null);\n</script>\n<div bind:this={el}></div>');
+  assert(refPage.needsClient === true, 'bind:this keeps the client bundle (the ref registry runs at wire time)');
+  assert(refPage.clientReasons?.some((r) => r.startsWith('a template ref (bind:this)') && r.includes('rosetack-thorn.rose:')) === true, 'the bind:this reason carries file:line');
+  const usePage = await compiledThorn('<script>\nfunction tip() {}\n</script>\n<div use:tip></div>');
+  assert(usePage.needsClient === true && usePage.clientReasons?.some((r) => r.startsWith('a directive (use:)')) === true, 'a use: directive keeps the client bundle (it runs at wire time)');
+  const transPage = await compiledThorn('<p transition:fade>hi</p>');
+  assert(transPage.needsClient === true && transPage.clientReasons?.some((r) => r.startsWith('a transition')) === true, 'a transition keeps the client bundle');
+  const storePage = await compiledThorn('<script>\nconst cart = $store("cart", { n: 1 });\n</script>\n<p>{cart.get().n}</p>');
+  assert(storePage.needsClient === true, 'a marker reading a $store keeps the client (the live store channel patches it)');
+  assert(storePage.clientReasons?.some((r) => r.includes('text marker (m) reading $store')) === true, 'the $store reason names the marker kind it read');
+  const headEvent = await compiledThorn('<head><meta on:click={x}></head>\n<p>hi</p>');
+  assert(headEvent.needsClient === true && headEvent.jsWarnings?.some((w) => w.includes('keeping the bundle conservatively')) === true, 'an on: the compiler cannot place keeps the bundle and warns (conservative fallback)');
   const inlineHandler = await compiledThorn('<script>\nlet p = $data(async () => "x");\n</script>\n<p onclick="steal()">{p()}</p>');
   assert(inlineHandler.needsClient === false && (inlineHandler.jsWarnings?.length ?? 0) > 0, 'an inline on* attribute on a content component raises a warning (the handler cannot fire without the bundle)');
   assert(inlineHandler.jsWarnings?.some((w) => w.includes('inline on*')) === true, 'the warning names the inline on* attribute and the escape hatch');

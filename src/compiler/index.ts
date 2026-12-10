@@ -1611,6 +1611,108 @@ function insideScopeBreak(src: string, from: number, to: number): boolean {
   return false;
 }
 
+/** Escape a literal for use inside a RegExp. */
+const reEscape = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** file:line of the first match of `re`, preferring code (comments/strings blanked). */
+function usageLoc(filePath: string, source: string, re: RegExp, fallback?: RegExp): string {
+  const masked = maskCommentsAndStrings(source);
+  const m = re.exec(masked) ?? re.exec(source) ?? fallback?.exec(source);
+  const at = m ? m.index : 0;
+  return `${filePath}:${source.slice(0, at).split('\n').length}`;
+}
+
+/** The balanced argument text of a generated call whose "(" sits at `open`. */
+function callArgsAt(code: string, open: number): string {
+  let depth = 1;
+  let i = open + 1;
+  while (i < code.length && depth > 0) {
+    const ch = code[i];
+    if (ch === '"' || ch === "'") { i = skipQuoted(code, i); continue; }
+    if (ch === '`') { i = skipTemplate(code, i); continue; }
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    i++;
+  }
+  return code.slice(open + 1, i - 1);
+}
+
+const MARKER_LABEL: Record<string, string> = {
+  textMark: 'text marker (m)',
+  attrMark: 'attribute marker (b)',
+  boolAttrMark: 'attribute marker (b)',
+  ifMark: 'block marker (i)',
+  eachMark: 'each marker (l)',
+  headMark: 'head marker (h)',
+  rawMark: 'raw html marker (i)',
+  slotBlockMark: 'slot marker (i)',
+};
+
+/**
+ * Deterministic client evidence, read from what THIS compile actually
+ * produced: the final template's wiring attributes (events, bind:/group,
+ * bind:this refs, use:/transition:/animate: directives, $action dispatches),
+ * the handler lists those passes built, lifecycle calls in the script, the
+ * boot code {#defer}/{#await} expand into, and markers in the generated
+ * render code whose closure reads a LIVE source ($store).
+ *
+ * A plain marker over $data/$state/$kv/$derived is deliberately NOT evidence:
+ * nothing on the client can change it, so a zero-JS document renders it once
+ * and stays correct (tests pin exactly that).
+ */
+function clientEvidence(input: {
+  filePath: string;
+  source: string;
+  rawScript: string;
+  template: string;
+  eventBindings: number;
+  inlineEachHandlers: number;
+  bindHandlers: number;
+  groupHandlers: number;
+  deferCount: number;
+  awaitCount: number;
+  compiledTemplate: string;
+}): string[] {
+  const { filePath, source, rawScript, template } = input;
+  const reasons: string[] = [];
+  const seen = new Set<string>();
+  const add = (label: string, loc: string): void => {
+    if (seen.has(label)) return;
+    seen.add(label);
+    reasons.push(`${label} at ${loc}`);
+  };
+  if (input.eventBindings > 0) add('event wiring (on:)', usageLoc(filePath, source, /\son:[a-z]+/));
+  if (input.inlineEachHandlers > 0) add('event wiring in an {#each} row', usageLoc(filePath, source, /\bon:[a-z]+/));
+  if (input.bindHandlers + input.groupHandlers > 0 || /\sdata-selmulti=/.test(template)) {
+    add('a two-way binding (bind:)', usageLoc(filePath, source, /\sbind:(?:value|checked|group|open)\s*=/));
+  }
+  if (/\sdata-bind-this=/.test(template)) add('a template ref (bind:this)', usageLoc(filePath, source, /\sbind:this\s*=/));
+  if (/\sdata-use=/.test(template)) add('a directive (use:)', usageLoc(filePath, source, /\suse:[\w-]+/));
+  if (/\sdata-transition=/.test(template)) add('a transition', usageLoc(filePath, source, /\s(?:transition|in|out):[\w-]+/));
+  if (/\sdata-animate=/.test(template)) add('an animation', usageLoc(filePath, source, /\sanimate:[\w-]+/));
+  if (/\$action:/.test(template)) add('a form bound to a client dispatch ($action)', usageLoc(filePath, source, /\$action:/, /\son:[a-z]+/));
+  if (input.deferCount > 0) add('{#defer} progressive content', usageLoc(filePath, source, /\{#defer\b/));
+  if (input.awaitCount > 0) add('{#await} async block', usageLoc(filePath, source, /\{#await\b/));
+  const scriptCode = maskCommentsAndStrings(rawScript);
+  for (const api of ['onMount', 'onCleanup', 'refresh', 'adopt', '$effect', '$action']) {
+    const re = new RegExp(`(?<![\\w$])${reEscape(api)}\\s*\\(`);
+    if (re.test(scriptCode)) add(`${api}()`, usageLoc(filePath, source, re));
+  }
+  // A marker whose closure reads a $store is live: the store channel patches it
+  // after the document loads, and a JS-free document never opens that channel.
+  const stores = [...scriptCode.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\$store\s*\(/g)].map((m) => m[1]);
+  if (stores.length > 0) {
+    const markerRe = /\b(textMark|attrMark|boolAttrMark|ifMark|eachMark|headMark|rawMark|slotBlockMark)\s*\(/g;
+    let m: RegExpExecArray | null;
+    while ((m = markerRe.exec(input.compiledTemplate))) {
+      const args = callArgsAt(input.compiledTemplate, m.index + m[0].length - 1);
+      const hit = stores.find((s) => new RegExp(`\\b${reEscape(s)}\\b`).test(args));
+      if (hit) add(`a live ${MARKER_LABEL[m[1]]} reading $store`, usageLoc(filePath, source, new RegExp(`\\b${reEscape(hit)}\\s*=`)));
+    }
+  }
+  return reasons;
+}
+
 /**
  * the client module needs. One pass, two outputs, so the attribute and the
  * registry can never disagree.
@@ -2457,38 +2559,22 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   const script = scriptNoExports;
   const actionNames = new Set(actions.map((a) => a.name));
 
-  const clientReasons: string[] = [];
-  if (/\son:[a-z]+\s*=/.test(source)) clientReasons.push('event wiring (on:)');
+  // The syntactic predicate, kept as the CONSERVATIVE FALLBACK: the exact
+  // decision further down is read from the artifacts this compile generated,
+  // and a match here that the evidence pass cannot prove dead still keeps the
+  // bundle (with a warning) so behavior never regresses.
+  const heuristicReasons: string[] = [];
+  if (/\son:[a-z]+\s*=/.test(source)) heuristicReasons.push('event wiring (on:)');
   // A two-way binding needs the client: the edit rides a change listener, so a page that
   // only binds (no on: handler at all) still has to ship the bundle …
-  if (/\sbind:(?:value|checked|group|open)\s*=/.test(source)) clientReasons.push('a two-way binding (bind:)');
+  if (/\sbind:(?:value|checked|group|open)\s*=/.test(source)) heuristicReasons.push('a two-way binding (bind:)');
   if (/<form[^>]*\son:[a-z]+\s*=/i.test(source) || /\$action:|data-on-/.test(source)) {
-    clientReasons.push('a form bound to a client dispatch ($action)');
+    heuristicReasons.push('a form bound to a client dispatch ($action)');
   }
   const lifecycle = rawScript.match(/\b(?:onMount|onCleanup|refresh|adopt)\s*\(|(?:\$action|\$effect)\s*\(/);
-  if (lifecycle) clientReasons.push(`${lifecycle[0].replace(/\s*\($/, '')}()`);
-  if (source.includes('{#defer')) clientReasons.push('{#defer} progressive content');
-  if (source.includes('{#await')) clientReasons.push('{#await} async block');
-  const needsClient = clientReasons.length > 0;
-
-  const jsWarnings: string[] = [];
-  if (!needsClient) {
-    const codeOnly = stripComments(source);
-    const scriptCodeOnly = stripComments(rawScript);
-    const scriptScannable = stripGuardedBranches(scriptCodeOnly);
-    if (/\son[a-z]+\s*=\s*["'][^"']*["']/i.test(codeOnly)) {
-      jsWarnings.push('an inline on* attribute (e.g. onclick="...") - it cannot fire without the bundle; use on:click or set csr = true');
-    }
-    if (/javascript:/i.test(codeOnly)) {
-      jsWarnings.push('a javascript: URL - it needs the bundle to run; link to a real route');
-    }
-    if (/\b(?:eval|new Function)\s*\(/.test(scriptScannable)) {
-      jsWarnings.push('eval()/new Function() - client code the predicate cannot see');
-    }
-    if (/\b(?:document|window|localStorage|sessionStorage)\s*\.|\b(?:add|remove)EventListener\s*\(|\brequestAnimationFrame\s*\(|\bMutationObserver\b|\bnavigator\s*\.|\blocation\s*\.\s*(?:href|assign|replace|reload|pathname|search|hash|origin)\b|\b(?:setTimeout|setInterval)\s*\(/.test(scriptScannable)) {
-      jsWarnings.push('browser-only code (document./window./addEventListener/a timer/...) - a JS-free document never ships this script to the browser, so it throws on the server or runs there and never reaches the client; if the route needs the browser, set csr = true');
-    }
-  }
+  if (lifecycle) heuristicReasons.push(`${lifecycle[0].replace(/\s*\($/, '')}()`);
+  if (source.includes('{#defer')) heuristicReasons.push('{#defer} progressive content');
+  if (source.includes('{#await')) heuristicReasons.push('{#await} async block');
 
   const templateMatch = sourceNoBlocks.match(TEMPLATE_RE);
   const headContent = sourceNoScript.match(HEAD_RE)?.[1] ?? '';
@@ -2714,6 +2800,9 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   const stateKeys = decls.filter((d) => d.kind !== 'derived').map((d) => d.name);
 
   const bindBindings: Array<{ event: string; fn: string }> = [];
+  // bind: on an {#each} row field emits its handler inline (no registry entry),
+  // so it is counted separately - the client still has to wire it.
+  let bindRowHandlers = 0;
   let bindCounter = 0;
   const compNames = new Set(roseImports.map((r) => r.name));
   const propKeys = new Set(props.map((p) => p.name));
@@ -2767,6 +2856,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
         // {#each} render closure …
         bindUsesPath = true;
         inlineEachCount++;
+        bindRowHandlers++;
         const rowValue = kind === 'checked' ? 'e.target.checked' : '__rvraw(e)';
         const writeRow = `(e) => __rvrow(${rowSetter}, ${itemsExpr}, ${name}, ${JSON.stringify(restPath)}, ${rowValue})`;
         const rhKeyPrefix = moduleId ? `__rh_${moduleId}_` : '__rh_';
@@ -3065,6 +3155,64 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     compiledHead = (compiledHead ? compiledHead + '\n' : '') + `__hd += ${JSON.stringify(pageStyleBlock)};`;
   }
   const hasNamedSlots = /<slot\s+[^>]*\bname\s*=/.test(template);
+
+  // === The client decision, from evidence ==================================
+  // What this compile ACTUALLY generated decides. The source predicate above
+  // is only the fallback: a match it cannot prove dead keeps the bundle (and
+  // says so), so a shape the evidence pass cannot see never regresses.
+  const heuristicReasonIsDead = (reason: string): boolean => {
+    if (reason === 'event wiring (on:)') return !/\son:[a-z]+\s*=/.test(maskCommentsAndStrings(source));
+    if (reason === 'a two-way binding (bind:)') return !/\sbind:(?:value|checked|group|open)\s*=/.test(maskCommentsAndStrings(source));
+    if (reason.includes('client dispatch')) return !/\$action:/.test(source);
+    if (reason === '{#defer} progressive content') return deferExpanded.count === 0;
+    if (reason === '{#await} async block') return awaitExpanded.blocks.length === 0;
+    const api = reason.replace(/\(\)$/, '');
+    return !new RegExp(`(?<![\\w$])${reEscape(api)}\\s*\\(`).test(maskCommentsAndStrings(rawScript));
+  };
+  const evidence = clientEvidence({
+    filePath,
+    source,
+    rawScript,
+    template: platformTemplate,
+    eventBindings: wired.bindings.length,
+    inlineEachHandlers: wired.inlineCount,
+    bindHandlers: bindBindings.length + bindRowHandlers,
+    groupHandlers: groupBindings.length,
+    deferCount: deferExpanded.count,
+    awaitCount: awaitExpanded.blocks.length,
+    compiledTemplate,
+  });
+  const clientReasons: string[] = [];
+  const jsWarnings: string[] = [];
+  let needsClient: boolean;
+  if (evidence.length > 0) {
+    needsClient = true;
+    clientReasons.push(...evidence);
+  } else {
+    const stillPossible = heuristicReasons.filter((r) => !heuristicReasonIsDead(r));
+    needsClient = stillPossible.length > 0;
+    clientReasons.push(...stillPossible);
+    if (stillPossible.length > 0) {
+      jsWarnings.push(`the source predicate matched ${stillPossible.join(', ')} but the compiled output carries no client artifact - keeping the bundle conservatively (set csr = false to drop it)`);
+    }
+  }
+  if (!needsClient) {
+    const codeOnly = stripComments(source);
+    const scriptCodeOnly = stripComments(rawScript);
+    const scriptScannable = stripGuardedBranches(scriptCodeOnly);
+    if (/\son[a-z]+\s*=\s*["'][^"']*["']/i.test(codeOnly)) {
+      jsWarnings.push('an inline on* attribute (e.g. onclick="...") - it cannot fire without the bundle; use on:click or set csr = true');
+    }
+    if (/javascript:/i.test(codeOnly)) {
+      jsWarnings.push('a javascript: URL - it needs the bundle to run; link to a real route');
+    }
+    if (/\b(?:eval|new Function)\s*\(/.test(scriptScannable)) {
+      jsWarnings.push('eval()/new Function() - client code the predicate cannot see');
+    }
+    if (/\b(?:document|window|localStorage|sessionStorage)\s*\.|\b(?:add|remove)EventListener\s*\(|\brequestAnimationFrame\s*\(|\bMutationObserver\b|\bnavigator\s*\.|\blocation\s*\.\s*(?:href|assign|replace|reload|pathname|search|hash|origin)\b|\b(?:setTimeout|setInterval)\s*\(/.test(scriptScannable)) {
+      jsWarnings.push('browser-only code (document./window./addEventListener/a timer/...) - a JS-free document never ships this script to the browser, so it throws on the server or runs there and never reaches the client; if the route needs the browser, set csr = true');
+    }
+  }
 
   const ssrExports = actions.length > 0 ? `${exportStmts}\n${actions.map((a) => a.stmt).join('\n')}` : exportStmts;
   const ssrGuard = guard ? `\n${guard}` : '';
