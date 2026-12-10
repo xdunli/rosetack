@@ -305,10 +305,10 @@ function paint() {
   ctx.restore();
 }
 
-function resize() {
+function resize(width, height) {
   dpr = Math.max(1, window.devicePixelRatio || 1);
-  cssW = Math.max(1, window.innerWidth);
-  cssH = Math.max(1, window.innerHeight);
+  cssW = Math.max(1, typeof width === 'number' && width > 0 ? width : window.innerWidth);
+  cssH = Math.max(1, typeof height === 'number' && height > 0 ? height : window.innerHeight);
   // Preferred path: the browser engine lays the scene out at THIS width, so
   // the layout reflows instead of being scaled. That is Flutter's behaviour.
   if (roseui && typeof roseui.relayout === 'function') {
@@ -343,6 +343,22 @@ function resize() {
   scaleY = scaleX;
   paint();
   placeFocusedField();
+}
+
+/** Repaint the viewport the engine last laid out. Interaction handlers use
+ *  this instead of resize(): window.innerWidth can differ from the frame's own
+ *  viewport (an embedded host, or a window resize the engine has not seen yet),
+ *  and relayouting at that width can swap the breakpoint tree - which drops
+ *  the very focus or hover the interaction just moved. A real window resize
+ *  still goes through resize() from the resize listener. */
+function repaint() {
+  if (roseui && typeof roseui.relayout === 'function'
+      && typeof roseui.frameWidth === 'number' && roseui.frameWidth > 0
+      && typeof roseui.frameHeight === 'number' && roseui.frameHeight > 0) {
+    resize(roseui.frameWidth, roseui.frameHeight);
+    return;
+  }
+  resize();
 }
 
 function applyCanvasSize() {
@@ -656,7 +672,7 @@ function handleKeyboard(event) {
         const rect = roseui.nodeRect(moved);
         if (rect) revealNode(rect);
       }
-      resize();
+      repaint();
     }
     const action = currentFocus() ?? moved;
     if (action) status.textContent = 'focus ' + action;
@@ -683,7 +699,7 @@ function handleKeyboard(event) {
   }
   if (key === 'Escape') {
     roseui.setFocus(null);
-    resize();
+    repaint();
     status.textContent = 'focus cleared';
     return true;
   }
@@ -709,13 +725,13 @@ function activateFocused(action, node) {
     const release = function () {
       if (roseui && typeof roseui.setPressed === 'function') {
         roseui.setPressed(null);
-        resize();
+        repaint();
       }
     };
     if (typeof setTimeout === 'function') setTimeout(release, 90);
     else release();
   }
-  resize();
+  repaint();
 }
 /** Centre of a node's box, in logical px, for hit-testing without a pointer. */
 function centerOf(action) {
@@ -751,7 +767,7 @@ window.addEventListener('wheel', function (event) {
   roseui.setScroll(scrollY0);
   // The engine re-resolves the remembered pointer on relayout, so the hover
   // follows the document; the frame only needs the repaint.
-  resize();
+  repaint();
 }, { passive: false });
 let touchScrollStart = null;
 canvas.addEventListener('touchstart', function (event) {
@@ -764,7 +780,7 @@ canvas.addEventListener('touchmove', function (event) {
   const dprY = event.touches[0].clientY - touchScrollStart.y;
   scrollY0 = touchScrollStart.offset - dprY;
   roseui.setScroll(scrollY0);
-  resize();
+  repaint();
 }, { passive: false });
 window.addEventListener('resize', resize);
 if (window.visualViewport) {

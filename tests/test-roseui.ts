@@ -1909,6 +1909,44 @@ ok('keyboard cursor walks the authored action order', () => {
   assert.equal(e.nodeIndex('kb.missing'), -1, 'an unknown action resolved to a node');
 });
 
+ok('focus edges: disabled controls, windowed scroll and repeated init', () => {
+  const row = (i: number): ReturnType<typeof roseButton> => roseButton({
+    action: `edge.${i}`, text: `b${i}`, width: 120, height: 40,
+    state: i === 2 ? 'disabled' : 'normal',
+  });
+  const e = roseBrowserEngine({
+    tree: roseColumn({ pad: 2, gap: 2 }, row(0), row(1), row(2), row(3), row(4), row(5)),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  // A repeated init rebuilds the scene; the walk must stay exactly the
+  // authored order: no duplicated entries and no disabled control.
+  e.init();
+  e.init();
+  e.relayout(1280, 8000);
+  const walk: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const a = e.focusNext();
+    if (a === null || walk[walk.length - 1] === a) break;
+    walk.push(a);
+  }
+  assert.deepEqual(walk, ['edge.0', 'edge.1', 'edge.3', 'edge.4', 'edge.5'],
+    'repeated init duplicated the order or focused a disabled control');
+
+  // Windowed scrolling: the short viewport culls rows outside the window,
+  // but the cursor is traversal state, not layout. Scrolling must keep it,
+  // and it must still resolve when the row scrolls back into view.
+  e.setFocus('edge.4');
+  e.relayout(1280, 120);
+  e.setScroll(120);
+  e.relayout(1280, 120);
+  assert.equal(e.focusedAction, 'edge.4', 'windowed scrolling dropped the cursor');
+  assert.ok(e.nodeIndex('edge.4') >= 0, 'the focused action no longer resolves');
+  e.setScroll(0);
+  e.relayout(1280, 120);
+  assert.equal(e.focusedAction, 'edge.4', 'scrolling back lost the cursor');
+});
+
 ok('tab selection clamps across breakpoints', () => {
   const band = (n: string): ReturnType<typeof roseButton> =>
     roseButton({ action: `nav.${n}`, text: n, width: 40, height: 36 });

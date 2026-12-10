@@ -511,6 +511,10 @@ globalThis.__evt=class{constructor(t,i){this.type=t;this.detail=i?.detail}};`;
         assert.notEqual(second, first, 'web: the second Tab did not advance');
         press('Tab', true);
         assert.equal(cursor(), first, 'web: Shift+Tab did not walk back');
+        // Scrolling repaints at the engine's own viewport: the cursor is
+        // traversal state, not layout, so a wheel scroll must keep it.
+        for (const h of (handlers.wheel || [])) h({ deltaY: 40, deltaMode: 0, preventDefault() {} });
+        assert.equal(cursor(), first, 'web: a wheel scroll dropped the keyboard cursor');
         // Enter on a Switch toggles it, exactly like a click on the same node. The pristine
         // frame is captured BEFORE the cursor lands on it …
         ui.setFocus(null);
