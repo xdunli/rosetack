@@ -88,6 +88,11 @@ process.on('exit', () => {
 });
 
 const binName = process.platform === 'win32' ? 'rosetack-server-go.exe' : 'rosetack-server-go';
+// Print the step before it runs: the resilience suite kills this child on a
+// timeout and must still be able to tell that the plant happened before the
+// build. Relying on Go's own error text made that gate depend on the compiler's
+// wording (and on the process not being killed mid-build).
+console.log('go build: compiling dist/ into the single binary');
 execSync(`go build -o ${binName} .`, { stdio: 'inherit' });
 assert(true, 'go build produced a single binary');
 

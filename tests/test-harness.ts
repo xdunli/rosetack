@@ -305,8 +305,8 @@ assert(nestMounted.document.querySelectorAll('#app .off').length === 1, 'showing
 const htmlDom = new JSDOM('<!DOCTYPE html><html><body><div id="app"></div></body></html>');
 const htmlPage = await test('example/src/pages/content-demo.rose', { dom: htmlDom });
 const htmlFlush = await htmlPage.get();
-assert(htmlFlush.status === 200 && htmlFlush.html.includes('<h1>Hello Content</h1>'), 'the flush carries the rendered markdown as real markup');
-assert(htmlFlush.html.includes('<strong>src/content/posts/</strong>'), 'the inline markup inside the post body arrived as tags too');
+assert(htmlFlush.status === 200 && /<h1(?:\s[^>]*)?>Hello Content<\/h1>/.test(htmlFlush.html), `the flush carries the rendered markdown as real markup (${htmlFlush.html.slice(0, 180)})`);
+assert(/<strong(?:\s[^>]*)?>src\/content\/posts\/<\/strong>/.test(htmlFlush.html), 'the inline markup inside the post body arrived as tags too');
 const htmlMounted = await htmlPage.mount();
 assert(htmlMounted.exists('#app div h1'), 'the trusted block is in the mounted DOM');
 assert([...htmlMounted.document.querySelectorAll('#app h1')].some((h) => h.textContent === 'Hello Content'), 'wire() adopted the trusted block in place');

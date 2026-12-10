@@ -244,6 +244,12 @@ export function parseRose(source: string, file = '<template>', platform?: string
     rest = rewriteTemplateStateWrites(rest, isWritable);
     script = script === null ? null : rewriteStateWrites(script, isWritable);
   }
+  // Locale helpers the web runtime owns: a native target has no Intl, so the
+  // export resolves the literal cases and keeps the argument for the dynamic
+  // ones. Doing it before parseTemplate means script bodies and marker
+  // expressions take the same path, and no `$num(` reaches a generated file.
+  rest = rewriteLocaleHelpers(rest);
+  script = script === null ? null : rewriteLocaleHelpers(script);
   // Conditional compilation in the TEMPLATE, resolved as text. The comment
   // form was already applied to the whole source above.
   rest = resolveBraceBlocks(rest, platform ?? 'web', warnings);
@@ -257,7 +263,273 @@ export function parseRose(source: string, file = '<template>', platform?: string
   return { template: rest, script: emittedScript, style: styleBlocks.length ? styleBlocks.join('\n') : null, head: headText, nodes, warnings };
 }
 
-/** Parse a template region (no <script>/<style>/<head> blocks) into nodes. */
+/**
+ * Resolve the locale formatting helpers a native target cannot run.
+ *
+ * `$num(1234.5)` becomes the formatted literal the web runtime would print
+ * ("1,234.5"); `$date('2024-01-01')` keeps its ISO string; a dynamic argument
+ * is kept, so the target prints the raw value rather than leaking `$num(` into
+ * source it cannot compile. A fully locale-aware formatter needs ICU, which no
+ * native emit target ships - the hybrid `--webview` mode is the pixel-perfect
+ * answer for those pages, and this pass is the honest native fallback.
+ */
+function rewriteLocaleHelpers(src: string): string {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    // Copy strings atomically: a comment or prose mentioning `$num(` must not
+    // turn into code.
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const end = skipQuotedSpan(src, i);
+      out += src.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      const end = src.indexOf('\n', i);
+      const stop = end < 0 ? src.length : end;
+      out += src.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      const stop = end < 0 ? src.length : end + 2;
+      out += src.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (ch === 'D' && src.startsWith('Date.UTC', i) && !/[\w$]/.test(src[i - 1] ?? '')) {
+      const m = /^Date\.UTC\s*\(/.exec(src.slice(i));
+      if (m) {
+        const open = i + m[0].length - 1;
+        const close = matchingParen(src, open);
+        if (close > open) {
+          const args = splitCallArgs(src.slice(open + 1, close));
+          const nums = args.map((arg) => (/^-?\d+(?:\.\d+)?$/.test(arg.trim()) ? Number(arg.trim()) : null));
+          if (nums.length >= 2 && nums.every((n) => n !== null && Number.isFinite(n))) {
+            out += String(utcMillis(nums as number[]));
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+    }
+    if (ch === '$') {
+      const m = /^\$(num|date|rel)\s*\(/.exec(src.slice(i));
+      if (m) {
+        const open = i + m[0].length - 1;
+        const close = matchingParen(src, open);
+        if (close > open) {
+          const args = splitCallArgs(src.slice(open + 1, close));
+          out += formatLocaleCall(m[1], args);
+          i = close + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function skipQuotedSpan(src: string, start: number): number {
+  const quote = src[start];
+  let i = start + 1;
+  while (i < src.length) {
+    if (src[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (src[i] === quote) return i + 1;
+    i++;
+  }
+  return src.length;
+}
+
+function matchingParen(src: string, open: number): number {
+  let depth = 0;
+  let i = open;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipQuotedSpan(src, i);
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '/') {
+      const end = src.indexOf('\n', i);
+      i = end < 0 ? src.length : end;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end < 0 ? src.length : end + 2;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function splitCallArgs(src: string): string[] {
+  const args: string[] = [];
+  let start = 0;
+  let depth = 0;
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipQuotedSpan(src, i);
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') depth--;
+    else if (ch === ',' && depth === 0) {
+      args.push(src.slice(start, i).trim());
+      start = i + 1;
+    }
+    i++;
+  }
+  const last = src.slice(start).trim();
+  if (last || args.length) args.push(last);
+  return args;
+}
+
+function formatLocaleCall(kind: string, args: string[]): string {
+  const first = foldDateUtcExpr((args[0] ?? '').trim());
+  if (!first) return kind === 'num' ? '0' : "''";
+  if (kind === 'num') {
+    const literal = stringLiteralValue(first);
+    const raw = literal ?? (/^-?(?:\d+\.?\d*|\.\d+)$/.test(first) ? first : null);
+    if (raw !== null) {
+      const n = Number(raw);
+      if (Number.isFinite(n)) return JSON.stringify(new Intl.NumberFormat('en-US').format(n));
+    }
+    return first;
+  }
+  if (kind === 'date') {
+    // A constant date can be formatted exactly the way the browser's
+    // $date(value, options) would print it. The export has no visitor locale,
+    // so it bakes the reference locale (en-US); options that name a time zone
+    // are honoured. Without options the ISO day stays the native-safe spelling.
+    const options = args[1] ? dateOptionsLiteral(args[1].trim()) : null;
+    const literal = stringLiteralValue(first);
+    if (literal !== null) {
+      if (!options) return first;
+      const parsed = Date.parse(literal);
+      if (!Number.isNaN(parsed)) return JSON.stringify(formatDate(parsed, options));
+      return first;
+    }
+    if (/^-?\d+(?:\.\d+)?$/.test(first)) {
+      const date = new Date(Number(first));
+      if (!Number.isNaN(date.getTime())) {
+        return JSON.stringify(options ? formatDate(date.getTime(), options) : date.toISOString().slice(0, 10));
+      }
+    }
+    return first;
+  }
+  // $rel: a relative phrase needs "now". Both instants are constant in the
+  // common case, so bake the phrase the web helper would print instead of
+  // leaving a raw epoch no native label can read. A dynamic argument still
+  // keeps the instant, never the call.
+  const then = instantValue(first);
+  const reference = args[1] ? instantValue(foldDateUtcExpr(args[1].trim())) : Date.now();
+  if (then !== null && reference !== null) return JSON.stringify(relativePhrase(then, reference));
+  return first;
+}
+
+/** A literal Intl.DateTimeFormat options object, or null when it is dynamic. */
+function dateOptionsLiteral(src: string): Intl.DateTimeFormatOptions | null {
+  if (!/^\{[\s\S]*\}$/.test(src)) return null;
+  const out: Record<string, string | number | boolean> = {};
+  const body = src.slice(1, -1);
+  const re = /([A-Za-z][A-Za-z0-9]*)\s*:\s*(?:'([^']*)'|"([^"]*)"|(-?\d+(?:\.\d+)?)|(true|false))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body))) {
+    const key = m[1];
+    if (m[2] !== undefined) out[key] = m[2];
+    else if (m[3] !== undefined) out[key] = m[3];
+    else if (m[4] !== undefined) out[key] = Number(m[4]);
+    else out[key] = m[5] === 'true';
+  }
+  // A key the regex could not read (a computed option) would silently change
+  // the answer, so the whole literal is treated as dynamic.
+  if (body.replace(re, '').replace(/[,\s]/g, '')) return null;
+  return out as Intl.DateTimeFormatOptions;
+}
+
+/** The byte string the web $date helper prints for a constant instant. */
+function formatDate(ms: number, options: Intl.DateTimeFormatOptions): string {
+  const date = new Date(ms);
+  try {
+    return new Intl.DateTimeFormat('en-US', { ...options, timeZone: options.timeZone ?? 'UTC' }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
+}
+
+/** A numeric literal or an ISO string as epoch milliseconds, else null. */
+function instantValue(src: string): number | null {
+  if (/^-?\d+(?:\.\d+)?$/.test(src)) return Number(src);
+  const literal = stringLiteralValue(src);
+  if (literal !== null) {
+    const parsed = Date.parse(literal);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return null;
+}
+
+/** English relative phrase, the shape the web `$rel` helper prints. */
+function relativePhrase(then: number, now: number): string {
+  const units: Array<[Intl.RelativeTimeFormatUnit, number]> = [
+    ['year', 31_536_000_000],
+    ['month', 2_592_000_000],
+    ['week', 604_800_000],
+    ['day', 86_400_000],
+    ['hour', 3_600_000],
+    ['minute', 60_000],
+    ['second', 1_000],
+  ];
+  const diff = then - now;
+  let value = 0;
+  let unit: Intl.RelativeTimeFormatUnit = 'second';
+  for (const [name, size] of units) {
+    unit = name;
+    value = Math.round(diff / size);
+    if (Math.abs(diff) >= size || name === 'second') break;
+  }
+  if (Math.abs(diff) < 1_000) value = 0;
+  return new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(value, unit);
+}
+
+/** A constant `Date.UTC(...)` is a number the export can freeze. */
+function foldDateUtcExpr(src: string): string {
+  const m = /^Date\.UTC\s*\(([\s\S]*)\)$/.exec(src);
+  if (!m) return src;
+  const args = splitCallArgs(m[1]);
+  const nums = args.map((arg) => (/^-?\d+(?:\.\d+)?$/.test(arg.trim()) ? Number(arg.trim()) : null));
+  if (nums.length < 2 || !nums.every((n) => n !== null && Number.isFinite(n))) return src;
+  return String(utcMillis(nums as number[]));
+}
+
+/** `Date.UTC(...)` with a dynamic arity, typed as a plain rest call. */
+function utcMillis(args: number[]): number {
+  return (Date.UTC as (...parts: number[]) => number)(...args);
+}
+
+function stringLiteralValue(src: string): string | null {
+  const m = /^(['"])([\s\S]*)\1$/.exec(src);
+  return m ? m[2] : null;
+}
+
+
 export function parseTemplate(src: string, file = '<template>', warnings: string[] = [], platform?: string): Node[] {
   const p = new Parser(src, file, warnings, platform);
   const out = p.parseNodes({ type: 'eof' });
