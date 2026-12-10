@@ -431,10 +431,28 @@ function fillHot(pathname: string, cookieHeader: string, dims: string[], names: 
   hotCache.set(hotKey(pathname, cookieHeader, dims), { ...memo, headers: head, etag, fetchedAt: Date.now(), status: response.status });
 }
 
-const fileCache = new Map<string, { filePath: string; raw: Buffer; br?: Buffer; gzip?: Buffer; compressed: boolean; etag: string; mtimeMs: number; checkedAt: number }>();
+const fileCache = new Map<string, { filePath: string; raw: Buffer; br?: Buffer; gzip?: Buffer; compressed: boolean; etag: string; mtimeMs: number; size: number; ino: number; checkedAt: number }>();
 // Bounded re-stat window: the per-request statSync is a cache-invalidation probe only
 // (bytes always come from the in-memory entry) …
 const STATIC_RESTAT_MS = 2_000;
+
+/**
+ * Is a cached static entry still the file on disk? The re-stat probe used to compare
+ * mtimeMs alone, so an in-place replacement that kept the timestamp (a same-second
+ * write, a coarse filesystem clock, a deliberate utimes restore) served the old bytes
+ * and the old ETag forever. Size catches almost every real replacement on its own;
+ * ino catches a same-size one where the platform reports it (0 means "not available").
+ * Exported for the regression test only - the server half is not otherwise reachable.
+ */
+export function statMatchesEntry(
+  entry: { mtimeMs: number; size: number; ino: number },
+  st: { isFile(): boolean; mtimeMs: number; size: number; ino: number },
+): boolean {
+  if (!st.isFile()) return false;
+  if (st.mtimeMs !== entry.mtimeMs || st.size !== entry.size) return false;
+  if (entry.ino && st.ino && st.ino !== entry.ino) return false;
+  return true;
+}
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -575,7 +593,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   if (!TYPES[ext]) return false;
   let entry = fileCache.get(pathname);
   const hadEntry = entry;
-  const hadMtime = entry?.mtimeMs;
+  const hadEtag = entry?.etag;
   let st: fs.Stats | null = null;
   let valid = false;
   if (entry) {
@@ -585,7 +603,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
       entry.checkedAt = Date.now();
       try {
         const s = fs.statSync(entry.filePath);
-        if (s.isFile() && s.mtimeMs === entry.mtimeMs) { st = s; valid = true; }
+        if (statMatchesEntry(entry, s)) { st = s; valid = true; }
       } catch {
         // moved or deleted since it was cached: re-resolve below
       }
@@ -630,6 +648,8 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
             compressed: true,
             etag: `W/"${brBytes.length}-${s.mtimeMs}"`,
             mtimeMs: s.mtimeMs,
+            size: s.size,
+            ino: s.ino,
             checkedAt: Date.now(),
           };
           break;
@@ -643,7 +663,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
       }
     }
     if (!st) return false;
-    if (!entry || entry.raw === undefined) {
+    if (!entry || entry.raw === undefined || entry.filePath !== filePath) {
       const raw = fs.readFileSync(filePath);
       const compressed = raw.length > 1024 && !NO_COMPRESS_EXT.has(ext);
       entry = {
@@ -654,6 +674,8 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
         compressed,
         etag: `W/"${st.size}-${st.mtimeMs}"`,
         mtimeMs: st.mtimeMs,
+        size: st.size,
+        ino: st.ino,
         checkedAt: Date.now(),
       };
       fileCache.set(pathname, entry);
@@ -665,7 +687,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   if (!entry) return false;
   // Same vocabulary as the render/ISR lanes: a file that was already cached is
   // a HIT, a replaced one is the first REVALIDATED answer, a cold read a MISS.
-  cacheState(res, !hadEntry ? 'MISS' : hadMtime !== entry.mtimeMs ? 'REVALIDATED' : 'HIT');
+  cacheState(res, !hadEntry ? 'MISS' : hadEtag !== entry.etag ? 'REVALIDATED' : 'HIT');
   res.statusCode = 200;
   res.setHeader('Content-Type', TYPES[ext]);
   res.setHeader('ETag', entry.etag);
