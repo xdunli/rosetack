@@ -2354,7 +2354,6 @@ function call(node: import('typescript').CallExpression, ctx: Ctx): string | nul
     case 'trimEnd':
     case 'trimRight':
       return `rustz::trim_end_of(&(${obj}))`;
-    case 'trimEnd': return `rustz::trim_end_of(&(${obj}))`;
     // new TextEncoder().encode(s): the ARGUMENT is the text.
     case 'encode': return `rustz::utf8_bytes(${m0 ?? `&(${obj})`})`;
     case 'toUpperCase': return `rustz::upper_of(&(${obj}))`;
@@ -2454,8 +2453,6 @@ function call(node: import('typescript').CallExpression, ctx: Ctx): string | nul
     case 'getHours': return `rustz::hour_of(&(${obj}))`;
     case 'getMinutes': return `rustz::minute_of(&(${obj}))`;
     case 'getSeconds': return `rustz::second_of(&(${obj}))`;
-    case 'padStart': return m0 === null ? null : `rustz::pad_start(&(${obj}), rustz::as_usize(&(${m0})), ${vals[1] ?? '"0"'})`;
-    case 'padEnd': return m0 === null ? null : `serde_json::Value::String(rustz::pad_end(&(${obj}), rustz::as_usize(&(${m0})), ${vals[1] ?? '" "'}))`;
     case 'forEach': {
       const ar = arrowOf(site.args[0]);
       if (!ar) return null;
