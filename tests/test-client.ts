@@ -910,6 +910,11 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
     await compiledThorn('<script>\nexport const prefetch = "sometimes";\n</script>\n<p>hi</p>');
   } catch (err) { badPrefetch = (err as Error).message; }
   assert(badPrefetch.includes("must be 'off', 'hover', 'viewport' or 'all'"), `an invalid prefetch strategy fails the build naming the four modes (got: ${badPrefetch})`);
+  // A shorthand property is a KEY, not a state read: `{ count }` must never
+  // become the illegal `{ count() }`. The explicit value form still callifies.
+  const shorthand = await compiledThorn('<script>\nlet count = $state(0);\nconst obj = { count };\nconst pair = { count: count };\n</script>\n<p>{obj.count}</p>\n');
+  assert(shorthand.ssr.includes('const obj = { count };') && !shorthand.ssr.includes('{ count() }'), 'a shorthand state property keeps its key (never callified)');
+  assert(shorthand.ssr.includes('const pair = { count: count() };'), 'an explicit property value still reads the state');
   const tdzSrc = '<script>\nlet st = $data(() => ({ counts: { posts: 1 } }));\nconst counts = st().counts;\n</script>\n<p>{counts.posts}</p>\n';
   const tdz = await compiledThorn(tdzSrc);
   const tdzDecl = tdz.ssr.indexOf('const [st, setSt] = state("st"');

@@ -420,9 +420,31 @@ function callifyStateReads(script: string, names: string[], rename?: Record<stri
     }
     return false;
   };
-  const scan = (src: string, off = 0): string => {
+  const scan = (src: string, off = 0, inExpr = false): string => {
     let out = '';
     let i = 0;
+    // Bracket context, so an identifier in KEY position of an object literal
+    // (`{ count }`, `{ count, ... }`) is a shorthand property, not a state read.
+    // A template interpolation starts in expression position.
+    const stack: string[] = inExpr ? ['('] : [];
+    const prevSignificant = (): string => {
+      for (let k = out.length - 1; k >= 0; k--) if (!/\s/.test(out[k])) return out[k];
+      return '';
+    };
+    // A `{` opens an object literal (or a destructuring pattern) in expression
+    // position; after `)`/`}`/`;`, an arrow, `else`, `try`, … it opens a block.
+    const opensObject = (): boolean => {
+      const prev = prevSignificant();
+      if (!prev) return false;
+      if ('=([,:?!&|+-*/%<>~^'.includes(prev)) return true;
+      if (prev === '>') return false; // `=> {` opens a block, not an object
+      if (/[\w$]/.test(prev)) {
+        const tail = /([\w$]+)\s*$/.exec(out);
+        const kw = tail ? tail[1] : '';
+        return ['return', 'yield', 'typeof', 'await', 'new', 'delete', 'void', 'in', 'of', 'instanceof', 'const', 'let', 'var', 'import', 'export'].includes(kw);
+      }
+      return false;
+    };
     while (i < src.length) {
       const ch = src[i];
       if (ch === "'" || ch === '"') {
@@ -453,7 +475,7 @@ function callifyStateReads(script: string, names: string[], rename?: Record<stri
               if (depth === 0) break;
               j++;
             }
-            out += '${' + scan(src.slice(i + 2, j), off + i + 2) + '}';
+            out += '${' + scan(src.slice(i + 2, j), off + i + 2, true) + '}';
             i = j + 1;
             continue;
           }
@@ -539,12 +561,23 @@ function callifyStateReads(script: string, names: string[], rename?: Record<stri
         // `{@const x = —`) …
         const directive = prev === '@';
         const bare = !/[\w$.]/.test(prev) && !/[\w$:(]/.test(next) && !typeOptional;
-        const rewrite = bare && !directive && names.includes(word) && !shadowedAt(off + i, word);
-        const renamed = bare && rename != null && Object.prototype.hasOwnProperty.call(rename, word);
+        // BUG.md: `{ count }` is a shorthand property - the identifier is the KEY
+        // (and the value binding), so `{ count() }` would be an illegal key. Key
+        // position is just after `{` or `,` at an object literal's own level;
+        // `{ count: count }`'s VALUE sits after `:`, so it still callifies.
+        const objectKey = stack[stack.length - 1] === '{' && (prevSignificant() === '{' || prevSignificant() === ',');
+        const rewrite = bare && !directive && !objectKey && names.includes(word) && !shadowedAt(off + i, word);
+        const renamed = bare && !objectKey && rename != null && Object.prototype.hasOwnProperty.call(rename, word);
         out += rewrite ? `${word}()` : renamed ? `${rename[word]}()` : word;
         i = j;
         continue;
       }
+      // Track bracket context for the shorthand-key rule. A `{` becomes `{`
+      // (object literal / destructuring) or a block marker that never matches.
+      if (ch === '{') stack.push(opensObject() ? '{' : 'block');
+      else if (ch === '}') stack.pop();
+      else if (ch === '(' || ch === '[') stack.push(ch);
+      else if (ch === ')' || ch === ']') stack.pop();
       out += ch;
       i++;
     }
