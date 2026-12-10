@@ -1,0 +1,13 @@
+<script>
+  // A deliberately slow-broken page: its $data throws only AFTER the streaming shell hold
+  // window (60ms), so the shell - and with it the 200 - is already on the wire when the
+  // failure lands. The stream reports it in-band: the error page plus the renderError flag,
+  // and renderPageStream returns 500 even though the status line is gone.
+  let post = $data(async () => {
+    await new Promise((r) => setTimeout(r, 150));
+    throw new Error('late data source is down');
+  });
+</script>
+
+<h1>Slow broken page</h1>
+<p>{post().title}</p>

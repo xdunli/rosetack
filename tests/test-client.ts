@@ -553,9 +553,22 @@ assert(buffered.csr === false, 'the buffered no-JS render is stamped csr:false')
 assert(buffered.html.includes('>3</h1>') && buffered.html.includes('This post does not exist.'), 'the buffered no-JS render still resolves the route param into its html');
 const brokenChunks: string[] = [];
 const brokenStatus = await renderPageStream('/broken', (c) => brokenChunks.push(c), shellOpen(), '<script>bundle</script>');
-assert(brokenStatus === 200, 'a broken route still completes the stream (status was already flushed)');
-assert(brokenChunks.join('').includes('This rose pricked itself'), 'the broken route degrades to the error page body');
+// The render fails fast (its $data throws at once), inside the shell hold window: nothing is written,
+// so the caller still owns the status line and can answer a real 500.
+assert(brokenStatus === 500, `a fast-broken route returns 500 before the shell flushes (got ${brokenStatus})`);
+assert(brokenChunks.length === 0, 'a fast-broken route writes no shell chunk (the caller can still send a 500 status)');
 assert(!brokenChunks.join('').includes('data source is down'), 'the route error does not leak into the stream');
+// The other half: a render that fails only AFTER the hold window has flushed the shell. The
+// status line is gone by then, so the failure rides the stream (error page + the renderError
+// flag) and the return value still reports 500.
+const lateChunks: string[] = [];
+const lateStatus = await renderPageStream('/broken-late', (c) => lateChunks.push(c), shellOpen(), '<script>bundle</script>');
+const lateDoc = lateChunks.join('');
+assert(lateStatus === 500, `a late-broken route reports 500 after the shell flushed (got ${lateStatus})`);
+assert(lateDoc.startsWith(shellOpen()), 'a late-broken route already flushed the shell');
+assert(lateDoc.includes('This rose pricked itself'), 'a late-broken route renders the error page inside the stream');
+assert(lateDoc.includes("dataset.renderError='1'"), 'a late-broken route flags the document element for the client');
+assert(!lateDoc.includes('late data source is down'), 'the late route error does not leak into the stream');
 const missChunks: string[] = [];
 const missStatus = await renderPageStream('/nope', (c) => missChunks.push(c), shellOpen(), '<script>bundle</script>');
 assert(missStatus === 404, 'an unmatched route returns 404');

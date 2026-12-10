@@ -326,12 +326,36 @@ export async function createEdgeHandler(
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
           const doc = mod.docAttrs(pathname);
-          await mod.renderPageStream(
-            pathname,
-            (chunk) => controller.enqueue(encoder.encode(chunk)),
-            shellOpen(styles, doc.lang, doc.dir, !mod.shellOff?.(pathname)),
-            clientScriptTag(clientFor(pathname), nonce)
-          );
+          // The Response (and its status) is already created, so a failure after the stream starts can only be
+          // reported in-band: renderPageStream returns >= 500 there and has written the error notice itself.
+          let wrote = false;
+          const enqueue = (chunk: string) => {
+            wrote = true;
+            controller.enqueue(encoder.encode(chunk));
+          };
+          const errorMark = '<script>document.documentElement.dataset.renderError=\'1\';</script>';
+          let status = 200;
+          let threw = false;
+          try {
+            status = await mod.renderPageStream(
+              pathname,
+              enqueue,
+              shellOpen(styles, doc.lang, doc.dir, !mod.shellOff?.(pathname)),
+              clientScriptTag(clientFor(pathname), nonce)
+            );
+          } catch (err) {
+            // An unexpected throw (not the reported failure): mark it in the stream ourselves.
+            console.error(`rosetack(edge): streaming render failed for ${pathname}`, err);
+            threw = true;
+            enqueue(errorMark);
+          }
+          if (!threw && status >= 500) {
+            console.error(`rosetack(edge): streaming render returned ${status} for ${pathname} (the Response status is already sent)`);
+            // A fast failure holds the shell back (so the Node server can still send a real 500) - but this
+            // Response's status is fixed already, and an empty 200 body would say nothing. Fill the stream
+            // with a minimal error page instead. A late failure already wrote its own notice.
+            if (!wrote) enqueue('<!DOCTYPE html><html><body><h1>500</h1><p>Something went wrong rendering this page.</p>' + errorMark + '</body></html>');
+          }
           controller.close();
         }
       });

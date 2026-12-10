@@ -7738,6 +7738,11 @@ export default async function rosetackNodeEntry(req, res) {
 }
 
 // === Streaming SSR === The static shell (doctype, <head>, body + container open) flushes BEFORE the - possibly slow - render completes: the first byte.
+// Trade-off: waiting the whole render before the shell would turn streaming into buffered rendering (no first byte until $data returns); writing the shell
+// up front would commit a 200 before a fast-failing render can report 500. So the shell is held for at most this long: a render that finishes (or fails)
+// inside the window decides the status first, a slower one flushes the shell and gets its failure reported in-band.
+const STREAM_SHELL_DELAY_MS = 60;
+
 export async function renderPageStream(pathname, write, shellOpen, clientTag) {
   // Isolated for the same reason as renderPage: a streaming render awaits inside route.render()
   return isolateRender(() => renderPageStreamIsolated(pathname, write, shellOpen, clientTag));
@@ -7761,31 +7766,59 @@ async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag) {
       // i18n: an unknown locale must 404 BEFORE the shell flushes - a
       const langIdx = patternParts.indexOf(':lang');
       if (langIdx >= 0 && !isLocale(pathParts[langIdx])) return 404;
-      write(shellOpen);
+      // F10: dev carries the real error in the body here too - the shell is already out.
+      let devDetail = '';
+      const detail = (err) => {
+        if (process.env.rosetack_DEV !== '1' || !err) return '';
+        const msg = esc(err instanceof Error ? err.message : String(err));
+        const file = esc(String(err.file || ''));
+        const line = err.line != null ? esc(String(err.line)) : '';
+        const hint = esc(String(err.hint || ''));
+        const stack = esc(err instanceof Error ? (err.stack || '').split('\\n').slice(1, 7).join('\\n') : '');
+        return '<div style="margin:24px auto;max-width:860px;font:13px/1.6 ui-monospace,monospace;background:#1b1b1f;color:#e6e6ea;border:1px solid #3a3a42;border-radius:10px;padding:20px 24px;text-align:left;white-space:pre-wrap;word-break:break-word">'
+          + '<div style="font:600 15px/1.4 system-ui,sans-serif;color:#ff8b8b">Render failed: ' + esc(pathname) + '</div>'
+          + '<div style="margin:10px 0 0;color:#ffd479">' + msg + '</div>'
+          + (file ? '<div style="margin:6px 0 0;color:#9ad1ff">' + file + (line ? ':' + line : '') + '</div>' : '')
+          + (hint ? '<div style="margin:10px 0 0;color:#9fe8b0">Fix: ' + hint + '</div>' : '')
+          + (stack ? '<pre style="margin:12px 0 0;color:#8f8f9a">' + stack + '</pre>' : '')
+          + '</div>';
+      };
+      const nonce = routeClass(pathname).nonce;
+      // The head content rides in the streamed body (page/layout <style> applies on first paint, no FOUC); a nonce route
+      // strips to markers because applyHead re-injects it under the nonce.
+      const finish = (html) => nonce ? extractHead(html).html : html;
+      let shellWritten = false;
       let html;
+      const renderP = route.render([], '');
+      let holdTimer;
+      const timedOut = await Promise.race([
+        renderP.then(() => false, () => false),
+        new Promise((r) => { holdTimer = setTimeout(() => r(true), STREAM_SHELL_DELAY_MS); }),
+      ]);
+      clearTimeout(holdTimer);
+      if (timedOut) {
+        // The render is still running: flush the shell now (the first byte) and await it below.
+        shellWritten = true;
+        write(shellOpen);
+      }
       try {
-        // nonce routes: an un-nonced inline <style> would be CSP-blocked, so strip to markers (applyHead re-injects under the nonce). Otherwise keep the head content in the streamed body so page/layout <style> applies on first paint (no FOUC) and no-JS routes stay styled.
-        html = routeClass(pathname).nonce ? extractHead(await route.render([], '')).html : await route.render([], '');
+        html = finish(await renderP);
       } catch (err) {
         console.error('rosetack: render failed for', pathname, err instanceof Error ? err.message : err);
-        // F10: dev carries the real error in the body here too —the shell
-        let devDetail = '';
-        if (process.env.rosetack_DEV === '1' && err) {
-          const msg = esc(err instanceof Error ? err.message : String(err));
-          const file = esc(String(err.file || ''));
-          const line = err.line != null ? esc(String(err.line)) : '';
-          const hint = esc(String(err.hint || ''));
-          const stack = esc(err instanceof Error ? (err.stack || '').split('\\n').slice(1, 7).join('\\n') : '');
-          devDetail = '<div style="margin:24px auto;max-width:860px;font:13px/1.6 ui-monospace,monospace;background:#1b1b1f;color:#e6e6ea;border:1px solid #3a3a42;border-radius:10px;padding:20px 24px;text-align:left;white-space:pre-wrap;word-break:break-word">'
-            + '<div style="font:600 15px/1.4 system-ui,sans-serif;color:#ff8b8b">Render failed: ' + esc(pathname) + '</div>'
-            + '<div style="margin:10px 0 0;color:#ffd479">' + msg + '</div>'
-            + (file ? '<div style="margin:6px 0 0;color:#9ad1ff">' + file + (line ? ':' + line : '') + '</div>' : '')
-            + (hint ? '<div style="margin:10px 0 0;color:#9fe8b0">Fix: ' + hint + '</div>' : '')
-            + (stack ? '<pre style="margin:12px 0 0;color:#8f8f9a">' + stack + '</pre>' : '')
-            + '</div>';
+        devDetail = detail(err);
+        if (!shellWritten) {
+          // Nothing has been written: the caller can still answer a real 500.
+          return 500;
         }
-        html = errorPage ? (routeClass(pathname).nonce ? extractHead(await errorPage([], '')).html : await errorPage([], '')) + devDetail : '<h1>500</h1><p>Something went wrong rendering this page.</p>' + devDetail;
+        // The shell is out (status already 200): render the error in-band - the error page plus
+        // a script that replaces the body and flags the failure on the document element.
+        const errHtml = errorPage ? finish(await errorPage([], '')) : '<h1>500</h1><p>Something went wrong rendering this page.</p>';
+        const notice = 'Render failed';
+        const script = '<script>document.body.innerHTML=' + JSON.stringify('<div style="margin:24px auto;max-width:860px;font:14px/1.6 system-ui,sans-serif;text-align:center"><h1>500</h1><p>' + notice + '</p></div>').replace(/</g, '\\\\u003c') + ';document.documentElement.dataset.renderError=\\'1\\';</script>';
+        write(errHtml + devDetail + script + '</div>\\n</body>\\n</html>');
+        return 500;
       }
+      if (!shellWritten) write(shellOpen);
       write(html);
  // Csr: false ( auto since #29): a no-JS route's document ends here - no state script, no inlined bundle.
       if (route.csr === false) {

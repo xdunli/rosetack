@@ -1834,7 +1834,18 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           done = () => res.end();
         }
         const doc = ssrModule.docAttrs(safe2);
-        await ssrModule.renderPageStream(safe2, write, shellOpen(getStyles(), doc.lang, doc.dir, !ssrModule.shellOff(safe2)), clientScriptTag(getClientSource(ssrModule.sliceKeyFor?.(safe2) ?? null), nonce));
+        const streamStatus = await ssrModule.renderPageStream(safe2, write, shellOpen(getStyles(), doc.lang, doc.dir, !ssrModule.shellOff(safe2)), clientScriptTag(getClientSource(ssrModule.sliceKeyFor?.(safe2) ?? null), nonce));
+        if (streamStatus >= 500) {
+          if (res.headersSent) {
+            // The shell (or a chunk of it) is already on the wire: the status line is gone, and the
+            // stream itself carries the in-band error notice. Nothing left to do but log.
+            console.error(`rosetack: streaming render failed for ${safe2} (status ${streamStatus}, response already started)`);
+          } else {
+            // Nothing was written yet - the stream held its shell - so this is still a real 500.
+            res.statusCode = 500;
+            write('<h1>500</h1><p>Something went wrong rendering this page.</p>');
+          }
+        }
         done();
         return;
       }
