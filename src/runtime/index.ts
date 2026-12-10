@@ -2072,14 +2072,14 @@ function encodeStateNode(value: unknown, ids: Map<object, number>): StateGraphNo
   const proto = Object.getPrototypeOf(object);
   if (proto !== Object.prototype && proto !== Array.prototype && proto !== Map.prototype &&
       proto !== Set.prototype && proto !== Date.prototype) return null;
+  // An Invalid Date stays opaque. It must not take an id: the decoder only
+  // numbers nodes it actually decodes, so a later ref would point past them.
+  if (object instanceof Date && Number.isNaN(object.getTime())) return null;
   const known = ids.get(object);
   if (known !== undefined) return { t: 'r', v: known };
   const id = ids.size;
   ids.set(object, id);
-  if (object instanceof Date) {
-    const time = object.getTime();
-    return Number.isNaN(time) ? null : { t: 'd', v: time };
-  }
+  if (object instanceof Date) return { t: 'd', v: object.getTime() };
   if (object instanceof Map) {
     const entries: Array<[StateGraphNode, StateGraphNode]> = [];
     object.forEach((v, k) => entries.push([encodeStateNode(k, ids), encodeStateNode(v, ids)]));

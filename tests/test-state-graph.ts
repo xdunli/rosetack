@@ -159,6 +159,22 @@ const installDom = (): void => {
   assert(restored.bad === null, 'invalid Date restores as null');
   assert(restored.good instanceof Date && restored.good.getTime() === good.getTime(),
     'valid Date round-trips through resumeState');
+
+  // An Invalid Date must not consume an id: the next shared object is id 0,
+  // and its second reference must resolve to the very same decoded object.
+  clearRequestState();
+  const shared = { tag: 'shared' };
+  setState('ids', { bad: new Date(NaN), first: shared, second: shared });
+  const idJson = serializeState(undefined, { graph: true });
+  clearRequestState();
+  const idDecoded = decodeStateGraph(idJson) as any;
+  assert(idDecoded.ids.bad === null, 'invalid Date next to shared objects stays null');
+  assert(idDecoded.ids.first === idDecoded.ids.second,
+    'a shared object after an invalid Date decodes once and its ref resolves');
+  resumeState(idJson);
+  const idRestored = signalState<any>('ids', null)[0]();
+  assert(idRestored.first === idRestored.second,
+    'resumeState keeps shared identity after an invalid Date');
 }
 
 // 5. Pure logic check: a bare `if` condition that is false on its first run
