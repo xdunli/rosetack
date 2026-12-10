@@ -42,6 +42,7 @@ import { normalizeHandler as normalizeInlineHandler, inlineHandlerName, type Han
 import { parseSvg, type SvgShape } from './svg-path.js';
 import { literalOptions, nativeUsage, rewriteNativeCalls, type NativeCapability } from './native-api.js';
 import { validatePythonModule, pyCompileGate } from './python-safety.js';
+import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
 
 export interface EmitPythonOptions {
   projectRoot: string;
@@ -49,6 +50,9 @@ export interface EmitPythonOptions {
   apiBase?: string;
   /** The site's own stylesheet - its theme and design tokens, merged under each page's own `<style>`. */
   globalCss?: string;
+  /** Ship the built site in the system WebView (pywebview) instead of drawing
+   *  the tree with Tk widgets. */
+  webview?: boolean;
   warnings: string[];
 }
 
@@ -165,6 +169,26 @@ export async function emitPython(opts: EmitPythonOptions): Promise<{ pages: stri
   await fs.promises.mkdir(path.join(out, 'pages'), { recursive: true });
 
   assetMap = await copyPublicAssets(root, path.join(out, 'assets'), warnings);
+  // The hybrid route: the exact built site, hosted by a tiny loopback server
+  // and drawn by the platform WebView (Edge/Chromium on Windows, WebKit on
+  // macOS, GTK/Qt on Linux). A file:// page would break pushState and every
+  // absolute URL, so the site keeps a real http origin.
+  let webviewRoot: string | null = null;
+  if (opts.webview) {
+    webviewRoot = path.join(out, 'web');
+    await stageBuiltSite(root, webviewRoot, 'python-webview', warnings);
+    await bakeShellDocuments(pageFiles, webviewRoot, 'python-webview', warnings);
+    for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
+      await fs.promises.rm(path.join(webviewRoot, name), { force: true });
+    }
+    await writeShellBridge(webviewRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: appBuildNumber(app.version),
+    });
+    warnings.push('python: --webview ships the built site in web/ - pywebview renders it over a loopback origin, pixel for pixel');
+  }
   // CF: the site's own stylesheet, sanitized once for this target and merged
   // UNDER every page's own <style> - the order a browser uses, so the page wins.
   const globalCss = sanitizeFor('python', opts.globalCss ?? '');
@@ -208,8 +232,13 @@ export async function emitPython(opts: EmitPythonOptions): Promise<{ pages: stri
     await fs.promises.copyFile(nativeSrc, path.join(out, 'native.py'));
     warnings.push('python: src/python-native.py mounted as a full-interaction native panel');
   }
-  await fs.promises.writeFile(path.join(out, 'app.py'), renderApp(pages, app, hasNative), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, warnings), 'utf8');
+  if (opts.webview) {
+    await fs.promises.writeFile(path.join(out, 'app.py'), renderWebApp(pages, app), 'utf8');
+    await fs.promises.writeFile(path.join(out, 'requirements.txt'), 'pywebview>=5.0\n', 'utf8');
+  } else {
+    await fs.promises.writeFile(path.join(out, 'app.py'), renderApp(pages, app, hasNative), 'utf8');
+  }
+  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, warnings, opts.webview === true), 'utf8');
   // The export must never claim success with uncompilable Python.
   if (process.env.rosetack_PY_SAFETY !== 'off') pyCompileGate(out, warnings);
 
@@ -1798,18 +1827,140 @@ def action_patch(route, name, fields=None):
 ${nativeBlock}`;
 }
 
-function renderReadme(apiBase: string, pageCount: number, warnings: string[]): string {
-  return `# rosetack -> Python (Tkinter)
+function renderWebApp(pages: Array<{ route: string; name: string; params: string[]; title: string }>, app: AppIdentity): string {
+  const home = pages.find((p) => p.route === '/') ?? pages[0];
+  const title = (home && home.title ? home.title : app.name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return `"""rosetack - the exported Python desktop app (pywebview)."""
+import json
+import mimetypes
+import os
+import sys
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+WEB_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web')
+TITLE = '${title}'
+
+
+class RoseHandler(SimpleHTTPRequestHandler):
+    """The bundled site, with the SPA's own extensionless routing rules."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=WEB_ROOT, **kwargs)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        rel = unquote(parsed.path).lstrip('/')
+        if rel == 'api' or rel.startswith('api/'):
+            self.send_error(404)
+            return
+        root = os.path.normpath(WEB_ROOT)
+        candidate = os.path.normpath(os.path.join(root, rel))
+        if candidate != root and not candidate.startswith(root + os.sep):
+            self.send_error(404)
+            return
+        if os.path.isdir(candidate):
+            candidate = os.path.join(candidate, 'index.html')
+        if not os.path.exists(candidate) and not os.path.splitext(candidate)[1]:
+            candidate = os.path.join(root, 'index.html')
+        if not os.path.isfile(candidate):
+            self.send_error(404)
+            return
+        try:
+            with open(candidate, 'rb') as handle:
+                body = handle.read()
+        except OSError:
+            self.send_error(404)
+            return
+        kind = mimetypes.guess_type(candidate)[0] or 'application/octet-stream'
+        self.send_response(200)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-cache')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def initial_route():
+    route = os.environ.get('ROSETACK_ROUTE', '')
+    if not route:
+        for i, arg in enumerate(sys.argv):
+            if arg.startswith('--route='):
+                route = arg[8:]
+                break
+            if arg == '--route' and i + 1 < len(sys.argv):
+                route = sys.argv[i + 1]
+                break
+    if not route:
+        return '/'
+    route = route.strip()
+    if '://' in route:
+        route = urlparse(route).path
+    if not route.startswith('/'):
+        route = '/' + route
+    return route
+
+
+def main():
+    try:
+        import webview
+    except ImportError:
+        print('This build uses the system WebView. Install it with: python -m pip install pywebview')
+        raise SystemExit(1)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), RoseHandler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = 'http://127.0.0.1:%d/index.html' % server.server_address[1]
+    window = webview.create_window(TITLE, url=url, width=1440, height=900, min_size=(1024, 640))
+    route = initial_route()
+
+    def loaded():
+        if route != '/':
+            window.evaluate_js('window.__rosetack && window.__rosetack.navigate(' + json.dumps(route) + ')')
+
+    window.events.loaded += loaded
+    try:
+        webview.start()
+    finally:
+        server.shutdown()
+
+
+if __name__ == '__main__':
+    main()
+`;
+}
+
+function renderReadme(apiBase: string, pageCount: number, warnings: string[], webview = false): string {
+  return `# rosetack -> Python desktop
 
 Generated by \`rosetack export python\` from the project's \`.rose\` pages.
 
-- ${pageCount} page(s); stdlib only (no pip install)
+- ${pageCount} page(s)
 - Run: \`python app.py\`
 - Server: \`rosetack export python --api <base>\` writes the base URL into
   \`rosetack.py\` (data channel + server actions). Current: \`${apiBase || '(unset)'}\`
 - Override at runtime without a re-export: set the \`ROSETACK_API\` environment
   variable to the base URL before launching (\`unset\` = use the value above).
+${webview ? `
+## Hybrid pywebview shell
 
+This export was built with \`--webview\`: \`app.py\` starts a loopback HTTP server
+over \`web/\` and opens the system WebView (Edge/Chromium on Windows, WebKit on
+macOS, GTK/Qt on Linux). The DOM, CSS, fonts, shadows, animations and responsive
+layout are the web output, not a Tk re-drawing.
+
+- Install once: \`python -m pip install -r requirements.txt\` (pywebview).
+- The site has a real \`http://127.0.0.1:<port>\` origin, so \`history.pushState\`
+  and the SPA router work; extensionless routes resolve to their documents.
+- Deep start: \`python app.py --route=/blog/7\` or \`ROSETACK_ROUTE=/blog/7\`.
+- The Tk pages are still generated for reference, but are not instantiated in
+  this mode.
+` : ''}
 The state fields, handlers and the view tree are generated from the same IR the
 web build and the mini-program target use. Every element is resolved through
 the same cascade as the web build: classes, descendant selectors, ids,

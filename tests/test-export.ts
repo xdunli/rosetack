@@ -3838,6 +3838,20 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   assert(whost.includes('ExecuteScriptAsync') && whost.includes('--route=') && whost.includes('window.__rosetack'), 'dotnet --webview: a deep route moves the web router');
   assert(wread('README.md').includes('Hybrid WebView2 shell'), 'dotnet --webview: the README explains the hybrid shell');
 
+  // 12c. Python hybrid: the same site over a loopback origin and pywebview.
+  const pyWeb = await exportProject('python', example, { apiBase: 'https://api.example.com', outRoot: join(scratch, 'python-webview'), webview: true });
+  const pydir = pyWeb.outDir;
+  const pyread = (rel: string) => readFileSync(join(pydir, rel), 'utf8');
+  assert(existsSync(join(pydir, 'web', 'index.html')), 'python --webview: the built site lands in web/');
+  assert(pyread('web/index.html').includes('rosetack-shell.js'), 'python --webview: the shell bridge is tagged into the document');
+  assert(!existsSync(join(pydir, 'web', 'server.js')) && !existsSync(join(pydir, 'web', 'prod.mjs')), 'python --webview: the Node bundle does not ship in the desktop app');
+  const pyApp = pyread('app.py');
+  assert(pyApp.includes('ThreadingHTTPServer') && pyApp.includes('http://127.0.0.1') && pyApp.includes('mimetypes'), 'python --webview: app.py serves the site over a loopback origin');
+  assert(pyApp.includes('import webview') && pyApp.includes('window.events.loaded') && pyApp.includes('window.__rosetack'), 'python --webview: the system WebView opens the site and applies a deep route');
+  assert(pyApp.includes('os.path.splitext(candidate)[1]'), 'python --webview: extensionless routes fall back to the shell document');
+  assert(pyread('requirements.txt').includes('pywebview'), 'python --webview: requirements.txt names the one dependency');
+  assert(pyread('README.md').includes('Hybrid pywebview shell'), 'python --webview: the README explains the hybrid shell');
+
   // 13. the last desktop family: C++ with Qt 6 Widgets + CMake.
   const cpp = await exportProject('cpp', example, { apiBase: 'https://api.example.com', outRoot: scratch });
   const cdir = cpp.outDir;
