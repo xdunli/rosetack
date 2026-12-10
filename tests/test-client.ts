@@ -934,6 +934,19 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert((caught as InstanceType<typeof RoseError>).code === 'E-EXPORT', 'the RoseError carries its stable code');
   assert((caught as InstanceType<typeof RoseError>).line === 1, 'the RoseError carries the line the bad export sits on');
   assert((caught as InstanceType<typeof RoseError>).hint !== undefined, 'the RoseError carries the fix');
+  // A $derived is read-only in a template handler too, not just in the script.
+  const derivedTemplate = async (src: string): Promise<InstanceType<typeof RoseError> | null> => {
+    try { await compiledThorn(src); return null; } catch (err) { return err instanceof RoseError ? err : null; }
+  };
+  const derivedHead = '<script>\nlet total = $derived(1);\n</script>\n';
+  const tplWrite = await derivedTemplate(derivedHead + '<button on:click={() => total = 2}>{total}</button>');
+  assert(tplWrite !== null && tplWrite.code === 'E-STATE', 'a template handler writing a $derived fails the build with E-STATE');
+  const tplCompound = await derivedTemplate(derivedHead + '<button on:click={() => { total += 2; }}>{total}</button>');
+  assert(tplCompound !== null, 'a compound assignment to a $derived in a template handler fails the build');
+  const tplRead = await derivedTemplate(derivedHead + '<button on:click={() => console.log(total)}>{total}</button>');
+  assert(tplRead === null, 'a template that only READS a $derived still compiles');
+  const tplProse = await derivedTemplate(derivedHead + '<p>total = 2</p>{total}');
+  assert(tplProse === null, 'template prose that reads like a $derived write does not fail the build');
   type ThornResult = Awaited<ReturnType<typeof compiledThorn>>;
   const { buildReport } = await import('../src/compiler/index.js');
   const reportInfos = [

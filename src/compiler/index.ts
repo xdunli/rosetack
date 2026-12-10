@@ -2349,6 +2349,27 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
       const setter = setterNames.get(trimmedKey) || `set${capitalize(trimmedKey)}`;
       return `${setter}(${val})`;
     });
+  // A $derived is read-only in the template too: `on:click={() => total = 2}` is the
+  // same write as the script form checked above, and it used to slip through because
+  // only the script text was scanned. Only the {expression} spans are code - a
+  // paragraph that reads "total = 2" is prose, not an assignment - so each span is
+  // checked on its own (HTML comments are blanked first, keeping the offsets).
+  {
+    const scanned = templateExplicit.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
+    // derivedWrite reads the $derived declarations out of the text it is given, so the
+    // probe carries them: the same names the script declared, then the expression.
+    const probe = derivedNames.map((n) => `let ${n} = $derived(0);`).join('\n');
+    for (const span of templateExprSpans(scanned)) {
+      const wrote = derivedWrite(`${probe}\n${span.expr}`);
+      if (wrote) {
+        throw new RoseError(
+          'E-STATE',
+          `${filePath}: ${wrote} is a $derived value and is written in a template expression - a $derived is read-only`,
+          { hint: `make ${wrote} a $state, or derive a different name from it` },
+        );
+      }
+    }
+  }
   const templateCalled = callifyTemplateExprs(templateExplicit, callifyNames);
   const imgDefaulted = templateCalled
     .replace(/<img\b(?![^>]*?\sloading=)/gi, '<img loading="lazy"')
