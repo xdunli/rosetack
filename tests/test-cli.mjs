@@ -3725,6 +3725,31 @@ ${bufHead.replace('buffered nonce', 'plain head')}
   assert(String(served).includes('Welcome to'), 'prod.cjs serves the app (CJS entry boots the CJS server half)');
 }
 
+// A dev rebuild reuses esbuild contexts, so the cache key must name the OUTPUT, not just
+// the entry: the ESM server half (server.js) and the CJS one (server.cjs) are two builds of
+// the same entry. The witness runs both formats in ONE process, edits a page, rebuilds,
+// and reports the outputs plus the cached key set.
+{
+  const hotDir = path.join(tmp, 'hot-cache-app');
+  fs.mkdirSync(hotDir, { recursive: true });
+  const hot = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'tests', 'hot-build-cache.mts'), hotDir], { cwd: REPO });
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (c) => { out += c; });
+    p.stderr.on('data', (c) => { err += c; });
+    p.on('close', (code) => resolve({ code, out, err }));
+  });
+  assert(hot.code === 0, `the in-process hot build runs (stderr: ${hot.err.slice(0, 200)})`);
+  const h = JSON.parse(hot.out.trim().split('\n').pop());
+  assert(h.firstCjsWritten, 'the CJS server half and its production entry are written');
+  assert(h.serverJsEsm && h.serverCjsCjs, 'each format gets its own output (server.js ESM, server.cjs CJS)');
+  assert(h.formatKeys === 2 && h.esmKey && h.cjsKey, 'the server half has one cache key per output format');
+  assert(h.prodKey, 'the production entry key names its format and output too');
+  assert(h.cacheHits, 'a same-format rebuild hits every cached context (no new key)');
+  assert(h.serverJsFresh && h.serverCjsFresh, 'after a page edit the hot rebuild refreshes BOTH formats (no stale ESM server)');
+}
+
 // `rosetack export` is a tool as much as a command: no target lists the matrix,
 // --json is machine-readable, and the human output groups its warnings.
 const matrix = await run(['export'], REPO);

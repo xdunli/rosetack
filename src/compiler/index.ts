@@ -14,13 +14,21 @@ function runEsbuild(key: string, opts: esbuild.BuildOptions, incremental: boolea
   // variants - gets the same public-env define table …
   const env = publicEnvStamp();
   const withEnv: esbuild.BuildOptions = { ...opts, define: { ...publicEnvDefine(), ...(opts.define ?? {}) } };
-  key += `|env:${env}`;
+  // One entry can be bundled more than once in a build - the server half as ESM and as CJS -
+  // and a context is only reusable when its OUTPUT matches. Keying by the entry alone let
+  // the second format rebuild the first format's context: after the first hot rebuild
+  // server.js stopped updating (the CJS context rewrote server.cjs instead). The format and
+  // the output target are part of the key; both are fixed per call site, so a same-format
+  // rebuild still hits.
+  key += `|env:${env}|format:${opts.format ?? 'default'}|out:${opts.outfile ?? opts.outdir ?? ''}`;
   // esbuild.context() cannot be used with code splitting (outdir+splitting); fall back to a plain one-shot build there.
   if (!incremental || opts.splitting) return esbuild.build(withEnv);
   const ex = __esbuildCache.get(key);
   if (ex) return ex.rebuild().catch((e) => { __esbuildCache.delete(key); throw e; });
   return esbuild.context(withEnv).then((c) => { __esbuildCache.set(key, c); return c.rebuild(); });
 }
+/** Test seam: the context keys a dev session has cached - a rebuild that reuses one adds no key. */
+export function __esbuildCacheKeys(): string[] { return [...__esbuildCache.keys()]; }
 // The error contract every compiler failure speaks: a stable code, the file, the line when known.
 import { RoseError, lineOf, lineAt } from './errors.js';
 import { rewriteStateWrites, rewriteTemplateStateWrites, derivedWrite } from './state-writes.js';
