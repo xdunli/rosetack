@@ -279,8 +279,14 @@ function hotVaryNames(target: string): string[] {
 // dimension the key does not carry …
 function refusesStore(response: Response, carried: string[] = []): boolean {
   const cc = (response.headers.get('cache-control') || '').toLowerCase();
-  for (const tok of cc.split(/[,\s]+/)) {
-    if (tok === 'no-store' || tok === 'private') return true;
+  for (const part of cc.split(',')) {
+    const eq = part.indexOf('=');
+    const name = (eq < 0 ? part : part.slice(0, eq)).trim();
+    const value = eq < 0 ? '' : part.slice(eq + 1).trim().replace(/^"|"$/g, '');
+    // A shared store must not replay a response that demands revalidation or forbids
+    // reuse before the client checks the origin; max-age=0 is the same instruction.
+    if (name === 'no-store' || name === 'private' || name === 'no-cache' || name === 'must-revalidate') return true;
+    if (name === 'max-age' && value !== '' && Number(value) === 0) return true;
   }
   const vary = response.headers.get('vary');
   if (vary) {

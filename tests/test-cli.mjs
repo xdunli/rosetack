@@ -1299,7 +1299,9 @@ fs.writeFileSync(path.join(raceDir, 'src', 'pages', 'slow.rose'), `<script>\n  c
 fs.writeFileSync(path.join(raceDir, 'src', 'pages', 'ping.rose'), `<script>\n  const ctx = getContext();\n</script>\n<h1>ping</h1>\n`);
 fs.mkdirSync(path.join(raceDir, 'src', 'pages', 'api'), { recursive: true });
 fs.writeFileSync(path.join(raceDir, 'src', 'pages', 'api', 'touch.rose'), `<script>\n  export async function POST() { return { ok: true }; }\n</script>\n`);
-fs.writeFileSync(path.join(raceDir, 'src', 'pages', 'rev.rose'), `<script>\n  const ctx = getContext();\n  const g = globalThis;\n  g.__rosetack_t_r56_rev = (g.__rosetack_t_r56_rev ?? 0) + 1;\n</script>\n<h1>r {g.__rosetack_t_r56_rev}</h1>\n`);
+// A public max-age route stays hot-cacheable, so the revalidate endpoint below still has
+// a hot entry to drop (a no-cache document is never stored any more).
+fs.writeFileSync(path.join(raceDir, 'src', 'pages', 'rev.rose'), `<script>\n  export const headers = { 'cache-control': 'public, max-age=60' };\n  const ctx = getContext();\n  const g = globalThis;\n  g.__rosetack_t_r56_rev = (g.__rosetack_t_r56_rev ?? 0) + 1;\n</script>\n<h1>r {g.__rosetack_t_r56_rev}</h1>\n`);
 const raceBuilt = await run(['build'], raceDir);
 assert(raceBuilt.code === 0, `the race fixture builds (stderr: ${raceBuilt.err.slice(0, 200)})`);
 const racePort = await takePort(0);
@@ -1484,6 +1486,22 @@ fs.writeFileSync(path.join(langDir, 'src', 'pages', 'api', 'nocache.rose'), `<sc
   }
 </script>
 `);
+fs.writeFileSync(path.join(langDir, 'src', 'pages', 'api', 'mustrevalidate.rose'), `<script>
+  export async function GET() {
+    const g = globalThis;
+    g.__rosetack_t_r58_mustrevalidate = (g.__rosetack_t_r58_mustrevalidate ?? 0) + 1;
+    return new Response(JSON.stringify({ n: g.__rosetack_t_r58_mustrevalidate }), { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'public, must-revalidate, max-age=60' } });
+  }
+</script>
+`);
+fs.writeFileSync(path.join(langDir, 'src', 'pages', 'api', 'zeroage.rose'), `<script>
+  export async function GET() {
+    const g = globalThis;
+    g.__rosetack_t_r58_zeroage = (g.__rosetack_t_r58_zeroage ?? 0) + 1;
+    return new Response(JSON.stringify({ n: g.__rosetack_t_r58_zeroage }), { status: 200, headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=0' } });
+  }
+</script>
+`);
 const langBuilt = await run(['build'], langDir);
 assert(langBuilt.code === 0, `the hot-language fixture builds (stderr: ${langBuilt.err.slice(0, 200)})`);
 const langPort = await takePort(0);
@@ -1525,11 +1543,17 @@ try {
   const e1 = await getJson('/api/encvary', 'en-US');
   const e2 = await getJson('/api/encvary', 'en-US');
   assert(e2.body.n === e1.body.n, 'a route that varies only on accept-encoding stays hot-cached');
-  // The freshness boundary: no-cache is a revalidation directive (the framework's own
-  // dynamic HTML carries it), not a storage prohibition, so the store keeps it …
+  // A shared store must not replay a response that demands revalidation before every
+  // reuse. no-cache, must-revalidate and max-age=0 all forbid a hot replay …
   const c1 = await getJson('/api/nocache', 'en-US');
   const c2 = await getJson('/api/nocache', 'en-US');
-  assert(c2.body.n === c1.body.n, 'a no-cache response stays hot-cached (revalidation freshness is the TTL, not a storage ban)');
+  assert(c2.body.n === c1.body.n + 1, `a no-cache response is never hot-cached (first ${c1.body.n}, second ${c2.body.n})`);
+  const mr1 = await getJson('/api/mustrevalidate', 'en-US');
+  const mr2 = await getJson('/api/mustrevalidate', 'en-US');
+  assert(mr2.body.n === mr1.body.n + 1, `a must-revalidate response is never hot-cached (first ${mr1.body.n}, second ${mr2.body.n})`);
+  const z1 = await getJson('/api/zeroage', 'en-US');
+  const z2 = await getJson('/api/zeroage', 'en-US');
+  assert(z2.body.n === z1.body.n + 1, `a max-age=0 response is never hot-cached (first ${z1.body.n}, second ${z2.body.n})`);
   // A declared dimension is a carried dimension: the route below states Vary: x-rv-url AND
   // names the header with `export const hotVary` …
   const d1 = await dimJson('/api/hotdim', '/admin/posts');
