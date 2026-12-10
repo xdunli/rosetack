@@ -609,7 +609,7 @@ async function exportInner(target: TargetName, projectRoot: string, opts: Export
     return { target, outDir: dir, pages: result.pages, components: result.components, warnings };
   }
   if (target === 'flutter') {
-    const result = await emitFlutter({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, warnings });
+    const result = await emitFlutter({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, warnings, webview: opts.webview === true });
     const dir = path.join(outRoot, 'flutter');
     const size = await treeSize(dir);
     await fs.promises.writeFile(path.join(dir, 'rosetack-export.json'), JSON.stringify({

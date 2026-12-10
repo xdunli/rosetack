@@ -278,6 +278,14 @@ try {
     assert(!mainDart.includes('AppLifecycleStateHide'), 'flutter: the observer uses the real callback name');
     const fPageDart = readFileSync(join(fExp.outDir, 'lib', 'pages', 'index.dart'), 'utf8');
     assert(fPageDart.includes('SafeArea(') && fPageDart.includes('top: false'), 'flutter: the page body keeps out of the bottom gesture bar');
+    const fWeb = await exportProject('flutter', aProj, { apiBase: 'https://api.example.com', outRoot: join(scratch, 'flutter-webview'), webview: true });
+    const fWebMain = readFileSync(join(fWeb.outDir, 'lib', 'main.dart'), 'utf8');
+    const fWebView = readFileSync(join(fWeb.outDir, 'lib', 'rose_webview.dart'), 'utf8');
+    const fWebPubspec = readFileSync(join(fWeb.outDir, 'pubspec.yaml'), 'utf8');
+    assert(existsSync(join(fWeb.outDir, 'assets', 'web', 'index.html')), 'flutter --webview: the built site lands in assets/web');
+    assert(fWebMain.includes('RoseWebView()') && fWebMain.includes("import 'rose_webview.dart';"), 'flutter --webview: the app starts on the WebView');
+    assert(fWebView.includes('loadFlutterAsset') && fWebView.includes('WebViewController'), 'flutter --webview: RoseWebView loads the bundled site');
+    assert(fWebPubspec.includes('webview_flutter:') && fWebPubspec.includes('assets/web/index.html'), 'flutter --webview: pubspec carries the plugin and the asset');
     // ArkTS: onCreate seeds AppStorage + runs the launch body, onForeground/
     // onBackground carry onShow/onHide, console lines become hilog.info.
     const kExp = await exportProject('arkts', aProj, { apiBase: 'x', outRoot: join(scratch, 'app-arkts-out') });
@@ -3140,6 +3148,9 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
     assert(existsSync(webIndex), 'arkts: --webview bakes the web build into rawfile/web');
     const hyIndex = readFileSync(webIndex, 'utf8');
     assert(hyIndex.toLowerCase().includes('<!doctype html>') && hyIndex.includes('__rosetack_state'), 'the shipped web build is a full document, not a fragment');
+    assert(hyIndex.includes('rosetack-shell.js') && hyIndex.includes('window.__rosetack'), 'arkts: the hybrid document carries the shell bridge');
+    assert(existsSync(join(hy.outDir, 'entry', 'src', 'main', 'resources', 'rawfile', 'web', 'rose.png')), 'arkts: public assets ship beside the documents');
+    assert(hyIndex.includes('src="./rose.png"') && !hyIndex.includes('src="/rose.png"'), 'arkts: rawfile:// assets are rebased to relative paths');
     const hyPages = JSON.parse(readFileSync(join(hy.outDir, 'entry', 'src', 'main', 'resources', 'base', 'profile', 'main_pages.json'), 'utf8')) as { src: string[] };
     assert(hyPages.src.includes('pages/WebHome'), 'the hybrid host page is registered');
     // The Node half is dead weight on a device: the server bundles and the

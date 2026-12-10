@@ -25,7 +25,7 @@ import { extractAppLifecycle } from './miniprogram.js';
 import { keepOnlyExcept } from './fs-util.js';
 import { SHELL_STYLES } from '../cli/shell.js';
 import { appIdentity } from './app-identity.js';
-import { bakeShellDocuments, stageBuiltSite } from './desktop-shell.js';
+import { bakeShellDocuments, rebaseRootAssets, stageBuiltSite, writeShellBridge } from './desktop-shell.js';
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { buildArkTsCompatReport, renderArkTsCompatSection } from './arkts-compat.js';
 import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteParams, substituteIdents, propChangeHandler, callSiteBinds, inputBoundProps, type Node as IrNode, type SlotUsage , pageTitle} from './ir.js';
@@ -268,6 +268,15 @@ export async function emitArkTs(opts: EmitArkTsOptions): Promise<{ pages: string
     for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
       await fs.promises.rm(path.join(webRoot, name), { force: true });
     }
+    await writeShellBridge(webRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: versionCode,
+    });
+    // rawfile:// has no origin root; the same relative rewrite the Xcode
+    // file:// build needs keeps /rose.png inside the bundle.
+    await rebaseRootAssets(webRoot);
     pageSrcs.push('pages/WebHome');
     await fs.promises.writeFile(path.join(etsRoot, 'pages', 'WebHome.ets'), renderWebHome(), 'utf8');
     warnings.push('arkts: the web build ships in rawfile/web - the WebHome page hosts it; api calls go to ROSE_API_BASE');

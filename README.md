@@ -799,14 +799,15 @@ native widget mappings cover the common surface, and every dropped declaration i
 named in the export warnings.
 
 For a DOM/CSS-heavy app that needs the browser rendering exactly, Android, Xcode,
-and ArkTS also accept `--webview`: the built site is staged into the native app
-and opened in the platform WebView, while the native project keeps its icon,
-manifest, permissions, signing, and API bridge. This is the pixel-faithful route,
-not a re-drawing of the page in native widgets.
+Flutter, and ArkTS also accept `--webview`: the built site is staged into the
+native app and opened in the platform WebView, while the native project keeps its
+icon, manifest, permissions, signing, and API bridge. This is the pixel-faithful
+route, not a re-drawing of the page in native widgets.
 
 ```bash
 rosetack export android --webview --api https://api.example.com
 rosetack export xcode   --webview --api https://api.example.com
+rosetack export flutter --webview --api https://api.example.com
 rosetack export arkts   --webview --api https://api.example.com
 ```
 

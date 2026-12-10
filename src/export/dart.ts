@@ -35,6 +35,7 @@ import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlo
 import { bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteDirectSetValue, rewriteThrowNew, renderWarningSection, rewriteFormReads, rewriteStringTruth, rewriteStringMethods, coerceStringConcat, coerceStringConcatInAssignments, collectForms, formFieldKey, isSubmitButton, persistKeys, customFontFamilies, fontFaces, kvDeclarations, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, type StringMethodSpell, type FormInfo, rewriteForOf , receiverStartAtDot, rewriteSetDedupe, rewriteInCheck } from './state-ops.js';
 import { translateExpr, rewriteStringCalls, rewriteToFixedCalls, splitTopLevel, type ExprDialect } from './expr-ir.js';
 import { writeDeployScaffold } from './deploy-scaffold.js';
+import { bakeShellDocuments, rebaseRootAssets, stageBuiltSite, writeShellBridge } from './desktop-shell.js';
 import { appIdentity, appBuildNumber, type AppIdentity } from './app-identity.js';
 import { nativeDependencies, nativeUsage, rewriteNativeCalls, literalOptions, type NativeCapability } from './native-api.js';
 import { normalizeHandler as normalizeInlineHandler, stripTsTypes, type HandlerDialect } from './handler-ir.js';
@@ -62,6 +63,8 @@ export interface EmitFlutterOptions {
   /** The site's own stylesheet - its theme and design tokens, joined under every page's own `<style>`. */
   globalCss?: string;
   warnings: string[];
+  /** Ship the built web app in assets/web and start on the platform WebView. */
+  webview?: boolean;
 }
 
 /** One compiled class: the engine's model for that class, ready for the kit. */
@@ -347,6 +350,37 @@ export async function emitFlutter(opts: EmitFlutterOptions): Promise<{ pages: st
   // useNative(...) calls: the plugins and the kit helper the project needs. Empty when no
   // page asks for a device capability, so a plain app keeps the SDK-only pubspec.
   const native = nativeUsage([...pages.map((p) => p.script), ...components.map((c) => c.script)]);
+  const isWebview = opts.webview === true;
+  let webviewAssets: string[] = [];
+  if (isWebview) {
+    const webRoot = path.join(out, 'assets', 'web');
+    await stageBuiltSite(root, webRoot, 'flutter-web', warnings);
+    await bakeShellDocuments(await scanRoseFiles(root), webRoot, 'flutter-web', warnings);
+    for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
+      await fs.promises.rm(path.join(webRoot, name), { force: true });
+    }
+    await writeShellBridge(webRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: appBuildNumber(app.version),
+    });
+    // loadFlutterAsset gives file:// semantics; root-absolute URLs would miss
+    // the bundle, so rebase the ones whose file actually shipped.
+    await rebaseRootAssets(webRoot);
+    const collectAssets = (dir: string, prefix = ''): string[] => {
+      const out: string[] = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === '.DS_Store') continue;
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) out.push(...collectAssets(path.join(dir, entry.name), rel));
+        else out.push(`assets/web/${rel}`);
+      }
+      return out;
+    };
+    webviewAssets = collectAssets(webRoot);
+    warnings.push('flutter: --webview ships the built site in assets/web - RoseWebView opens it in the platform WebView');
+  }
 
   assetMap = await copyDartAssets(root, path.join(out, 'assets', 'images'), warnings);
   // A background-image in a <style> block is copied exactly like an <img>
@@ -372,9 +406,10 @@ export async function emitFlutter(opts: EmitFlutterOptions): Promise<{ pages: st
   const hasVideo = [...pages.map((p) => p.nodes), ...components.map((c) => c.nodes)].some((nodes) => hasTagDeep(nodes, 'video'));
   const hasAudio = [...pages.map((p) => p.nodes), ...components.map((c) => c.nodes)].some((nodes) => hasTagDeep(nodes, 'audio'));
   if ((hasVideo || hasAudio) && !nativeDeps.includes('video_player')) nativeDeps.push('video_player');
+  if (isWebview && !nativeDeps.includes('webview_flutter')) nativeDeps.push('webview_flutter');
   await fs.promises.writeFile(path.join(out, 'lib', 'rosetack.dart'), renderRoseKit(opts.apiBase ?? '', content, native, pages.filter((p) => p.params.length === 0).map((p) => p.route), hasExternalLinks, hasVideo, hasAudio, bakeRouteStates(root), { id: app.id, version: app.version, build: String(appBuildNumber(app.version)) }), 'utf8');
   await fs.promises.writeFile(path.join(out, 'lib', 'vectors.dart'), renderVectors(), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'pubspec.yaml'), renderPubspec(pages, [...assetMap.values()].filter((a) => !/\.(woff2?|ttf|otf)$/i.test(a)), fontFaces(allCss), nativeDeps, app), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'pubspec.yaml'), renderPubspec(pages, [...assetMap.values()].filter((a) => !/\.(woff2?|ttf|otf)$/i.test(a)).concat(webviewAssets), fontFaces(allCss), nativeDeps, app), 'utf8');
   await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, app.scheme, app), 'utf8');
 
   for (const comp of components) {
@@ -387,7 +422,8 @@ export async function emitFlutter(opts: EmitFlutterOptions): Promise<{ pages: st
   for (const page of pages) {
     await fs.promises.writeFile(path.join(out, 'lib', 'pages', page.fileName + '.dart'), renderPage(page, components, warnings, content, allHoverKeys, allFocusKeys, allActiveKeys, globalCss, app.name), 'utf8');
   }
-  await fs.promises.writeFile(path.join(out, 'lib', 'main.dart'), renderMain(pages, components, appDart), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'lib', 'main.dart'), renderMain(pages, components, appDart, isWebview), 'utf8');
+  if (isWebview) await fs.promises.writeFile(path.join(out, 'lib', 'rose_webview.dart'), renderRoseWebView(), 'utf8');
   await writeDeployScaffold('flutter', out, warnings, { org: dartOrg(app), project: dartPackageName(app) });
   // The Dart sources are the whole app, but Flutter cannot build a platform it has no
   // runner folder for: `flutter build apk` in this tree fails with "No Android project …
@@ -2478,6 +2514,7 @@ const NATIVE_PLUGIN_FLOORS: Record<string, string> = {
   device_info_plus: '>=9.0.0 <12.0.0',
   mobile_scanner: '>=5.0.0 <8.0.0',
   gal: '>=2.3.0 <3.0.0',
+  webview_flutter: '>=4.10.0 <5.0.0',
 };
 
 function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[], scheme: string, app: AppIdentity): string {
@@ -2558,10 +2595,64 @@ async function addPlatformRunners(out: string, warnings: string[], app: AppIdent
   }
 }
 
+function renderRoseWebView(): string {
+  return `import 'package:flutter/material.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+/// The hybrid home: the built site in assets/web, rendered by the platform
+/// WebView. The Flutter screens stay in the tree, but the first frame is the
+/// web output - the same fidelity trade the Android and Xcode exporters make.
+class RoseWebView extends StatefulWidget {
+  const RoseWebView({super.key});
+
+  @override
+  State<RoseWebView> createState() => _RoseWebViewState();
+}
+
+class _RoseWebViewState extends State<RoseWebView> {
+  late final WebViewController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(const Color(0xFFFFFFFF))
+      ..setNavigationDelegate(NavigationDelegate(
+        onNavigationRequest: (request) {
+          final uri = Uri.tryParse(request.url);
+          if (uri == null) return NavigationDecision.prevent;
+          if (uri.scheme == 'http' || uri.scheme == 'https' || uri.scheme == 'file' || uri.scheme == 'data' || uri.scheme == 'blob') {
+            return NavigationDecision.navigate;
+          }
+          return NavigationDecision.prevent;
+        },
+      ))
+      ..loadFlutterAsset('assets/web/index.html');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return WillPopScope(
+      onWillPop: () async {
+        if (await _controller.canGoBack()) {
+          await _controller.goBack();
+          return false;
+        }
+        return true;
+      },
+      child: WebViewWidget(controller: _controller),
+    );
+  }
+}
+`;
+}
+
 function renderMain(
   pages: Array<{ className: string; fileName: string; route: string; params: string[]; title: string }>,
   components: Array<{ className: string }>,
   appDart: { launch: string | null; show: string | null; hide: string | null; global: string | null } = { launch: null, show: null, hide: null, global: null },
+  webview = false,
 ): string {
   const imports = pages.map((p) => `import 'pages/${p.fileName}.dart';`).join('\n');
   const routes = pages
@@ -2616,17 +2707,9 @@ ${appDart.hide ? appDart.hide.split('\n').map((l) => `      ${l}`).join('\n') : 
 
   @override
   Widget build(BuildContext context) {`;
-  return `import 'package:flutter/material.dart';
-${imports}
-import 'rosetack.dart';
-import 'vectors.dart';
-
-void main() => runApp(const RoseApp());
-${appGlobalLine}
-
-
-${roseAppClass}
-    return MaterialApp(
+  const appReturn = webview
+    ? `    return const RoseWebView();`
+    : `    return MaterialApp(
       title: 'rosetack',
       navigatorKey: rosetackNavigatorKey,
       theme: ThemeData(useMaterial3: true, colorSchemeSeed: const Color(0xFFE91E63)),
@@ -2639,7 +2722,19 @@ ${routes}
 ${dynamicCases || '        // no dynamic routes in this app'}
         return rosetackOnUnknownRoute(settings);
       },
-    );
+    );`;
+  return `import 'package:flutter/material.dart';
+${imports}
+import 'rosetack.dart';
+${webview ? "import 'rose_webview.dart';" : ''}
+import 'vectors.dart';
+
+void main() => runApp(const RoseApp());
+${appGlobalLine}
+
+
+${roseAppClass}
+${appReturn}
   }
 }
 `;

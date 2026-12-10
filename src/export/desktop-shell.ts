@@ -130,6 +130,62 @@ async function copyPublicTree(from: string, to: string, root = true): Promise<vo
 }
 
 /**
+ * A file:// or rawfile WebView has no origin root: "/rose.png" resolves to the
+ * filesystem root, not the bundle. Rewrite only URLs whose file exists in the
+ * staged site, so route links and /api/ URLs keep their meaning. Call this after
+ * every document (including baked routes and the shell bridge) is final.
+ */
+export async function rebaseRootAssets(siteRoot: string): Promise<void> {
+  const files = new Set(walkFiles(siteRoot).map((file) => path.relative(siteRoot, file).split(path.sep).join('/')));
+  const prefixFor = (rel: string): string => {
+    const depth = rel.split('/').length - 1;
+    return depth === 0 ? './' : '../'.repeat(depth);
+  };
+  const isFile = (url: string): boolean => {
+    const bare = url.split(/[?#]/)[0];
+    try {
+      return files.has(decodeURIComponent(bare));
+    } catch {
+      return files.has(bare);
+    }
+  };
+  const rewriteCss = (text: string, prefix: string): string =>
+    text.replace(/url\(\s*(['"]?)\/([^'")]+)\1\s*\)/gi, (match, quote: string, url: string) =>
+      isFile(url) ? `url(${quote}${prefix}${url}${quote})` : match);
+  const rewriteHtml = (text: string, prefix: string): string => {
+    const attrs = text.replace(
+      /(\b(?:src|href|poster|data)=["'])\/([^"']+)(["'])/gi,
+      (match, open: string, url: string, close: string) => (isFile(url) ? `${open}${prefix}${url}${close}` : match),
+    );
+    const srcset = attrs.replace(/(\bsrcset=["'])([^"']+)(["'])/gi, (match, open: string, list: string, close: string) => {
+      const next = list.replace(/(^|,\s*)\/([^\s,]+)/g, (entry, sep: string, url: string) =>
+        isFile(url) ? `${sep}${prefix}${url}` : entry);
+      return `${open}${next}${close}`;
+    });
+    return rewriteCss(srcset, prefix);
+  };
+  for (const rel of files) {
+    if (!/\.(?:html?|css)$/i.test(rel)) continue;
+    const file = path.join(siteRoot, rel);
+    const source = await fs.promises.readFile(file, 'utf8');
+    const next = rel.toLowerCase().endsWith('.css')
+      ? rewriteCss(source, prefixFor(rel))
+      : rewriteHtml(source, prefixFor(rel));
+    if (next !== source) await fs.promises.writeFile(file, next, 'utf8');
+  }
+}
+
+function walkFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+/**
  * Write `rosetack-shell.js` into the frontend root and link it from every HTML
  * document there, so the bridge is the first thing the page runs.
  *

@@ -55,7 +55,7 @@ import {
   filterDowngradesFor,}  from './style-engine.js';
 import { appIdentity, nativeBuildNumber, xmlEscape, type AppIdentity } from './app-identity.js';
 import { appIcon } from './app-icon.js';
-import { bakeShellDocuments, stageBuiltSite, writeShellBridge } from './desktop-shell.js';
+import { bakeShellDocuments, rebaseRootAssets, stageBuiltSite, writeShellBridge } from './desktop-shell.js';
 
 export interface EmitSwiftOptions {
   projectRoot: string;
@@ -2140,48 +2140,6 @@ ${scheme ? `- Deep links: Info.plist registers the \`${scheme}://\` scheme (from
 (regenerated with every export), and a URLSession kit that speaks the same data
 channel and action protocol as the web build.
 ${renderWarningSection(warnings)}`;
-}
-
-function rebaseRootAssets(siteRoot: string): Promise<void> {
-  const files = new Set(walk(siteRoot).map((file) => path.relative(siteRoot, file).split(path.sep).join('/')));
-  const prefixFor = (rel: string): string => {
-    const depth = rel.split('/').length - 1;
-    return depth === 0 ? './' : '../'.repeat(depth);
-  };
-  const isFile = (url: string): boolean => {
-    const bare = url.split(/[?#]/)[0];
-    try {
-      return files.has(decodeURIComponent(bare));
-    } catch {
-      return files.has(bare);
-    }
-  };
-  const rewriteCss = (text: string, prefix: string): string =>
-    text.replace(/url\(\s*(['"]?)\/([^'")]+)\1\s*\)/gi, (match, quote: string, url: string) =>
-      isFile(url) ? `url(${quote}${prefix}${url}${quote})` : match);
-  const rewriteHtml = (text: string, prefix: string): string => {
-    const attrs = text.replace(
-      /(\b(?:src|href|poster|data)=["'])\/([^"']+)(["'])/gi,
-      (match, open: string, url: string, close: string) => (isFile(url) ? `${open}${prefix}${url}${close}` : match),
-    );
-    const srcset = attrs.replace(/(\bsrcset=["'])([^"']+)(["'])/gi, (match, open: string, list: string, close: string) => {
-      const next = list.replace(/(^|,\s*)\/([^\s,]+)/g, (entry, sep: string, url: string) =>
-        isFile(url) ? `${sep}${prefix}${url}` : entry);
-      return `${open}${next}${close}`;
-    });
-    return rewriteCss(srcset, prefix);
-  };
-  return (async () => {
-    for (const rel of files) {
-      if (!/\.(?:html?|css)$/i.test(rel)) continue;
-      const file = path.join(siteRoot, rel);
-      const source = await fs.promises.readFile(file, 'utf8');
-      const next = rel.toLowerCase().endsWith('.css')
-        ? rewriteCss(source, prefixFor(rel))
-        : rewriteHtml(source, prefixFor(rel));
-      if (next !== source) await fs.promises.writeFile(file, next, 'utf8');
-    }
-  })();
 }
 
 function renderRoseWebView(): string {

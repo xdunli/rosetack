@@ -2878,7 +2878,7 @@ async function exportCmd(): Promise<void> {
     console.log('rosetack export targets:');
     for (const row of rows) console.log(`  ${row.status === 'ready' ? '✓' : '·'} ${row.name.padEnd(10)} ${row.family.padEnd(13)} ${row.summary}`);
     console.log('\nUsage: rosetack export <target|all> [dir] [--api <base>] [--out <dir>] [--kernel <path>] [--build] [--watch] [--install] [--json]');
-    console.log('       --webview  Android / Xcode / ArkTS: ship the built site in a native WebView (pixel-faithful DOM/CSS)');
+    console.log('       --webview  Android / Xcode / Flutter / ArkTS: ship the built site in a native WebView (pixel-faithful DOM/CSS)');
     return;
   }
   // `export surface` prints what a vendored consumer may key on: the module exports, the
@@ -2938,7 +2938,7 @@ async function exportCmd(): Promise<void> {
       if (info.status !== 'ready') continue;
       try {
         const at = Date.now();
-        const result = await exportProject(info.name, projectRootAll, { apiBase: apiAll, outRoot: outRootAll, globalCss: readGlobalCss(cssAll), cloud: rest.includes('--cloud') ? true : undefined, cloudEnv: flagAll('--cloud-env'), force: rest.includes('--force'), clean: rest.includes('--clean'), webview: (info.name === 'arkts' || info.name === 'android' || info.name === 'xcode') && rest.includes('--webview') ? true : undefined });
+        const result = await exportProject(info.name, projectRootAll, { apiBase: apiAll, outRoot: outRootAll, globalCss: readGlobalCss(cssAll), cloud: rest.includes('--cloud') ? true : undefined, cloudEnv: flagAll('--cloud-env'), force: rest.includes('--force'), clean: rest.includes('--clean'), webview: (info.name === 'arkts' || info.name === 'android' || info.name === 'xcode' || info.name === 'flutter') && rest.includes('--webview') ? true : undefined });
         // What the tree costs on disk, and what it took: the two numbers a team
         // shipping seventeen targets actually argues about.
         const size = await treeSize(result.outDir);
@@ -3037,7 +3037,7 @@ async function exportCmd(): Promise<void> {
   }
   const cloudMode = rest.includes("--cloud");
   const cloudEnvRaw = flag("--cloud-env");
-  const webviewSupported = target === 'arkts' || target === 'android' || target === 'xcode';
+  const webviewSupported = target === 'arkts' || target === 'android' || target === 'xcode' || target === 'flutter';
   if (rest.includes('--webview') && !webviewSupported) {
     console.warn(`rosetack export: --webview is not supported for ${target}; exporting the native widget tree instead`);
   }
