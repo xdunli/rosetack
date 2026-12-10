@@ -30,7 +30,7 @@ import { receiverStart, replaceOutsideStrings, rewriteForOf, rewriteOptionalInde
 import { rewriteToFixedCalls } from './expr-ir.js';
 import { parseSvg, opsToPathData, qtFill, type SvgOp, type SvgShape } from './svg-path.js';
 import { literalOptions, nativeUsage, rewriteNativeCalls, type NativeCapability } from './native-api.js';
-import { bakeRouteStates, chunkLiteral, literalChunkSize, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteLength, rewriteJoinCalls, coerceStringConcat, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, rewriteStringMethods, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, callifyBareReads, effectBodies } from './state-ops.js';
+import { bakeRouteStates, chunkLiteral, literalChunkSize, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteLength, rewriteJoinCalls, coerceStringConcat, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, rewriteStringMethods, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, callifyBareReads, effectBodies, protectWriteTargets, parseWritePath, type WriteProtection } from './state-ops.js';
 import { translateExpr, type ExprDialect, matchArrow } from './expr-ir.js';
 import { rewriteMapperSets, rewriteDirectSetValue } from './state-ops.js';
 import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
@@ -955,6 +955,10 @@ RoseValue rose_fetch(const std::string& url, const std::string& method = "GET", 
 void rose_set(RoseValue& container, const std::string& key, const RoseValue& value);
 void rose_bump(RoseValue& container, const std::string& key, const RoseValue& by);
 RoseValue rose_index(const RoseValue& value, const RoseValue& at);
+// The write twins: they place the value and answer it, so a write inside an
+// expression keeps a value.
+RoseValue rose_index_set(RoseValue& value, const RoseValue& at, const RoseValue& item);
+RoseValue rose_put(RoseValue& container, const std::string& key, const RoseValue& value);
 // A predicate read over the list - first match, or "does any match".
 RoseValue rose_find(const RoseValue& value, const std::function<bool(const RoseValue&)>& pred);
 bool rose_any(const RoseValue& value, const std::function<bool(const RoseValue&)>& pred);
@@ -1705,6 +1709,22 @@ RoseValue rose_index(const RoseValue& value, const RoseValue& at) {
         index++;
     }
     return RoseValue();
+}
+
+// Xs[i] = v - the write twin of rose_index, answering the placed value.
+RoseValue rose_index_set(RoseValue& value, const RoseValue& at, const RoseValue& item) {
+    std::vector<RoseValue> items = rose_list(value);
+    const long want = static_cast<long>(at.num());
+    if (want >= 0 && static_cast<size_t>(want) < items.size()) items[static_cast<size_t>(want)] = item;
+    std::string out = "[";
+    for (size_t i = 0; i < items.size(); i++) { if (i) out += ","; out += items[i].raw(); }
+    value = RoseValue::fromRaw(out + "]");
+    return item;
+}
+
+RoseValue rose_put(RoseValue& container, const std::string& key, const RoseValue& value) {
+    rose_set(container, key, value);
+    return value;
 }
 
 // Xs.find(pred) / xs.any(pred) - a predicate over the list's elements.
@@ -6228,6 +6248,53 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
 }
 
 function translateBodyCore(body: string, file: string, stateNames: string[], known: Set<string>, stateTypes: Map<string, string>, warnings: string[], asyncFns: Set<string> = new Set(), stateKeys?: Map<string, string>, instArg?: string | null): string {
+  // A state WRITE must never reach a read pass: the passes below spell reads as
+  // kit calls, and a call on the left of `=` is not assignable. Mask each
+  // claimed left value, restore the target spelling after the read passes.
+  const protectedWrites = protectWriteTargets(body, (w): WriteProtection | string | null => {
+    if (w.inPattern || w.declaration) return null;
+    const path = parseWritePath(w.lhs);
+    if (!path) return null;
+    const root = path.key ?? (path.base.endsWith('()') ? path.base.slice(0, -2) : path.base);
+    if (!stateNames.includes(root)) return null;
+    let container = `app.state()["${root}"]`;
+    for (let k = 0; k < path.steps.length - 1; k++) {
+      const step = path.steps[k];
+      if (step.kind === 'member') container = `rose_get(${container}, "${step.key}")`;
+      else if (step.kind === 'index') container = `rose_index(${container}, ${step.index})`;
+      else return null;
+    }
+    const last = path.steps[path.steps.length - 1];
+    const readText = `app.v("${root}")`;
+    if (!last) {
+      if (w.op === '=') {
+        return w.boolPosition && !w.statement
+          ? { head: `rose_bool(app.state()["${root}"] = `, tail: ')' }
+          : { head: `app.state()["${root}"] = ` };
+      }
+      if (w.op === '++' || w.op === '--') return `app.state()["${root}"] = ${readText} ${w.op === '++' ? '+' : '-'} 1`;
+      const op = w.op.slice(0, -1);
+      if (!['+', '-', '*', '/', '%'].includes(op)) return null;
+      const value = op === '+' ? readText : `rose_num(${readText})`;
+      return { head: `app.state()["${root}"] = ${value} ${op} (`, tail: ')' };
+    }
+    if (last.kind === 'member') {
+      if (w.op === '=') return { head: `rose_put(${container}, "${last.key}", `, tail: ')' };
+      if (w.op === '++' || w.op === '--') return `rose_put(${container}, "${last.key}", rose_num(rose_get(${container}, "${last.key}")) ${w.op === '++' ? '+' : '-'} 1)`;
+      const op = w.op.slice(0, -1);
+      if (!['+', '-', '*', '/', '%'].includes(op)) return null;
+      return { head: `rose_put(${container}, "${last.key}", rose_num(rose_get(${container}, "${last.key}")) ${op} (`, tail: '))' };
+    }
+    if (last.kind === 'index') {
+      if (w.op === '=') return { head: `rose_index_set(${container}, ${last.index}, `, tail: ')' };
+      if (w.op === '++' || w.op === '--') return `rose_index_set(${container}, ${last.index}, rose_num(rose_index(${container}, ${last.index})) ${w.op === '++' ? '+' : '-'} 1)`;
+      const op = w.op.slice(0, -1);
+      if (!['+', '-', '*', '/', '%'].includes(op)) return null;
+      return { head: `rose_index_set(${container}, ${last.index}, rose_num(rose_index(${container}, ${last.index})) ${op} (`, tail: '))' };
+    }
+    return null;
+  });
+  body = protectedWrites.code;
   // C++ has no fetch: the kit's Qt request (cookie, wall, JSON) is the call.
   body = body.replace(/\bfetch\s*\(/g, 'rose_fetch(');
   // The optional chain `?.` is C++'s `.`: the kit's readers answer a value.
@@ -6435,6 +6502,11 @@ function translateBodyCore(body: string, file: string, stateNames: string[], kno
     const cap = name.charAt(0).toUpperCase() + name.slice(1);
     out = out.replace(new RegExp(`\\bset${cap}\\s*\\(`, 'g'), `app.set(${k(name)}, `);
   }
+  // A state read is a RoseValue box: its member/index access is the kit's, not a
+  // C++ member (RoseValue has no `.a` and no operator[]). A method call keeps
+  // its own pass (`.trim(` is a string method, spelled later).
+  out = out.replace(/\bapp\.v\(([^()]*)\)\s*\.\s*([A-Za-z_$][\w$]*)\b(?!\s*\()/g, (_m, key: string, member: string) => `rose_get(app.v(${key}), "${member}")`);
+  out = out.replace(/\bapp\.v\(([^()]*)\)\s*\[([^\]]+)\]/g, (_m, key: string, at: string) => `rose_index(app.v(${key}), ${at.trim()})`);
   // A handler body is a THIRD code path (after the template and the state initializer), and
   // the member-read rewrite was missing from it …
   const bindNames = [...known].filter((n) => !names.has(n));
@@ -6462,6 +6534,8 @@ function translateBodyCore(body: string, file: string, stateNames: string[], kno
   out = out.replace(/auto [A-Za-z_$][\w$]* = \[&\]\([^\n]*\);/g, (m) => { spelledArrows.push(m); return `__ROSE_ARROW_${spelledArrows.length - 1}__`; });
   out = coerceStringConcat(out, (e) => `std::to_string(${e})`);
   out = out.replace(/__ROSE_ARROW_(\d+)__/g, (_m, i: string) => spelledArrows[Number(i)] ?? '');
+  // Every read pass has run: restore the protected write targets.
+  out = protectedWrites.restore(out);
   const statements = out.split('\n').map((l) => l.trim()).filter(Boolean);
   if (!statements.length) return '    // rosetack: an empty handler.';
   // A lifted expression body (`() => $setState(...)`) arrives without a terminator; every

@@ -40,6 +40,7 @@ import { forgetAppIdentity } from '../src/export/app-identity.js';
 import { icnsFromPng, iconSize } from '../src/export/app-icon.js';
 import { shellDocGate } from '../src/export/desktop-shell.js';
 import { translateExpr, type ExprDialect } from '../src/export/expr-ir.js';
+import { scanWrites } from '../src/export/state-ops.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { cleanupTmp, rmTree } from './cleanup.mjs';
 import { deflateSync } from 'node:zlib';
@@ -105,6 +106,64 @@ function walk(dir: string): string[] {
     else out.push(full);
   }
   return out;
+}
+
+/** One source line with string literals and comments blanked: the write-target
+ *  guard must not fire on text that only LOOKS like an assignment. */
+function maskSource(text: string): string {
+  let out = '';
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '/' && text[i + 1] === '/') {
+      const e = text.indexOf('\n', i);
+      const end = e < 0 ? text.length : e;
+      out += ' '.repeat(end - i);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const e = text.indexOf('*/', i + 2);
+      const end = e < 0 ? text.length : e + 2;
+      out += text.slice(i, end).replace(/[^\n]/g, ' ');
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const q = ch;
+      let j = i + 1;
+      while (j < text.length && text[j] !== q) { if (text[j] === '\\') j++; j++; }
+      j = Math.min(j + 1, text.length);
+      out += q + ' '.repeat(Math.max(0, j - i - 2)) + (j - i > 1 ? q : '');
+      i = j;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** The never-regress guard: a generated source line whose left value is a call
+ *  (`X(...) = value`) is a write target a read pass claimed. Legitimate
+ *  declaration/pattern shapes are excluded by name. */
+function writeTargetViolations(dir: string): string[] {
+  const exts = new Set(['.java', '.cs', '.py', '.cpp', '.h', '.hpp', '.cc', '.kt', '.ets', '.ts', '.swift', '.dart', '.js', '.m', '.mm', '.zig', '.rs', '.vue']);
+  const hits: string[] = [];
+  for (const file of walk(dir)) {
+    if (!exts.has(file.slice(file.lastIndexOf('.')))) continue;
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+    lines.forEach((line, i) => {
+      const masked = maskSource(line);
+      if (!/^\s*.*\)\s*=(?![=>])/.test(masked)) return;
+      if (/=\s*(?:default|delete)\s*;/.test(masked)) return;                    // C++ ctor/dtor = default
+      if (/^\s*(?:public |private |internal |protected |override |suspend |inline |open |operator )*fun\b/.test(masked)) return; // Kotlin expression function
+      if (/^\s*(?:let|var|const)\s*\(/.test(masked)) return;                    // tuple/pattern binding
+      if (/^\s*(?:if|guard)\s+case\b|^\s*case\b/.test(masked)) return;          // pattern match
+      hits.push(`${relative(dir, file)}:${i + 1}: ${line.trim().slice(0, 160)}`);
+    });
+  }
+  return hits;
 }
 
 let checks = 0;
@@ -695,6 +754,92 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     const jr = await exportProject('java', example, { apiBase: 'x', outRoot: join(scratch, 'component-write-java') });
     const jPanel = readFileSync(join(jr.outDir, 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'components', 'PanelView.java'), 'utf8');
     assert(jPanel.includes('app.set(instanceId + ":open", !RoseTheme.bool(app.v(instanceId + ":open")));') && !javaWriteTarget.test(jPanel), 'java: a component state write targets the app setter, never a read call');
+  }
+  // The write-target torture page: every write shape a read pass used to claim,
+  // in one page, exported to every imperative target. The guard is the
+  // never-regress assertion - a left value that is a call is a bug even where
+  // the target's own compiler is not installed here.
+  {
+    const torture = join(scratch, 'write-torture');
+    mkdirSync(join(torture, 'src', 'pages'), { recursive: true });
+    writeFileSync(join(torture, 'src', 'pages', 'index.rose'), `<script>
+  let n = $state(0);
+  let s = $state('');
+  let flag = $state(false);
+  let items = $state([]);
+  let obj = $state({ a: 1, b: 2 });
+  function bare() { n = n() + 1; s = 'bare'; }
+  function compound() { n += 2; s += '!'; }
+  function incdec() { n++; ++n; n--; --n; }
+  function ternaryArm() { flag() ? (n = 1) : (n = 2); n = flag() ? 10 : 20; }
+  function cond() { if (n() > 0) n = 0; else n = 1; }
+  function localArrow() { const double = (x: number) => x * 2; n = double(21); }
+  function inString() { s = 'n = 1; a) = b'; }
+  function propWrite() { obj().a = 5; obj().b += 1; }
+  function indexed() { items()[0] = 3; }
+  function destructured() { const { a = 1, b: bb = 2 } = obj(); n = a + bb; }
+  function conditional() { if (flag()) { s = 'x'; } else { s = 'y'; } }
+</script>
+<p>{n()} {s()}</p>
+`);
+    // The scanner itself: a write in a string is text, a default in a pattern
+    // is a binding, and comparisons/arrows are not writes.
+    const stringWrite = scanWrites("s = 'n = 1; a) = b';");
+    assert(stringWrite.length === 1 && stringWrite[0].lhs === 's' && stringWrite[0].rhs === "'n = 1; a) = b'", 'the write scanner keeps a string that looks like an assignment whole');
+    assert(scanWrites('x == y; x => y; x <= y; x != y;').length === 0, 'the write scanner names no comparison or arrow a write');
+    const patternWrites = scanWrites('const { a = 1, b: bb = 2 } = obj();');
+    assert(patternWrites.filter((w) => w.inPattern).length === 2, 'the write scanner marks destructuring defaults as bindings');
+    assert(scanWrites('(a = 1) + (b += 2);').length === 2, 'the write scanner finds writes inside expressions');
+    const tortureTargets = ['java', 'dotnet', 'python', 'cpp', 'android', 'arkts', 'xcode', 'flutter', 'weapp'] as const;
+    const tortureDirs = new Map<string, string>();
+    for (const target of tortureTargets) {
+      const r = await exportProject(target, torture, { apiBase: 'x', outRoot: join(scratch, `write-torture-${target}`), force: true });
+      tortureDirs.set(target, r.outDir);
+      const hits = writeTargetViolations(r.outDir);
+      assert(hits.length === 0, `${target}: no generated left value is a read call${hits.length ? ' - ' + hits.slice(0, 4).join('; ') : ''}`);
+    }
+    // The repaired spellings themselves, not only the absence of a call:
+    const jT = readFileSync(join(tortureDirs.get('java')!, 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'pages', 'IndexPage.java'), 'utf8');
+    assert(jT.includes('RoseTheme.put(app.v("obj"), "a", 5)'), 'java: an object state member write rides put');
+    assert(jT.includes('RoseTheme.setIndex(app.v("items"), 0, 3)'), 'java: a list state index write rides setIndex');
+    assert(!/RoseTheme\.\w+\([^\n]*\)\s*=(?![=>])/.test(jT), 'java: no kit read call is a write target');
+    const dT = readFileSync(join(tortureDirs.get('dotnet')!, 'Pages', 'IndexPage.cs'), 'utf8');
+    assert(dT.includes('RoseTheme.AsList(app.V("items"))[0] = 3;'), 'dotnet: a list state index write targets the live list');
+    assert(dT.includes('RoseTheme.Put(app.State, "a", 5);'), 'dotnet: an object state member write rides Put');
+    const pT = readFileSync(join(tortureDirs.get('python')!, 'pages', 'index.py'), 'utf8');
+    assert(pT.includes("st['items'][0] = 3"), 'python: a list state index write is a subscript');
+    assert(pT.includes("st['obj']['a'] = 5"), 'python: an object state member write is a subscript');
+    assert(!/st\.get\('n'\)\s*=/.test(pT), 'python: no state read call is a write target');
+    assert(!/TS body not translatable/.test(pT), 'python: the torture handlers translate instead of degrading to stubs');
+    const cT = readFileSync(join(tortureDirs.get('cpp')!, 'src', 'pages', 'IndexPage.cpp'), 'utf8');
+    assert(cT.includes('rose_put(app.state()["obj"], "a", 5)'), 'cpp: an object state member write rides rose_put');
+    assert(cT.includes('rose_index_set(app.state()["items"], 0, 3)'), 'cpp: a list state index write rides rose_index_set');
+    // A lookalike inside a string is still a string, never a write:
+    assert(jT.includes('"n = 1; a) = b"') && pT.includes('"n = 1; a) = b"'), 'a string that looks like a write stays a string');
+    // The toolchains that exist here compile the torture page.
+    const jdkTorture = (() => {
+      try {
+        const v = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 });
+        return v.status === 0 && /javac\s+\d/.test(`${v.stdout ?? ''}${v.stderr ?? ''}`);
+      } catch { return false; }
+    })();
+    if (!jdkTorture) skippedGates.push('java (javac, torture page)');
+    else {
+      const files = walk(join(tortureDirs.get('java')!, 'src')).filter((f) => f.endsWith('.java'));
+      const outDir = join(scratch, 'write-torture-classes');
+      mkdirSync(outDir, { recursive: true });
+      const jc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-d', outDir, ...files], { encoding: 'utf8', timeout: 300_000 });
+      assert(jc.status === 0, `java: the torture page compiles with javac${jc.status === 0 ? '' : ': ' + (jc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+    }
+    const dotnetTorture = (() => {
+      try { return spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0; } catch { return false; }
+    })();
+    if (!dotnetTorture) skippedGates.push('dotnet (torture page)');
+    else {
+      const db = spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['build', '-p:EnableWindowsTargeting=true', '-v', 'q'], { cwd: tortureDirs.get('dotnet')!, encoding: 'utf8', timeout: 600_000 });
+      const errs = (db.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 3).join(' / ');
+      assert(db.status === 0, `dotnet: the torture page builds${db.status === 0 ? '' : ': ' + errs}`);
+    }
   }
   // the exported Swing tree must actually COMPILE. The shape gate above reads the tree …
   {

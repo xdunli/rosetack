@@ -36,7 +36,7 @@ import { appIdentity, appBuildNumber, type AppIdentity } from './app-identity.js
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { parseRose, substituteParams, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, findSlotNode, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteIdents, callSiteBinds, type Node as IrNode, type Attr as IrAttr , implicitStateNames } from './ir.js';
 import { elementStyleBinding, parseStylesheet, cascadeFor, mergeModels, flexDirectionOf, sanitizeFor, ruleMatches, unsupportedForTarget, listMarkerOf, type StyleSheet, type StyleModel, type StyleSubject, type StyleRule, type Justify, type Align, type ElementStyleBinding, type Gradient , filterDowngradesFor,} from './style-engine.js';
-import { isSubmitButton, bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteAutoSetterWrites, rewriteArrayMutations, replaceOutsideStrings, rewriteDirectSetValue, rewriteThrowNew, initializerLeak, renderWarningSection, rewriteInitializer, rewriteFormReads, coerceStringConcat, coerceStringConcatInAssignments, rewriteLength, rewriteJoinCalls, rewriteStringMethods, type StringMethodSpell, persistKeys, customFontFamilies, genericFontFamily, serverOnlyGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, callifyBareReads, rewriteForOf, rewriteLoweredLogicalAssign, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams, topLevelAssign, rewriteJsOnlyCompoundAssign } from './state-ops.js';
+import { isSubmitButton, bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteAutoSetterWrites, rewriteArrayMutations, replaceOutsideStrings, rewriteDirectSetValue, rewriteThrowNew, initializerLeak, renderWarningSection, rewriteInitializer, rewriteFormReads, coerceStringConcat, coerceStringConcatInAssignments, rewriteLength, rewriteJoinCalls, rewriteStringMethods, type StringMethodSpell, persistKeys, customFontFamilies, genericFontFamily, serverOnlyGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, callifyBareReads, rewriteForOf, rewriteLoweredLogicalAssign, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams, topLevelAssign, rewriteJsOnlyCompoundAssign, protectWriteTargets, parseWritePath, type WriteProtection } from './state-ops.js';
 import { translateExpr, type ExprDialect, matchArrow, rewriteToFixedCalls } from './expr-ir.js';
 import { normalizeHandler as normalizeInlineHandler, inlineHandlerName, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, type SvgShape } from './svg-path.js';
@@ -1513,6 +1513,14 @@ def rose_assign(a, b):
     if isinstance(b, dict):
         out.update(b)
     return out
+
+
+def rose_set(container, key, value):
+    try:
+        container[key] = value
+    except (TypeError, IndexError, KeyError):
+        pass
+    return value
 
 
 def rose_number(value):
@@ -6363,6 +6371,54 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
   // assignments. This must run before the generic `||` / `&&` / `??` pass, and
   // it is independent of page state, so it sits outside any stateNames gate.
   body = rewriteJsOnlyCompoundAssign(body);
+  // A state WRITE must never be handed to a read pass: callifyBareReads below
+  // spells a state read as `st.get('x')`, and that call is not assignable.
+  // Mask each claimed left value, then restore it as the subscript Python owns
+  // after the read passes have run.
+  const protectedWrites = (() => {
+    return protectWriteTargets(body, (w): WriteProtection | string | null => {
+      if (w.inPattern || w.declaration) return null;
+      const path = parseWritePath(w.lhs);
+      if (!path) return null;
+      const root = path.key ?? (path.base.endsWith('()') ? path.base.slice(0, -2) : path.base);
+      if (root === 'st' || !stateNames.includes(root)) return null;
+      let target = `st['${root}']`;
+      let read = `st.get('${root}')`;
+      let container = 'st';
+      let finalKey = `'${root}'`;
+      for (const step of path.steps) {
+        if (step.kind === 'member') {
+          container = target;
+          finalKey = `'${step.key}'`;
+          read = `(${read} or {}).get('${step.key}')`;
+          target += `['${step.key}']`;
+        } else if (step.kind === 'index') {
+          container = target;
+          finalKey = step.index;
+          read = `(${read} or [])[${step.index}]`;
+          target += `[${step.index}]`;
+        } else return null;
+      }
+      if (w.statement) {
+        if (w.op === '=') return { head: `${target} = ` };
+        if (w.op === '++' || w.op === '--') return `${target} = ${read} ${w.op === '++' ? '+' : '-'} 1`;
+        const op = w.op.slice(0, -1);
+        if (!['+', '-', '*', '/', '%'].includes(op)) return null;
+        return { head: `${target} = ${read} ${op} (`, tail: ')' };
+      }
+      const value = w.op === '='
+        ? w.rhs
+        : w.op === '++' || w.op === '--'
+          ? `${read} ${w.op === '++' ? '+' : '-'} 1`
+          : (() => { const op = w.op.slice(0, -1); return ['+', '-', '*', '/', '%'].includes(op) ? `${read} ${op} (${w.rhs})` : null; })();
+      if (value === null) return null;
+      // A write in a value position answers the assigned value: the kit's
+      // rose_set is the subscript plus that value (a walrus would put a `:`
+      // into the text, which the ternary pass takes for its own colon).
+      return `rose_set(${container}, ${finalKey}, ${value})`;
+    });
+  })();
+  body = protectedWrites.code;
   // A regex literal is a pattern string for re.sub (backslashes preserved).
   body = rewriteRegexReplace(body, (recv, pat, repl, global) => {
     const p = pat.replace(/'/g, "\\'");
@@ -6683,6 +6739,9 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
   for (const name of new Set(awaited)) {
     out = out.replace(new RegExp(`\\b${name}\\s*\\.\\s*([A-Za-z_$][0-9A-Za-z_$]*)`, 'g'), (_m, key: string) => `${name}['${key}']`);
   }
+  // Every read pass has run: restore the protected write targets in their
+  // assignable Python spelling.
+  out = protectedWrites.restore(out);
   const lines = out.split('\n').map((l) => l.trim()).filter(Boolean);
   // An effect closure runs INSIDE build(), and build() is the render: a re-render call from
   // there is recursion …
@@ -6757,6 +6816,15 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
           pyLines.push(at() + 'if ' + cond + ':', at() + '    ' + stmt);
           continue;
         }
+      }
+    }
+    // A brace-less `else stmt` needs Python's colon like the `if` above.
+    const elseOpen = /^else\s+(?!if\b)([\s\S]+)$/.exec(body2);
+    if (elseOpen) {
+      const stmt = elseOpen[1].trim().replace(/;$/, '');
+      if (stmt && !stmt.endsWith('{')) {
+        pyLines.push(at() + 'else:', at() + '    ' + stmt);
+        continue;
       }
     }
     pyLines.push(at() + body2);

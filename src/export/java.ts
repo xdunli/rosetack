@@ -29,7 +29,7 @@ import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlo
 import { elementStyleBinding, warnLegacyDrops, parseStylesheet, cascadeFor, mergeModels, isEmptyModel, sanitizeFor, parseColor, parseLen, declarationsOf, splitValues, unsupportedForTarget, listMarkerOf, type ElementStyleBinding, type StyleSheet, type StyleModel, type StyleSubject , filterDowngradesFor,} from './style-engine.js';
 import { normalizeHandler as normalizeInlineHandler, refusesEventUse, stripTsTypes, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, opsToPathData, type SvgOp, type SvgShape } from './svg-path.js';
-import { bakeRouteStates, chunkLiteral, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, rewriteStringMethods, rewriteForOf, rewriteLoweredLogicalAssign, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
+import { bakeRouteStates, chunkLiteral, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, rewriteStringMethods, rewriteForOf, rewriteLoweredLogicalAssign, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams, protectWriteTargets, parseWritePath, type WriteInfo, type WriteProtection } from './state-ops.js';
 import { translateExpr, rewriteToFixedCalls, matchArrow, type ExprDialect } from './expr-ir.js';
 import { receiverStartAtDot, rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, effectBodies } from './state-ops.js';
 import { rewriteStateWrites } from '../compiler/state-writes.js';
@@ -2418,6 +2418,19 @@ ${rows || '        // no style rules'}
         }
         if (i < 0 || i >= items.size()) return null;
         return items.get(i);
+    }
+
+    /** Xs[i] = v over an untyped list - the write twin of index, answering v
+     *  so a write that sits inside an expression keeps its value. */
+    public static Object setIndex(Object value, Object at, Object item) {
+        java.util.List<Object> items = list(value);
+        int i;
+        if (at instanceof Number) i = ((Number) at).intValue();
+        else {
+            try { i = Integer.parseInt(String.valueOf(at)); } catch (RuntimeException e) { return item; }
+        }
+        if (i >= 0 && i < items.size()) items.set(i, item);
+        return item;
     }
 
     /** Xs.find(pred) - the first element the predicate accepts, else null. */
@@ -6754,6 +6767,61 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
     const test = `RoseTheme.truth(app.v("${key}"))`;
     return op === '||' ? `if (!${test}) { app.set("${key}", ${rhs}); }` : `if (${test}) { app.set("${key}", ${rhs}); }`;
   })
+  // A state WRITE must never be handed to a read pass: every later pass spells
+  // a state read as a kit call, and a kit call on the left of `=` is not
+  // assignable. Mask each claimed left value first, then restore it as the
+  // setter (or map/list write) Java owns after the read passes have run.
+  const read = (name: string): string => {
+    const type = stateTypes.get(name) ?? 'Object';
+    if (type === 'long') return `RoseTheme.integer(app.v("${name}"))`;
+    if (type === 'double') return `RoseTheme.decimal(app.v("${name}"))`;
+    if (type === 'boolean') return `RoseTheme.bool(app.v("${name}"))`;
+    if (type === 'List<Object>') return `RoseTheme.list(app.v("${name}"))`;
+    return `RoseTheme.text(app.v("${name}"))`;
+  };
+  const protectedWrites = protectWriteTargets(body, (w): WriteProtection | string | null => {
+    if (w.inPattern || w.declaration) return null;
+    const path = parseWritePath(w.lhs);
+    if (!path) return null;
+    const root = path.key ?? (path.base.endsWith('()') ? path.base.slice(0, -2) : path.base);
+    if (!states.has(root)) return null;
+    let container = `app.v("${root}")`;
+    for (let k = 0; k < path.steps.length - 1; k++) {
+      const step = path.steps[k];
+      if (step.kind === 'member') container = `RoseTheme.get(${container}, "${step.key}")`;
+      else if (step.kind === 'index') container = `RoseTheme.index(${container}, ${step.index})`;
+      else return null;
+    }
+    const last = path.steps[path.steps.length - 1];
+    let target = '';
+    let current = read(root);
+    if (!last) {
+      target = `app.set("${root}", `;
+    } else if (last.kind === 'member') {
+      target = `RoseTheme.put(${container}, "${last.key}", `;
+      current = `RoseTheme.get(${container}, "${last.key}")`;
+    } else if (last.kind === 'index') {
+      target = `RoseTheme.setIndex(${container}, ${last.index}, `;
+      current = `RoseTheme.index(${container}, ${last.index})`;
+    } else return null;
+    // A write nested in an expression still needs a VALUE: app.set is void, so
+    // a bare state target uses the kit's value-returning put there. A boolean
+    // position (an operand of &&/||/!, an if head) also needs the truth view.
+    const valueHead = !last && !w.statement ? `RoseTheme.put(app.state(), "${root}", ` : target;
+    const truth = (head: string, tail: string): WriteProtection =>
+      w.boolPosition && !w.statement ? { head: `RoseTheme.truth(${head}`, tail: `${tail})` } : { head, tail };
+    if (w.op === '=') return truth(valueHead, ')');
+    if (w.op === '++' || w.op === '--') {
+      const expr = `${current} ${w.op === '++' ? '+' : '-'} 1`;
+      const whole = `${valueHead}${expr})`;
+      return w.boolPosition && !w.statement ? `RoseTheme.truth(${whole})` : whole;
+    }
+    const op = w.op.slice(0, -1);
+    if (!['+', '-', '*', '/', '%'].includes(op)) return null;
+    const value = /^-?\d+(?:\.\d+)?$/.test(w.rhs) ? `RoseTheme.number(${current})` : current;
+    return truth(`${valueHead}${value} ${op} (`, '))');
+  });
+  body = protectedWrites.code;
   // A regex literal is a string here: Java's replaceAll IS the global form.
   body = rewriteRegexReplace(body, (recv, pat, repl, global) =>
     `${recv}.replaceAll("${pat.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}", ${repl})`.replace('replaceAll', global ? 'replaceAll' : 'replaceFirst'));;
@@ -7031,14 +7099,6 @@ function javaObjArg(raw: string): string {
   out = out.replace(/===/g, '==').replace(/!==/g, '!=');
   // A state read becomes the text view; a setter becomes app.set.
   const names = new Set(stateNames);
-  const read = (name: string): string => {
-    const type = stateTypes.get(name) ?? 'Object';
-    if (type === 'long') return `RoseTheme.integer(app.v("${name}"))`;
-    if (type === 'double') return `RoseTheme.decimal(app.v("${name}"))`;
-    if (type === 'boolean') return `RoseTheme.bool(app.v("${name}"))`;
-    if (type === 'List<Object>') return `RoseTheme.list(app.v("${name}"))`;
-    return `RoseTheme.text(app.v("${name}"))`;
-  };
   out = out.replace(/\b([A-Za-z_$][\w$]*)\s*\(\s*\)/g, (whole, name: string) => (names.has(name) ? read(name) : whole));
   // The callified spelling above is what the WEB build rewrites a read into, but a script
   // function is handed to this path as source …
@@ -7080,6 +7140,9 @@ function javaObjArg(raw: string): string {
     if (/\bRoseTheme\.(?:integer|bool)\s*\(|\.size\(\)/.test(left) || /^RoseTheme\.list\(/.test(left)) return left;
     return `(${left} != null ? ${left} : ${right})`;
   });
+  // Every read pass has run: restore the protected write targets in their
+  // assignable Java spelling.
+  out = protectedWrites.restore(out);
   const statements = out.split('\n').map((l) => l.trim()).filter(Boolean);
   if (!statements.length) return '        // rosetack: an empty handler.';
   // A JS statement may drop its `;` (the source did, or a rewrite consumed

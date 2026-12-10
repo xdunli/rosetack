@@ -33,7 +33,7 @@ import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-
 import { appIcon } from './app-icon.js';
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteParams, substituteIdents, propChangeHandler, callSiteBinds, inputBoundProps, type Node as IrNode, type SlotUsage } from './ir.js';
-import { receiverStartAtDot, rewriteOptionalIndex, rewriteSetDedupe, rewriteInCheck } from './state-ops.js';
+import { receiverStartAtDot, rewriteOptionalIndex, rewriteSetDedupe, rewriteInCheck, rewriteWriteTargets } from './state-ops.js';
 import { bakeRouteStates, chunkLiteral, rewritePromiseExprs, rewriteMapperSets, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteDirectSetValue, rewriteSpreadWrites, rewriteThrowNew, initializerLeak, renderWarningSection, rewriteNullish, rewriteInitializer, rewriteMemberReads, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteTernaryTruth, rewriteJoinCalls, rewriteStringMethods, coerceStringConcat, collectForms, formFieldKey, isSubmitButton, type FormInfo, persistKeys, customFontFamilies, fontFaces, kvDeclarations, kvCallable, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
 import { translateExpr, rewriteStringCalls, rewriteToFixedCalls, type ExprDialect } from './expr-ir.js';
 import { writeDeployScaffold } from './deploy-scaffold.js';
@@ -5514,12 +5514,18 @@ function ternaryDeep(src: string): string {
  *  conversion, the same one the patch applier uses. */
 function coerceTypedAssignments(text: string, stateTypes: Map<string, string>): string {
   if (!stateTypes.size) return text;
-  return text.replace(/\b([A-Za-z_$][\w$]*)\s*=(?!=)\s*([^;\n]+)/g, (m, name: string, rhs: string) => {
+  // The right value's end comes from the shared write scanner: a `;` inside a
+  // string literal is text, not the statement terminator (the old regex cut
+  // `s = 'n = 1; a) = b'` at the `;` and spliced `.toString()` into the literal).
+  return rewriteWriteTargets(text, (w) => {
+    if (w.inPattern || w.declaration || w.op !== '=') return null;
+    if (!/^[A-Za-z_$][\w$]*$/.test(w.lhs)) return null;
+    const name = w.lhs;
     const t = stateTypes.get(name);
-    if (!t) return m;
-    const r = rhs.trim();
-    if (!r) return m;
-    if (t === 'String') return `${name} = (${r}).toString()`;
+    if (!t) return null;
+    const r = w.rhs.trim();
+    if (!r) return null;
+    if (t === 'String') return /\.toString\(\)$/.test(r) ? null : `${name} = (${r}).toString()`;
     // Only a spread/append goes through List<Any?>: a `.map { }` the page wrote
     // already answers the field's element type.
     if (t === 'List<String>' && /as List<Any\?>|listOf\(/.test(r)) return `${name} = (${r}).map { it.toString() }`;
@@ -5529,7 +5535,7 @@ function coerceTypedAssignments(text: string, stateTypes: Map<string, string>): 
     if (t === 'Int' && /\brose(?:Get|Index|Mul|Num)\(/.test(r)) return `${name} = ((roseNum(${r})).toInt())`;
     if (t === 'Double' && /\brose(?:Get|Index|Mul|Num)\(/.test(r)) return `${name} = roseNum(${r})`;
     if (t === 'Boolean' && /\brose(?:Get|Index)\(/.test(r)) return `${name} = roseTruth(${r})`;
-    return m;
+    return null;
   });
 }
 

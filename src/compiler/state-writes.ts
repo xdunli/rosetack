@@ -186,6 +186,39 @@ function maskBindings(code: string, name: string): string {
   return chars.join('');
 }
 
+/** The bracket spans of destructuring patterns and parameter lists in a
+ *  code-only text: an `=` directly inside one binds a name instead of
+ *  writing a signal (`const { count = 0 } = saved`, `(count = 0) => ...`). */
+function patternSpans(only: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  const stack: Array<{ at: number; pattern: boolean }> = [];
+  for (let i = 0; i < only.length; i++) {
+    const ch = only[i];
+    if (ch === '(' || ch === '[' || ch === '{') {
+      let pattern = false;
+      if (ch === '{' || ch === '[') {
+        if (/(?:^|[^\w$])(?:const|let|var)\s*$/.test(only.slice(0, i))) pattern = true;
+        else if (stack.length && stack[stack.length - 1].pattern) pattern = true;
+        else if (ch === '{' && only[i - 1] === '(') pattern = true;
+      } else {
+        let depth = 0;
+        let close = -1;
+        for (let k = i; k < only.length; k++) {
+          if (only[k] === '(') depth++;
+          else if (only[k] === ')' && --depth === 0) { close = k; break; }
+        }
+        if (close >= 0 && /^\s*=>/.test(only.slice(close + 1))) pattern = true;
+        else if (/(?:^|[^\w$])function\s*[\w$]*\s*$/.test(only.slice(0, i))) pattern = true;
+      }
+      stack.push({ at: i, pattern });
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      const top = stack.pop();
+      if (top?.pattern) spans.push([top.at, i]);
+    }
+  }
+  return spans;
+}
+
 /** The first `$derived` name the script writes to, or null. */
 export function derivedWrite(script: string | null): string | null {
   if (!script) return null;
@@ -258,15 +291,25 @@ export function rewriteStateWrites(
   // A switch label is a statement position: `case 0: s = 'zero'` is a write, and the pass
   // left it as a read-only spelling otherwise.
   const LABEL = /(?:^|[^\w$])case[^:;{}]*:\s*$|(?:^|[^\w$])default\s*:\s*$/;
+  // A keyword introduces a statement the same way `;` does: `else n = 1`,
+  // `do n = 1`, `try n = 1`, `finally n = 1`.
+  const KEYWORD = /(?:^|[^\w$])(?:else|do|try|finally)\s*$/;
   const atStatement = (text: string): boolean => DECL.test(text) || LABEL.test(text);
   const identStart = (c: string | undefined): boolean => !!c && /[A-Za-z_$]/.test(c);
   // Precompute local shadows so a parameter or a block declaration inside a callback
   // is treated as a plain local, never as a write to the state signal of that name.
-  const localSpans: Array<[number, number]> = [];
+  // The spans are kept PER NAME: a `const x = 1` shadows `x` for the rest of its block,
+  // not every other identifier after it (which used to hide `s = ...` in the same body).
+  const localSpans = new Map<string, Array<[number, number]>>();
   const declared = new Set<string>();
   for (const m of code.matchAll(/\b(?:let|const|var)\s+([A-Za-z_$][\w$]*)\b/g)) declared.add(m[1]);
-  for (const n of declared) localSpans.push(...shadowSpans(codeOnly(code), n));
-  const shadowed = (at: number): boolean => localSpans.some(([from, to]) => at >= from && at < to);
+  const bareCode = codeOnly(code);
+  for (const n of declared) localSpans.set(n, shadowSpans(bareCode, n));
+  const shadowed = (at: number, name: string): boolean => (localSpans.get(name) ?? []).some(([from, to]) => at >= from && at < to);
+  // A name bound by a destructuring pattern or a parameter default is a binding, not
+  // a write to the state signal: `const { count = 0 } = saved` must leave `count`.
+  const patterns = patternSpans(bareCode);
+  const inPattern = (at: number): boolean => patterns.some(([from, to]) => at > from && at < to);
   let out = '';
   // Only CODE (never a comment) decides what came before, so a trailing comment
   // cannot masquerade as an operator and a `//` line cannot invent a boundary.
@@ -339,7 +382,7 @@ export function rewriteStateWrites(
         let e = k;
         while (e < code.length && /[\w$]/.test(code[e] as string)) e++;
         const name = code.slice(k, e);
-        if (isState(name) && !shadowed(k) && !DECL.test(src)) {
+        if (isState(name) && !shadowed(k, name) && !inPattern(k) && !DECL.test(src)) {
           take(spell(name, `${name}() ${ch === '-' ? '-' : '+'} 1`), true);
           i = e;
           continue;
@@ -353,7 +396,7 @@ export function rewriteStateWrites(
     let end = i;
     while (end < code.length && /[\w$]/.test(code[end] as string)) end++;
     const name = code.slice(i, end);
-    if (!isState(name) || shadowed(i) || DECL.test(src)) { take(name, true); i = end; continue; }
+    if (!isState(name) || shadowed(i, name) || inPattern(i) || DECL.test(src)) { take(name, true); i = end; continue; }
     // The operator may be spaced (`count ++`, `n += 2`), but never line-broken.
     const gap = code.slice(end).match(/^[ \t]*/)![0].length;
     const after = code.slice(end + gap);
@@ -374,7 +417,7 @@ export function rewriteStateWrites(
     // position too - but a call argument (`f(x = 1)`) is not.
     const head = code.slice(0, i).replace(/\s+$/, '');
     const armAt = p === '(' && /[?:]\s*\($/.test(head);
-    const statementPos = ['', ';', '{', '}', ')', '=>'].includes(p) || p === '?' || armAt || LABEL.test(src);
+    const statementPos = ['', ';', '{', '}', ')', '=>'].includes(p) || p === '?' || armAt || LABEL.test(src) || KEYWORD.test(src);
     if (isAssign && statementPos) {
       const valueStart = end + gap + opLen;
       // An unparenthesized ternary arm: rewrite BOTH arms at once so the outer

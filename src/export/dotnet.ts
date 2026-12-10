@@ -32,7 +32,7 @@ import { normalizeHandler as normalizeInlineHandler, refusesEventUse, stripTsTyp
 import { parseSvg, opsToPathData, wpfFill, type SvgShape } from './svg-path.js';
 import { bakeRouteStates, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteMemberReads, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteStringMethods, collectForms, formFieldKey, type FormInfo, persistKeys, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent } from './state-ops.js';
 import { translateExpr, rewriteToFixedCalls, type ExprDialect, matchArrow } from './expr-ir.js';
-import { rewriteLoweredLogicalAssign, rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, effectBodies, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
+import { rewriteLoweredLogicalAssign, rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, effectBodies, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams, protectWriteTargets, parseWritePath, type WriteProtection } from './state-ops.js';
 import { rewriteStateWrites } from '../compiler/state-writes.js';
 import { rewriteNativeCalls, literalOptions, nativeUsage, type NativeCapability } from './native-api.js';
 import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
@@ -7126,6 +7126,54 @@ function translateBody(body: string, file: string, stateNames: string[], known: 
     const test = `RoseTheme.Truth(app.V("${key}"))`;
     return op === '||' ? `if (!${test}) { app.Set("${key}", ${rhs}); }` : `if (${test}) { app.Set("${key}", ${rhs}); }`;
   })
+  // A state WRITE must never be handed to a read pass: the passes below spell
+  // a state read as a kit call, and a kit call on the left of `=` is not
+  // assignable. Mask each claimed left value, then restore the setter (or
+  // map/list write) C# owns once the read passes have run.
+  const protectedWrites = protectWriteTargets(body, (w): WriteProtection | string | null => {
+    if (w.inPattern || w.declaration) return null;
+    const path = parseWritePath(w.lhs);
+    if (!path) return null;
+    const root = path.key ?? (path.base.endsWith('()') ? path.base.slice(0, -2) : path.base);
+    if (!states.has(root)) return null;
+    let container = `app.V("${root}")`;
+    for (let k = 0; k < path.steps.length - 1; k++) {
+      const step = path.steps[k];
+      if (step.kind === 'member') container = `RoseTheme.Get(${container}, "${step.key}")`;
+      else if (step.kind === 'index') container = `RoseTheme.Index(${container}, ${step.index})`;
+      else return null;
+    }
+    const last = path.steps[path.steps.length - 1];
+    let target = '';
+    let current = csRead(root, stateTypes.get(root), 'app');
+    if (!last) {
+      target = `app.Set("${root}", `;
+    } else if (last.kind === 'member') {
+      target = `RoseTheme.Put(app.State, "${last.key}", `;
+      current = `RoseTheme.Get(app.V("${root}"), "${last.key}")`;
+      if (container !== `app.V("${root}")`) {
+        target = `RoseTheme.Put((Dictionary<string, object?>)${container}, "${last.key}", `;
+        current = `RoseTheme.Get(${container}, "${last.key}")`;
+      }
+    } else if (last.kind === 'index') {
+      // AsList keeps the LIVE list (List(params ...) would box it in a new one).
+      target = `RoseTheme.AsList(${container})[${last.index}] = `;
+      current = `RoseTheme.AsList(${container})[${last.index}]`;
+    } else return null;
+    const closes = last?.kind === 'index' ? '' : ')';
+    const valueHead = !last && !w.statement ? `RoseTheme.Put(app.State, "${root}", ` : target;
+    const truth = (head: string, tail: string): WriteProtection =>
+      w.boolPosition && !w.statement ? { head: `RoseTheme.Truth(${head}`, tail: `${tail})` } : { head, tail };
+    if (w.op === '=') return truth(valueHead, closes);
+    if (w.op === '++' || w.op === '--') {
+      const whole = `${valueHead}RoseTheme.Num(${current}) ${w.op === '++' ? '+' : '-'} 1${closes}`;
+      return w.boolPosition && !w.statement ? `RoseTheme.Truth(${whole})` : whole;
+    }
+    const op = w.op.slice(0, -1);
+    if (!['+', '-', '*', '/', '%'].includes(op)) return null;
+    return truth(`${valueHead}RoseTheme.Num(${current}) ${op} (`, `)${closes}`);
+  });
+  body = protectedWrites.code;
   // A regex literal is a pattern string; the kit owns Regex (global vs first).
   body = rewriteRegexReplace(body, (recv, pat, repl, global) => {
     const p = pat.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
@@ -7502,6 +7550,9 @@ function csObjArg(raw: string): string {
   // Last, so it sees the already-spelled C# statements when it decides
   // whether a switch section still needs its terminator.
   out = rewriteSwitchSections(out);
+  // Every read pass has run: restore the protected write targets in their
+  // assignable C# spelling.
+  out = protectedWrites.restore(out);
   const statements = out.split('\n').map((l) => l.trim()).filter(Boolean);
   if (!statements.length) return '        // rosetack: an empty handler.';
   // A JS statement may drop its `;` (the source did, or a rewrite consumed it); C# never

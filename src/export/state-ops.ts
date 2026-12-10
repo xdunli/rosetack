@@ -667,6 +667,705 @@ export function topLevelAssign(src: string): number {
   return found;
 }
 
+/** One assignment operator a write can carry. `++`/`--` are writes too. */
+export type WriteOp =
+  | '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '**='
+  | '<<=' | '>>=' | '>>>=' | '&=' | '|=' | '^='
+  | '||=' | '&&=' | '??=' | '++' | '--';
+
+/** One write found by the shared scanner: the whole span is
+ *  `[start, end)`, the left value `[lhsStart, lhsEnd)`, the operator
+ *  `[opStart, opEnd)` and the value `[rhsStart, rhsEnd)` (empty for ++/--). */
+export type WriteInfo = {
+  lhs: string;
+  op: WriteOp;
+  rhs: string;
+  /** prefix/postfix for ++/--, null for an assignment. */
+  fix: 'prefix' | 'postfix' | null;
+  start: number;
+  end: number;
+  lhsStart: number;
+  lhsEnd: number;
+  opStart: number;
+  opEnd: number;
+  rhsStart: number;
+  rhsEnd: number;
+  /** The write sits inside a destructuring pattern or a parameter default -
+   *  it binds a name, it does not write a state slot. */
+  inPattern: boolean;
+  /** The left value is a declaration's binding (`let n = 0`), not a write. */
+  declaration: boolean;
+  /** The write's value is discarded (`n = 1;`, a block tail): a setter can
+   *  replace it whole. False for a write nested in an expression, whose value
+   *  the surrounding code still uses. */
+  statement: boolean;
+  /** The write sits where a BOOLEAN is wanted (`x && (n = 1)`, `if (n = 1)`):
+   *  a value-returning setter also needs the target's truth conversion. */
+  boolPosition: boolean;
+};
+
+const IDENT_CH = /[A-Za-z0-9_$]/;
+
+/** End index (exclusive) of the quoted literal starting at `i`; a backtick
+ *  literal keeps its `${...}` substitutions as text (the export passes that
+ *  need them run before this scanner). */
+function skipQuoted(src: string, i: number): number {
+  const q = src[i];
+  let j = i + 1;
+  while (j < src.length) {
+    if (src[j] === '\\') { j += 2; continue; }
+    if (q === '`' && src[j] === '$' && src[j + 1] === '{') {
+      let depth = 1;
+      j += 2;
+      while (j < src.length && depth > 0) {
+        if (src[j] === "'" || src[j] === '"' || src[j] === '`') { j = skipQuoted(src, j); continue; }
+        if (src[j] === '{') depth++;
+        else if (src[j] === '}') depth--;
+        j++;
+      }
+      continue;
+    }
+    if (src[j] === q) return j + 1;
+    j++;
+  }
+  return src.length;
+}
+
+/** Does the `/` at `i` start a regex literal rather than a division? */
+function regexStart(src: string, i: number): boolean {
+  let j = i - 1;
+  while (j >= 0 && /\s/.test(src[j])) j--;
+  if (j < 0) return true;
+  const prev = src[j];
+  if ('(,=:[!&|?{};+-*%~^<>'.includes(prev)) return true;
+  const word = /([A-Za-z_$][\w$]*)$/.exec(src.slice(0, j + 1));
+  return !!word && /^(?:return|typeof|case|in|of|delete|void|instanceof|new)$/.test(word[1]);
+}
+
+/** End index (exclusive) of the regex literal starting at `i`. */
+function skipRegex(src: string, i: number): number {
+  let j = i + 1;
+  let inClass = false;
+  while (j < src.length) {
+    const ch = src[j];
+    if (ch === '\\') { j += 2; continue; }
+    if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) {
+      j++;
+      while (j < src.length && /[a-z]/.test(src[j])) j++;
+      return j;
+    } else if (ch === '\n') return j;
+    j++;
+  }
+  return src.length;
+}
+
+/** The matching bracket index for every balanced pair in `code`, in one
+ *  string/comment/regex aware pass. */
+function bracketPairs(code: string): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const stack: Array<{ ch: string; at: number }> = [];
+  const opens = '([{';
+  const closes = ')]}';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') { i = skipQuoted(code, i); continue; }
+    if (ch === '/' && code[i + 1] === '/') { const e = code.indexOf('\n', i); i = e < 0 ? code.length : e; continue; }
+    if (ch === '/' && code[i + 1] === '*') { const e = code.indexOf('*/', i + 2); i = e < 0 ? code.length : e + 2; continue; }
+    if (ch === '/' && regexStart(code, i)) { i = skipRegex(code, i); continue; }
+    if (opens.includes(ch)) stack.push({ ch, at: i });
+    else if (closes.includes(ch)) {
+      const want = opens[closes.indexOf(ch)];
+      const top = stack.pop();
+      if (top && top.ch === want) pairs.set(top.at, i);
+    }
+    i++;
+  }
+  return pairs;
+}
+
+/** Is the token before `at` (ignoring spaces) one of `words`? */
+function wordBefore(code: string, at: number, words: RegExp): boolean {
+  return words.test(code.slice(0, at));
+}
+
+/** The start of the postfix expression ending just before `at`. Spaces are
+ *  skipped only before the operand and around a `.` link: a space between two
+ *  tokens is where a statement head (`if (x) n = 1`) ends and the left value
+ *  begins. */
+function lhsStart(code: string, at: number, rev: Map<number, number>): number {
+  let j = at;
+  const skip = (): void => { while (j > 0 && /[ \t]/.test(code[j - 1])) j--; };
+  skip();
+  for (;;) {
+    if (j <= 0) break;
+    const prev = code[j - 1];
+    if (prev === ')' || prev === ']' || prev === '}') {
+      const open = rev.get(j - 1);
+      if (open === undefined) break;
+      j = open;
+      continue;
+    }
+    if (IDENT_CH.test(prev)) {
+      while (j > 0 && IDENT_CH.test(code[j - 1])) j--;
+      continue;
+    }
+    if (prev === '.') { j--; skip(); continue; }
+    if (prev === '?' && code[j] === '.') { j--; skip(); continue; }
+    break;
+  }
+  return j;
+}
+
+/** The end of the postfix expression starting at `at`. */
+function postfixEnd(code: string, at: number, pairs: Map<number, number>): number {
+  let j = at;
+  while (j < code.length && /[ \t]/.test(code[j])) j++;
+  if (j >= code.length) return j;
+  if (code[j] === '(' || code[j] === '[') {
+    const close = pairs.get(j);
+    if (close === undefined) return j;
+    j = close + 1;
+  } else if (IDENT_CH.test(code[j])) {
+    while (j < code.length && IDENT_CH.test(code[j])) j++;
+  } else {
+    return j;
+  }
+  for (;;) {
+    if (code[j] === '.') {
+      let k = j + 1;
+      while (k < code.length && /[ \t]/.test(code[k])) k++;
+      if (!IDENT_CH.test(code[k] ?? '')) return j;
+      j = k;
+      while (j < code.length && IDENT_CH.test(code[j])) j++;
+      continue;
+    }
+    if (code[j] === '?' && code[j + 1] === '.') {
+      let k = j + 2;
+      while (k < code.length && /[ \t]/.test(code[k])) k++;
+      if (!IDENT_CH.test(code[k] ?? '')) return j;
+      j = k;
+      while (j < code.length && IDENT_CH.test(code[j])) j++;
+      continue;
+    }
+    if (code[j] === '(' || code[j] === '[') {
+      const close = pairs.get(j);
+      if (close === undefined) return j;
+      j = close + 1;
+      continue;
+    }
+    return j;
+  }
+}
+
+/** End of the value that starts at `from`: the statement terminator, a
+ *  top-level comma/colon, or the bracket that closes an enclosing group. */
+function valueEnd(code: string, from: number): number {
+  let depth = 0;
+  let ternary = 0;
+  let i = from;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') { i = skipQuoted(code, i); continue; }
+    if (ch === '/' && code[i + 1] === '/') { const e = code.indexOf('\n', i); i = e < 0 ? code.length : e; continue; }
+    if (ch === '/' && code[i + 1] === '*') { const e = code.indexOf('*/', i + 2); i = e < 0 ? code.length : e + 2; continue; }
+    if (ch === '/' && regexStart(code, i)) { i = skipRegex(code, i); continue; }
+    if (ch === '(' || ch === '[' || ch === '{') { depth++; i++; continue; }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) return i;
+      depth--;
+      i++;
+      continue;
+    }
+    if (depth === 0) {
+      if (ch === ';' || ch === ',') return i;
+      if (ch === ':') {
+        if (ternary === 0) return i;
+        ternary--;
+      } else if (ch === '?' && code[i + 1] !== '.' && code[i + 1] !== '?') ternary++;
+      else if (ch === '\n') {
+        const soFar = code.slice(from, i).replace(/\s+$/, '');
+        const rest = code.slice(i).replace(/^\s+/, '');
+        const continues = /[([,.<>=!&|+\-*/%?:]$/.test(soFar) || /(?:&&|\|\||=>|\.\.)$/.test(soFar) || /^[)\].,?:]/.test(rest) || /^(?:&&|\|\||\?[^?]|:|\+|-|\*|\/|%)/.test(rest);
+        if (!continues) return i;
+      }
+    }
+    i++;
+  }
+  return i;
+}
+
+/** The assignment operator ending at the `=` at `i`, or null. */
+function assignOpAt(code: string, i: number): { op: WriteOp; start: number } | null {
+  const next = code[i + 1] ?? '';
+  if (next === '=' || next === '>') return null;
+  const prev = code[i - 1] ?? '';
+  if (prev === '=' || prev === '!') return null;
+  if (prev === '<') {
+    if (code[i - 2] === '<') return { op: '<<=', start: i - 2 };
+    return null;
+  }
+  if (prev === '>') {
+    if (code[i - 2] === '>' && code[i - 3] === '>') return { op: '>>>=', start: i - 3 };
+    if (code[i - 2] === '>') return { op: '>>=', start: i - 2 };
+    return null;
+  }
+  if (prev === '?') {
+    if (code[i - 2] === '?') return { op: '??=', start: i - 2 };
+    return { op: '=', start: i };
+  }
+  if (prev === '|' || prev === '&') {
+    if (code[i - 2] === prev) return { op: prev === '|' ? '||=' : '&&=', start: i - 2 };
+    return { op: prev === '|' ? '|=' : '&=', start: i - 1 };
+  }
+  if (prev === '+' || prev === '-' || prev === '*' || prev === '/' || prev === '%' || prev === '^') {
+    // `x++ =` / `x-- =` is not an assignment; the ++ scan owns it.
+    if ((prev === '+' || prev === '-') && code[i - 2] === prev) return null;
+    if (prev === '*' && code[i - 2] === '*') return { op: '**=', start: i - 2 };
+    return { op: `${prev}=` as WriteOp, start: i - 1 };
+  }
+  return { op: '=', start: i };
+}
+
+/** Every write in `code`, left to right. Strings, comments, regex literals and
+ *  destructuring/parameter defaults are understood; `==`, `===`, `!=`, `<=`,
+ *  `>=`, `=>` are not writes. */
+export function scanWrites(code: string): WriteInfo[] {
+  const pairs = bracketPairs(code);
+  const rev = new Map<number, number>();
+  for (const [open, close] of pairs) rev.set(close, open);
+  const writes: WriteInfo[] = [];
+  // Bracket stack entries: is this bracket a destructuring pattern or a
+  // parameter list (so an `=` directly inside it binds a name)?
+  const stack: Array<{ ch: string; at: number; pattern: boolean }> = [];
+  const patternAt = (): boolean => stack.length > 0 && stack[stack.length - 1].pattern;
+  const opensPattern = (at: number, ch: string): boolean => {
+    if (ch === '{' || ch === '[') {
+      if (wordBefore(code, at, /(?:^|[^\w$])(?:const|let|var)\s*$/)) return true;
+      const top = stack[stack.length - 1];
+      if (top && top.pattern) return true;
+      // A pattern nested in an assignment: `({ a } = o)`.
+      if (ch === '{' && code[at - 1] === '(') return true;
+    }
+    if (ch === '(') {
+      const close = pairs.get(at);
+      if (close !== undefined) {
+        if (/^\s*=>/.test(code.slice(close + 1))) return true;
+        if (/(?:^|[^\w$])function\s*[\w$]*\s*$/.test(code.slice(0, at))) return true;
+      }
+    }
+    return false;
+  };
+  /** Is the left value at `at` a declaration binding rather than a write? */
+  const declAt = (at: number): boolean => {
+    let start = 0;
+    for (let k = at - 1; k >= 0; k--) {
+      if (';{}\n'.includes(code[k])) { start = k + 1; break; }
+    }
+    return /(?:^|[^\w$])(?:let|const|var|function|class|import|export|interface|type|enum)\s+/.test(code.slice(start, at));
+  };
+  const record = (w: Omit<WriteInfo, 'declaration' | 'statement' | 'boolPosition'>): void => {
+    const next = code.slice(w.end).replace(/^\s+/, '')[0] ?? '';
+    const head = code.slice(0, w.start).replace(/[\s(]+$/, '');
+    writes.push({
+      ...w,
+      declaration: declAt(w.lhsEnd),
+      statement: next === '' || next === ';' || next === '}' || next === '\n',
+      boolPosition: /(?:&&|\|\||!)$/.test(head) || /\b(?:if|while)$/.test(head),
+    });
+  };
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') { i = skipQuoted(code, i); continue; }
+    if (ch === '/' && code[i + 1] === '/') { const e = code.indexOf('\n', i); i = e < 0 ? code.length : e; continue; }
+    if (ch === '/' && code[i + 1] === '*') { const e = code.indexOf('*/', i + 2); i = e < 0 ? code.length : e + 2; continue; }
+    if (ch === '/' && regexStart(code, i)) { i = skipRegex(code, i); continue; }
+    if (ch === '(' || ch === '[' || ch === '{') { stack.push({ ch, at: i, pattern: opensPattern(i, ch) }); i++; continue; }
+    if (ch === ')' || ch === ']' || ch === '}') { stack.pop(); i++; continue; }
+    if (ch === '+' && code[i + 1] === '+' && code[i - 1] !== '+') {
+      const prefix = !IDENT_CH.test(code[i - 1] ?? '') && code[i - 1] !== ')' && code[i - 1] !== ']';
+      if (prefix) {
+        const s = postfixEnd(code, i + 2, pairs);
+        const operand = code.slice(i + 2, s).trim();
+        if (operand) record({ lhs: operand, op: '++', rhs: '', fix: 'prefix', start: i, end: s, lhsStart: i + 2 + code.slice(i + 2, s).indexOf(operand), lhsEnd: s, opStart: i, opEnd: i + 2, rhsStart: s, rhsEnd: s, inPattern: patternAt() });
+      } else {
+        const st = lhsStart(code, i, rev);
+        const operand = code.slice(st, i).trim();
+        if (operand) record({ lhs: operand, op: '++', rhs: '', fix: 'postfix', start: st, end: i + 2, lhsStart: st, lhsEnd: i, opStart: i, opEnd: i + 2, rhsStart: i + 2, rhsEnd: i + 2, inPattern: patternAt() });
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '-' && code[i + 1] === '-' && code[i - 1] !== '-') {
+      const prefix = !IDENT_CH.test(code[i - 1] ?? '') && code[i - 1] !== ')' && code[i - 1] !== ']';
+      if (prefix) {
+        const s = postfixEnd(code, i + 2, pairs);
+        const operand = code.slice(i + 2, s).trim();
+        if (operand) record({ lhs: operand, op: '--', rhs: '', fix: 'prefix', start: i, end: s, lhsStart: i + 2 + code.slice(i + 2, s).indexOf(operand), lhsEnd: s, opStart: i, opEnd: i + 2, rhsStart: s, rhsEnd: s, inPattern: patternAt() });
+      } else {
+        const st = lhsStart(code, i, rev);
+        const operand = code.slice(st, i).trim();
+        if (operand) record({ lhs: operand, op: '--', rhs: '', fix: 'postfix', start: st, end: i + 2, lhsStart: st, lhsEnd: i, opStart: i, opEnd: i + 2, rhsStart: i + 2, rhsEnd: i + 2, inPattern: patternAt() });
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '=') {
+      const found = assignOpAt(code, i);
+      if (!found) { i++; continue; }
+      const st = lhsStart(code, found.start, rev);
+      const lhs = code.slice(st, found.start).trim();
+      let rhsStart = i + 1;
+      while (rhsStart < code.length && /[ \t]/.test(code[rhsStart])) rhsStart++;
+      let rhsEnd = valueEnd(code, rhsStart);
+      while (rhsEnd > rhsStart && /[ \t]/.test(code[rhsEnd - 1])) rhsEnd--;
+      const rhs = code.slice(rhsStart, rhsEnd);
+      if (lhs) {
+        record({
+          lhs, op: found.op, rhs, fix: null,
+          start: st, end: rhsEnd,
+          lhsStart: st, lhsEnd: found.start,
+          opStart: found.start, opEnd: i + 1,
+          rhsStart, rhsEnd,
+          inPattern: patternAt(),
+        });
+      }
+      i++;
+      continue;
+    }
+    i++;
+  }
+  return writes;
+}
+
+/** Rewrite writes, one at a time, through `rewrite`: it receives the scanned
+ *  write and returns the replacement for the whole span, or null to keep it.
+ *  Inner writes are offered before the write that contains them. */
+export function rewriteWriteTargets(code: string, rewrite: (w: WriteInfo) => string | null): string {
+  let out = code;
+  for (let guard = 0; guard < 4096; guard++) {
+    const writes = scanWrites(out);
+    let changed = false;
+    let lastStart = Number.POSITIVE_INFINITY;
+    for (let k = writes.length - 1; k >= 0; k--) {
+      const w = writes[k];
+      if (w.end > lastStart) continue;
+      const replacement = rewrite(w);
+      if (replacement === null || replacement === out.slice(w.start, w.end)) continue;
+      out = out.slice(0, w.start) + replacement + out.slice(w.end);
+      changed = true;
+      break;
+    }
+    if (!changed) return out;
+  }
+  return out;
+}
+
+/** What a write target becomes: `head` replaces the left value and operator,
+ *  `tail` is appended after the (still untranslated) right value. A setter
+ *  call that takes the value is `{ head: 'app.set("k", ', tail: ')' }`; a
+ *  plain subscript is `{ head: "st['k'] = " }`. */
+export type WriteProtection = { head: string; tail?: string };
+
+/** Mask the left values of writes the target claims, run the read passes over
+ *  the rest, then restore the target spellings. The returned `code` still
+ *  contains the right values, so every read pass sees them as usual; the
+ *  placeholder is opaque, so no pass can turn a left value into a read call. */
+export function protectWriteTargets(
+  code: string,
+  protect: (w: WriteInfo) => WriteProtection | string | null,
+): { code: string; restore: (text: string) => string } {
+  const writes = scanWrites(code);
+  const specs: WriteProtection[] = [];
+  type Event = { at: number; removeTo: number; text: string; id: number };
+  const events: Event[] = [];
+  for (const w of writes) {
+    const raw = protect(w);
+    if (raw === null) continue;
+    // A plain string is the WHOLE replacement (left value, operator and right
+    // value); an object keeps the right value, which the read passes translate.
+    const whole = typeof raw === 'string';
+    const p: WriteProtection = whole ? { head: raw } : raw;
+    const id = specs.length;
+    specs.push(p);
+    events.push({ at: w.start, removeTo: whole || w.fix ? w.end : w.rhsStart, text: `\u0001W${id}\u0001`, id });
+    if (p.tail) events.push({ at: w.rhsEnd, removeTo: w.rhsEnd, text: `\u0001T${id}\u0001`, id });
+  }
+  events.sort((a, b) => a.at - b.at || b.id - a.id);
+  let out = '';
+  let pos = 0;
+  for (const ev of events) {
+    if (ev.at < pos) continue;
+    out += code.slice(pos, ev.at) + ev.text;
+    pos = ev.removeTo;
+  }
+  out += code.slice(pos);
+  const restore = (text: string): string =>
+    text.replace(/\u0001([WT])(\d+)\u0001/g, (_m, kind: string, n: string) => {
+      const spec = specs[Number(n)];
+      if (!spec) return '';
+      return kind === 'W' ? spec.head : (spec.tail ?? '');
+    });
+  return { code: out, restore };
+}
+
+/** One link after the base of a write path: `a.b` is a member, `a[0]` an
+ *  index, `a(x)` a call. */
+export type WritePathStep =
+  | { kind: 'member'; key: string }
+  | { kind: 'index'; index: string }
+  | { kind: 'call'; args: string };
+
+/** A left value split into the state base and the path walked from it:
+ *  `obj()` + `.a`, `items()` + `[0]`, `st.get('s')` (base with `key`). */
+export type WritePath = { base: string; key: string | null; steps: WritePathStep[] };
+
+/** Parse the path links after a base expression, or null when the text is not
+ *  a plain postfix chain. */
+function parseWriteSteps(src: string): WritePathStep[] | null {
+  const steps: WritePathStep[] = [];
+  let i = 0;
+  while (i < src.length) {
+    while (i < src.length && /[ \t]/.test(src[i])) i++;
+    if (i >= src.length) break;
+    if (src.startsWith('?.', i)) i++;
+    if (src[i] === '.') {
+      i++;
+      while (i < src.length && /[ \t]/.test(src[i])) i++;
+      const m = /^[A-Za-z_$][\w$]*/.exec(src.slice(i));
+      if (!m) return null;
+      steps.push({ kind: 'member', key: m[0] });
+      i += m[0].length;
+      continue;
+    }
+    if (src[i] === '[') {
+      const close = matchDelim(src, i);
+      if (close < 0) return null;
+      steps.push({ kind: 'index', index: src.slice(i + 1, close).trim() });
+      i = close + 1;
+      continue;
+    }
+    if (src[i] === '(') {
+      const close = matchDelim(src, i);
+      if (close < 0) return null;
+      steps.push({ kind: 'call', args: src.slice(i + 1, close) });
+      i = close + 1;
+      continue;
+    }
+    return null;
+  }
+  return steps;
+}
+
+/** Positions inside a string/comment, so a backward scan can skip them. */
+function opaqueMask(code: string): Uint8Array {
+  const mask = new Uint8Array(code.length);
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const end = skipQuoted(code, i);
+      for (let k = i; k < end; k++) mask[k] = 1;
+      i = end;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '/') {
+      const e = code.indexOf('\n', i);
+      const end = e < 0 ? code.length : e;
+      for (let k = i; k < end; k++) mask[k] = 1;
+      i = end;
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const e = code.indexOf('*/', i + 2);
+      const end = e < 0 ? code.length : e + 2;
+      for (let k = i; k < end; k++) mask[k] = 1;
+      i = end;
+      continue;
+    }
+    i++;
+  }
+  return mask;
+}
+
+/** Strip one pair of outer parentheses when they wrap the whole text. */
+function unwrapParens(text: string): string {
+  let t = text.trim();
+  for (let guard = 0; guard < 8; guard++) {
+    if (!t.startsWith('(') || !t.endsWith(')')) return t;
+    if (matchDelim(t, 0) !== t.length - 1) return t;
+    t = t.slice(1, -1).trim();
+  }
+  return t;
+}
+
+/**
+ * Lower a STATEMENT-level ternary whose arms are writes into an if/else:
+ * `flag ? (n = 1) : (n = 2);` -> `if (flag) { n = 1; } else { n = 2; }`.
+ *
+ * Imperative targets have no conditional expression whose arms are setters
+ * (Java and C# reject `cond ? voidCall() : voidCall()` outright), and Python's
+ * conditional expression cannot carry an assignment at all. The lowering is
+ * only done when the ternary's value is discarded, the condition is a plain
+ * expression (no write of its own), and both arms really write - a value
+ * ternary, an argument, or an `x = flag ? ...` stays untouched.
+ */
+export function lowerTernaryWrites(code: string): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 256; guard++) {
+    const mask = opaqueMask(out);
+    const pairs = bracketPairs(out);
+    const rev = new Map<number, number>();
+    for (const [open, close] of pairs) rev.set(close, open);
+    // The first `?` at or after `scan`.
+    let q = -1;
+    for (let i = scan; i < out.length; i++) {
+      if (mask[i]) continue;
+      if (out[i] === '?' && out[i + 1] !== '.' && out[i + 1] !== '?') { q = i; break; }
+    }
+    if (q < 0) return out;
+    // Its matching `:` at the same bracket depth.
+    let depth = 0;
+    let nested = 0;
+    let colon = -1;
+    for (let j = q + 1; j < out.length; j++) {
+      if (mask[j]) continue;
+      const ch = out[j];
+      if (ch === '(' || ch === '[' || ch === '{') { depth++; continue; }
+      if (ch === ')' || ch === ']' || ch === '}') { if (depth === 0) break; depth--; continue; }
+      if (depth) continue;
+      if (ch === '?' && out[j + 1] !== '.' && out[j + 1] !== '?') nested++;
+      else if (ch === ':') { if (nested === 0) { colon = j; break; } nested--; }
+    }
+    if (colon < 0) { scan = q + 1; continue; }
+    // The condition's start: walk the operand back to a statement boundary.
+    let j = q;
+    let boundary = '';
+    let groupEnd = q;
+    while (j > 0) {
+      let k = j;
+      while (k > 0 && /[ \t]/.test(out[k - 1])) k--;
+      if (k === 0) { j = 0; break; }
+      const c = out[k - 1];
+      if (mask[k - 1]) { j = k - 1; continue; }
+      if (c === '\n' || c === ';' || c === '{' || c === '}') { j = k; boundary = c; break; }
+      if (c === ')' || c === ']') {
+        const open = rev.get(k - 1);
+        if (open === undefined) { j = k; boundary = c; break; }
+        groupEnd = k;
+        j = open;
+        continue;
+      }
+      if (IDENT_CH.test(c)) {
+        let e = k;
+        while (e > 0 && IDENT_CH.test(out[e - 1])) e--;
+        const word = out.slice(e, k);
+        j = e;
+        if (/^(?:return|throw|yield)$/.test(word)) { boundary = word; break; }
+        // A control head is a statement prefix, not part of the condition.
+        if (/^(?:while|if|for|switch|catch)$/.test(word)) { j = groupEnd; boundary = ';'; break; }
+        continue;
+      }
+      if (c === '=' || c === ',' || c === '?' || c === ':' || c === '(' || c === '[') { j = k; boundary = c; break; }
+      if ('!&|^~+-*/%<>.'.includes(c)) { j = k - 1; continue; }
+      j = k;
+      boundary = c;
+      break;
+    }
+    if (!(j === 0 && boundary === '') && !['\n', ';', '{', '}'].includes(boundary)) { scan = q + 1; continue; }
+    // The statement's end: the else arm stops at the statement terminator,
+    // which the if/else replacement consumes (the arms carry their own).
+    let end = valueEnd(out, colon + 1);
+    const after = out.slice(end).replace(/^\s+/, '')[0] ?? '';
+    if (!(after === '' || after === ';' || after === '}' || after === '\n')) { scan = q + 1; continue; }
+    if (out[end] === ';') end++;
+    const cond = out.slice(j, q).trim();
+    const thenArm = out.slice(q + 1, colon);
+    const elseArm = out.slice(colon + 1, end);
+    const writes = (arm: string): boolean => scanWrites(arm).some((w) => !w.inPattern && !w.declaration);
+    if (!cond || !writes(thenArm) || !writes(elseArm)) { scan = q + 1; continue; }
+    if (scanWrites(cond).length) { scan = q + 1; continue; }
+    const strip = (arm: string): string => unwrapParens(arm.replace(/;\s*$/, '').trim());
+    const lead = out.slice(j, q).match(/^\s*/)?.[0] ?? '';
+    out = out.slice(0, j) + lead + `if (${cond}) { ${strip(thenArm)}; } else { ${strip(elseArm)}; }` + out.slice(end);
+    scan = 0;
+  }
+  return out;
+}
+
+/**
+ * Lower a destructuring DECLARATION with defaults into plain declarations:
+ * `const { a = 1, b: bb = 2 } = obj();` ->
+ * `const a = obj().a == null ? 1 : obj().a; const bb = ...;`
+ *
+ * No target has an assignable spelling for a pattern default, and a naive
+ * write-target pass would take `a = 1` for a write. The right value is only
+ * repeated when it is side-effect free (a name, a read call or a member
+ * chain); anything else is left for the target. Patterns without a default
+ * keep their existing per-target handling.
+ */
+export function lowerDestructuringDefaults(code: string): string {
+  let out = code;
+  let scan = 0;
+  for (let guard = 0; guard < 128; guard++) {
+    const m = /\b(const|let|var)\s*\{\s*([^{}]+?)\s*\}\s*=\s*/.exec(out.slice(scan));
+    if (!m) return out;
+    const at = scan + m.index;
+    const rhsStart = at + m[0].length;
+    const rhsEnd = valueEnd(out, rhsStart);
+    const rhs = out.slice(rhsStart, rhsEnd).trim();
+    const fields = splitTopLevel(m[2]);
+    const repeatable = /^[A-Za-z_$][\w$]*(?:\s*\(\s*\))?(?:\s*\.\s*[A-Za-z_$][\w$]*)*$/.test(rhs);
+    const parsed: Array<{ key: string; name: string; def: string }> = [];
+    let hasDefault = false;
+    for (const f of fields) {
+      const part = f.trim();
+      const eq = topLevelAssign(part);
+      const head = eq >= 0 ? part.slice(0, eq).trim() : part;
+      const def = eq >= 0 ? part.slice(eq + 1).trim() : '';
+      const hm = /^([A-Za-z_$][\w$]*)\s*(?::\s*([A-Za-z_$][\w$]*))?$/.exec(head);
+      if (!hm || !def) { if (!hm) { parsed.length = 0; break; } }
+      if (!hm) break;
+      if (def) hasDefault = true;
+      parsed.push({ key: hm[1], name: hm[2] ?? hm[1], def });
+    }
+    if (!repeatable || !hasDefault || !parsed.length) { scan = at + 1; continue; }
+    const indent = out.slice(0, at).match(/[ \t]*$/)?.[0] ?? '';
+    const semi = out[rhsEnd] === ';' ? ';' : '';
+    const end = rhsEnd + semi.length;
+    const lines = parsed.map((p) => (p.def
+      ? `${m[1]} ${p.name} = ${rhs}.${p.key} == null ? ${p.def} : ${rhs}.${p.key};`
+      : `${m[1]} ${p.name} = ${rhs}.${p.key};`));
+    // Every line carries its own `;`; the statement's original one was consumed.
+    out = out.slice(0, at) + lines.join('\n' + indent) + out.slice(end);
+    scan = 0;
+  }
+  return out;
+}
+
+/** Split a left value into its state base and the path from it. The state
+ *  accessors the exporters spell (`st.get('s')`, `app.v("s")`) become a base
+ *  with `key`; a bare name or a read call (`n`, `n()`) keeps `key` null - the
+ *  target decides whether that name is state. */
+export function parseWritePath(lhs: string): WritePath | null {
+  const t = lhs.trim();
+  const accessor = /^(st\s*\.\s*get\s*\(\s*(['"])([\w$]+)\2\s*\)|st\s*\[\s*(['"])([\w$]+)\4\s*\]|app\s*\.\s*[vV]\s*\(\s*(['"])([\w$]+)\6\s*\))/.exec(t);
+  if (accessor) {
+    const key = accessor[3] ?? accessor[5] ?? accessor[7];
+    const steps = parseWriteSteps(t.slice(accessor[0].length));
+    return steps ? { base: accessor[0], key, steps } : null;
+  }
+  const m = /^([A-Za-z_$][\w$]*)\s*(\(\s*\))?/.exec(t);
+  if (!m) return null;
+  const steps = parseWriteSteps(t.slice(m[0].length));
+  if (!steps) return null;
+  return { base: m[1] + (m[2] ? '()' : ''), key: null, steps };
+}
+
 
 /**
  * `x?.['k']` - the optional-chain INDEX. The member-read passes spell `x.k`

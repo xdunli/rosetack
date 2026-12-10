@@ -16,7 +16,7 @@
 import { scriptOf, splitScriptBlocks } from '../compiler/index.js';
 import { rewriteStateWrites, rewriteTemplateStateWrites, writableStateNames, derivedWrite } from '../compiler/state-writes.js';
 import { RoseError } from '../compiler/errors.js';
-import { rewriteStoreGets, rewriteStoreUpdates } from './state-ops.js';
+import { lowerDestructuringDefaults, lowerTernaryWrites, rewriteStoreGets, rewriteStoreUpdates } from './state-ops.js';
 import { resolveBraceBlocks, resolveCommentBlocks } from '../platform-blocks.js';
 
 export type AttrValue =
@@ -242,6 +242,12 @@ export function parseRose(source: string, file = '<template>', platform?: string
   if (writable.size) {
     const isWritable = (name: string): boolean => writable.has(name);
     rest = rewriteTemplateStateWrites(rest, isWritable);
+    // A statement-level ternary whose arms write has no conditional-expression
+    // spelling in Java/C# and none at all in Python: lower it to if/else first,
+    // so every target sees an ordinary statement pair. A destructuring default
+    // is a binding, not a write - lower it before the write pass can see it.
+    script = script === null ? null : lowerTernaryWrites(script);
+    script = script === null ? null : lowerDestructuringDefaults(script);
     script = script === null ? null : rewriteStateWrites(script, isWritable);
   }
   // Locale helpers the web runtime owns: a native target has no Intl, so the
