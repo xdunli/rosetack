@@ -818,10 +818,16 @@ rosetack export cpp     --webview --api https://api.example.com
 The WPF shell uses WebView2 over a virtual `https://app.rosetack.local` origin;
 the Python shell starts a loopback HTTP server and opens pywebview. Java follows
 the Python shape with a loopback `HttpServer` and a JavaFX WebView, and the site
-is served from the jar. C++ uses Qt WebEngine and compiles the site into the
-binary through `resources.qrc` under a secure `rosetack://app` origin. All four
-keep the SPA router's real origin semantics and accept `--route=/path` for a deep
-start.
+is served from the jar; its file inputs open a native picker and receive real
+`File` objects, its download links open a native Save dialog, including blob
+URLs, and `target="_blank"` / `window.open` go to the system browser. Both
+JavaFX and Qt bind F5 reload, Alt+Left/Right history, and Ctrl +/-/0 zoom, so the
+hybrid reads as a desktop app rather than a page in a frame. C++ uses Qt WebEngine
+and compiles the site into the binary through `resources.qrc` under a secure
+`rosetack://app` origin; the Qt page implements `chooseFiles` for real file
+inputs, `downloadRequested` for a native Save dialog, and a popup page that
+forwards `window.open` to the system browser. All four keep the SPA router's real
+origin semantics and accept `--route=/path` for a deep start.
 
 ## RoseUI display-list engine
 

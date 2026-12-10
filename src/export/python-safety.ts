@@ -759,9 +759,13 @@ export function pyCompileGate(dir: string, warnings: string[]): string[] {
   if (!fs.existsSync(dir)) return [];
   walk(dir);
   const py = pythonCommand();
-  const r = spawnSync(py[0], [...py.slice(1), '-m', 'py_compile', ...files], { encoding: 'utf8', timeout: 60000 });
+  const run = () => spawnSync(py[0], [...py.slice(1), '-m', 'py_compile', ...files], { encoding: 'utf8', timeout: 180000 });
+  let r = run();
+  // A loaded Windows host can miss the first deadline while the antivirus
+  // scans forty freshly written files; retry once, then report honestly.
+  if (r.status !== 0 && r.error) r = run();
   if (r.status !== 0) {
-    const msg = (r.stderr || '').trim().slice(0, 600);
+    const msg = ((r.stderr || '') + (r.error ? ` ${String(r.error)}` : '')).trim().slice(0, 600) || 'py_compile exited without a diagnostic';
     warnings.push(`python: py_compile gate failed: ${msg}`);
     throw new Error(`rosetack export python: generated modules do not compile.\n${msg}`);
   }

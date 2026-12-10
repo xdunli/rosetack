@@ -3146,10 +3146,18 @@ function renderWebviewMain(app: AppIdentity): string {
   return `#include <QApplication>
 #include <QBuffer>
 #include <QDesktopServices>
+#include <QDir>
 #include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QIcon>
 #include <QMimeDatabase>
+#include <QStandardPaths>
+#include <QShortcut>
+#include <QKeySequence>
 #include <QStringList>
 #include <QUrl>
+#include <QWebEngineDownloadRequest>
 #include <QWebEnginePage>
 #include <QWebEngineProfile>
 #include <QWebEngineSettings>
@@ -3192,6 +3200,25 @@ public:
     }
 };
 
+/** A <input type=file> filter from the accept tokens the page supplied. */
+static QString roseFileFilter(const QStringList& acceptedMimeTypes) {
+    QStringList patterns;
+    for (const QString& mime : acceptedMimeTypes) {
+        const QString token = mime.trimmed().toLower();
+        if (token.isEmpty()) continue;
+        if (token == "image/*") patterns << "*.png" << "*.jpg" << "*.jpeg" << "*.webp" << "*.gif" << "*.svg" << "*.avif";
+        else if (token == "video/*") patterns << "*.mp4" << "*.webm" << "*.mov";
+        else if (token == "audio/*") patterns << "*.mp3" << "*.wav" << "*.ogg" << "*.m4a";
+        else if (token == "text/*") patterns << "*.txt" << "*.md" << "*.csv" << "*.json" << "*.html" << "*.css" << "*.js";
+        else if (token.startsWith(".")) patterns << "*" + token;
+        else if (token.contains('/')) patterns << "*." + token.section('/', -1);
+        else patterns << token;
+    }
+    patterns.removeDuplicates();
+    if (patterns.isEmpty()) return "All files (*)";
+    return "Accepted files (" + patterns.join(' ') + ");;All files (*)";
+}
+
 /** Main-frame links outside the app open in the system browser; the app's own
  *  origin and history navigation stay in the WebEngine. */
 class RosePage : public QWebEnginePage {
@@ -3210,7 +3237,29 @@ protected:
         return false;
     }
 
-    QWebEnginePage* createWindow(WebWindowType) override { return nullptr; }
+    QStringList chooseFiles(FileSelectionMode mode, const QStringList&, const QStringList& acceptedMimeTypes) override {
+        const QString filter = roseFileFilter(acceptedMimeTypes);
+        if (mode == FileSelectionMode::UploadFolder) {
+            const QString dir = QFileDialog::getExistingDirectory(nullptr, "Choose folder");
+            return dir.isEmpty() ? QStringList() : QStringList{dir};
+        }
+        if (mode == FileSelectionMode::UploadMultiple) {
+            return QFileDialog::getOpenFileNames(nullptr, "Choose files", QString(), filter);
+        }
+        const QString file = QFileDialog::getOpenFileName(nullptr, "Choose file", QString(), filter);
+        return file.isEmpty() ? QStringList() : QStringList{file};
+    }
+
+    QWebEnginePage* createWindow(WebWindowType) override {
+        // target=_blank / window.open: the embedded view cannot host a second
+        // window, so the popup page's first URL goes to the system browser.
+        auto* popup = new QWebEnginePage(profile(), this);
+        QObject::connect(popup, &QWebEnginePage::urlChanged, popup, [popup](const QUrl& url) {
+            if (url.isValid()) QDesktopServices::openUrl(url);
+            popup->deleteLater();
+        });
+        return popup;
+    }
 };
 
 static QString jsString(const QString& value) {
@@ -3243,6 +3292,20 @@ int main(int argc, char* argv[]) {
 
     QWebEngineProfile* profile = QWebEngineProfile::defaultProfile();
     profile->installUrlSchemeHandler("rosetack", new RoseSchemeHandler(profile));
+    QObject::connect(profile, &QWebEngineProfile::downloadRequested, [](QWebEngineDownloadRequest* download) {
+        if (!download) return;
+        const QString suggested = download->downloadFileName();
+        const QString folder = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        const QString path = QFileDialog::getSaveFileName(nullptr, "Save download", QDir(folder).filePath(suggested));
+        if (path.isEmpty()) {
+            download->cancel();
+            return;
+        }
+        const QFileInfo info(path);
+        download->setDownloadDirectory(info.absolutePath());
+        download->setDownloadFileName(info.fileName());
+        download->accept();
+    });
     RosePage page(profile);
     page.settings()->setAttribute(QWebEngineSettings::JavascriptEnabled, true);
     page.settings()->setAttribute(QWebEngineSettings::LocalStorageEnabled, true);
@@ -3250,8 +3313,26 @@ int main(int argc, char* argv[]) {
     QWebEngineView view;
     view.setPage(&page);
     view.setWindowTitle(${JSON.stringify(app.name)});
+    view.setWindowIcon(QIcon(":/web/icon.png"));
     view.resize(1440, 900);
     view.setMinimumSize(1024, 640);
+    // Browser-parity keys, the same set the JavaFX shell offers.
+    auto* zoomIn = new QShortcut(QKeySequence(QKeySequence::ZoomIn), &view);
+    QObject::connect(zoomIn, &QShortcut::activated, [&view]() {
+        view.setZoomFactor(qBound(0.5, view.zoomFactor() + 0.1, 2.0));
+    });
+    auto* zoomOut = new QShortcut(QKeySequence(QKeySequence::ZoomOut), &view);
+    QObject::connect(zoomOut, &QShortcut::activated, [&view]() {
+        view.setZoomFactor(qBound(0.5, view.zoomFactor() - 0.1, 2.0));
+    });
+    auto* zoomReset = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_0), &view);
+    QObject::connect(zoomReset, &QShortcut::activated, [&view]() { view.setZoomFactor(1.0); });
+    auto* reload = new QShortcut(QKeySequence(QKeySequence::Refresh), &view);
+    QObject::connect(reload, &QShortcut::activated, [&view]() { view.reload(); });
+    auto* back = new QShortcut(QKeySequence(Qt::ALT | Qt::Key_Left), &view);
+    QObject::connect(back, &QShortcut::activated, [&view]() { view.history().back(); });
+    auto* forward = new QShortcut(QKeySequence(Qt::ALT | Qt::Key_Right), &view);
+    QObject::connect(forward, &QShortcut::activated, [&view]() { view.history().forward(); });
     QObject::connect(&view, &QWebEngineView::loadFinished, [&](bool ok) {
         if (ok && !route.isEmpty()) {
             page.runJavaScript("window.__rosetack && window.__rosetack.navigate(" + jsString(route) + ");");

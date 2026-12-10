@@ -31,7 +31,8 @@ const assert = (cond, msg) => {
   console.log(`ok - ${msg}`);
 };
 
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+const npmBin = process.env.ROSETACK_NPM || (process.platform === 'win32' ? 'npm.cmd' : 'npm');
+const npm = process.platform === 'win32' && /\s/.test(npmBin) ? `"${npmBin}"` : npmBin;
 const shell = process.platform === 'win32';
 
 console.log('packing...');

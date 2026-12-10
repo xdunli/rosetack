@@ -202,10 +202,12 @@ export async function emitJava(opts: EmitJavaOptions): Promise<{ pages: string[]
     await fs.promises.writeFile(path.join(srcRoot, 'RoseWebServer.java'), renderRoseWebServer(), 'utf8');
   }
   for (const comp of components) {
-    await fs.promises.writeFile(path.join(srcRoot, 'components', comp.cls + 'View.java'), renderComponent(comp, styles, warnings, sheets.get(comp.cls) ?? parseStylesheet(''), components), 'utf8');
+    const text = renderComponent(comp, styles, warnings, sheets.get(comp.cls) ?? parseStylesheet(''), components);
+    await fs.promises.writeFile(path.join(srcRoot, 'components', comp.cls + 'View.java'), finishJavaSource(text), 'utf8');
   }
   for (const page of pages) {
-    await fs.promises.writeFile(path.join(srcRoot, 'pages', page.cls + 'Page.java'), renderPage(page, components, styles, warnings, content, sheets.get(page.cls) ?? parseStylesheet('')), 'utf8');
+    const text = renderPage(page, components, styles, warnings, content, sheets.get(page.cls) ?? parseStylesheet(''));
+    await fs.promises.writeFile(path.join(srcRoot, 'pages', page.cls + 'Page.java'), finishJavaSource(text), 'utf8');
   }
   await fs.promises.writeFile(path.join(out, 'pom.xml'), renderPom(app, opts.webview === true), 'utf8');
   await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(app, opts.apiBase ?? '', pages.length, components.length, warnings, opts.webview === true), 'utf8');
@@ -848,6 +850,13 @@ function hexOf(v: string): string {
   return parsed ? parsed.slice(1) : '222222';
 }
 
+/** JS date spellings become the RoseTheme helpers every page imports. */
+function finishJavaSource(text: string): string {
+  return text
+    .replace(/\bDate\.UTC\(/g, 'RoseTheme.utc(')
+    .replace(/\bDate\.now\(/g, 'RoseTheme.now(');
+}
+
 function renderTheme(styles: Map<string, JavaStyle>): string {
   const rows = [...styles.entries()].map(([name, s]) => `        STYLES.put("${name}", new Style(${s.fontSize}, "${s.color}", ${s.background ? '"' + s.background + '"' : 'null'}, ${s.padding}, ${s.bold}, "${s.align}", "${s.fontName}", ${JSON.stringify(s.borderColor)}, ${s.borderWidth})${styleTail(s)});`).join('\n');
   return `package ${PKG};
@@ -1060,6 +1069,30 @@ ${rows || '        // no style rules'}
         if (value.length() < 6) return new Color(0x222222);
         if (value.length() >= 8) return new Color(Integer.parseInt(value.substring(0, 2), 16), Integer.parseInt(value.substring(2, 4), 16), Integer.parseInt(value.substring(4, 6), 16), Integer.parseInt(value.substring(6, 8), 16));
         return new Color(Integer.parseInt(value.substring(0, 6), 16));
+    }
+
+    /** The JS UTC date constructor: year, month 0-11, day, ... as epoch ms. */
+    public static long utc(int year, int month, int day) {
+        return utc(year, month, day, 0, 0, 0, 0);
+    }
+
+    public static long utc(int year, int month, int day, int hour, int minute) {
+        return utc(year, month, day, hour, minute, 0, 0);
+    }
+
+    public static long utc(int year, int month, int day, int hour, int minute, int second) {
+        return utc(year, month, day, hour, minute, second, 0);
+    }
+
+    public static long utc(int year, int month, int day, int hour, int minute, int second, int millis) {
+        int y = (year >= 0 && year <= 99) ? 1900 + year : year;
+        return java.time.LocalDateTime.of(y, month + 1, day, hour, minute, second, millis * 1_000_000)
+            .toInstant(java.time.ZoneOffset.UTC).toEpochMilli();
+    }
+
+    /** The JS clock: milliseconds since the epoch. */
+    public static long now() {
+        return System.currentTimeMillis();
     }
 
     /// A JS object literal: alternating keys and values, so the call site
@@ -3255,21 +3288,133 @@ function renderRoseWebApp(app: AppIdentity): string {
   return `package ${PKG};
 
 import javafx.application.Application;
+import javafx.application.HostServices;
 import javafx.application.Platform;
 import javafx.concurrent.Worker;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
+import javafx.scene.input.KeyCode;
 import javafx.scene.web.WebEngine;
 import javafx.scene.web.WebView;
+import javafx.stage.FileChooser;
 import javafx.stage.Stage;
+import netscape.javascript.JSObject;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.URLConnection;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 /** The JavaFX shell: one WebView over a loopback origin, so the site keeps
  *  history.pushState, localStorage and every relative URL exactly as the web
  *  build has them. */
 public final class RoseWebApp extends Application {
     private RoseWebServer server;
+
+    /** Download links and window.__rosetackDownload go through the native Save
+     *  dialog. Blob URLs are read in the page and handed over as base64. */
+    private static final String DOWNLOAD_BRIDGE = """
+(function () {
+  if (window.__rosetackDownloadReady) return;
+  window.__rosetackDownloadReady = true;
+  function host() { return window.__rosetackHostDownload; }
+  function send(url, name) {
+    var h = host();
+    if (!h) return false;
+    if (/^blob:/.test(url)) {
+      fetch(url).then(function (response) { return response.blob(); }).then(function (blob) {
+        var reader = new FileReader();
+        reader.onload = function () {
+          var text = String(reader.result);
+          var comma = text.indexOf(',');
+          if (comma >= 0) h.saveData(name || 'download', text.slice(comma + 1));
+        };
+        reader.readAsDataURL(blob);
+      });
+      return true;
+    }
+    h.save(url, name || '');
+    return true;
+  }
+  document.addEventListener('click', function (event) {
+    var node = event.target;
+    var link = node && node.closest ? node.closest('a[download]') : null;
+    if (!link || !host()) return;
+    if (send(link.href, link.getAttribute('download') || '')) event.preventDefault();
+  }, true);
+  window.__rosetackDownload = send;
+})();
+""";
+
+    /** A real file input in JavaFX WebView has no picker of its own. The
+     *  delegated click opens the native chooser, reads the picked files and
+     *  hands the page real File objects through a DataTransfer. */
+    private static final String PICK_BRIDGE = """
+(function () {
+  if (window.__rosetackPickReady) return;
+  window.__rosetackPickReady = true;
+  function host() { return window.__rosetackHostPick; }
+  function bytes(base64) {
+    var binary = atob(base64);
+    var out = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+  document.addEventListener('click', function (event) {
+    var node = event.target;
+    var input = node && node.closest ? node.closest('input[type=file]') : null;
+    if (!input || !host()) return;
+    event.preventDefault();
+    try {
+      var picked = JSON.parse(host().pick(input.getAttribute('accept') || '', !!input.multiple));
+      if (!picked || !picked.length) return;
+      var transfer = new DataTransfer();
+      for (var i = 0; i < picked.length; i++) {
+        var item = picked[i];
+        transfer.items.add(new File([bytes(item.data)], item.name, { type: item.type || 'application/octet-stream' }));
+      }
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (ignored) {}
+  }, true);
+})();
+""";
+
+    /** target=_blank and window.open go to the system browser, never a dead
+     *  popup the embedded WebKit cannot show. */
+    private static final String OPEN_BRIDGE = """
+(function () {
+  if (window.__rosetackOpenReady) return;
+  window.__rosetackOpenReady = true;
+  function host() { return window.__rosetackHostOpen; }
+  function open(url) {
+    try { var h = host(); if (h && url) h.open(String(url)); } catch (ignored) {}
+  }
+  window.__rosetackOpen = open;
+  document.addEventListener('click', function (event) {
+    var node = event.target;
+    while (node && node.tagName !== 'A') node = node.parentNode;
+    if (!node) return;
+    if ((node.getAttribute('target') || '').toLowerCase() !== '_blank') return;
+    event.preventDefault();
+    open(node.href);
+  }, true);
+  var original = window.open;
+  window.open = function (url) {
+    if (url) { open(url); return null; }
+    return original.apply(window, arguments);
+  };
+})();
+""";
 
     @Override
     public void start(Stage stage) {
@@ -3297,6 +3442,9 @@ public final class RoseWebApp extends Application {
         WebEngine engine = view.getEngine();
         engine.setJavaScriptEnabled(true);
         final String home = server.baseUrl();
+        final HostDownload downloads = new HostDownload(stage);
+        final HostPick picks = new HostPick(stage);
+        final HostOpen opens = new HostOpen(getHostServices());
         final String[] lastInternal = { home };
 
         // A main-frame navigation away from the app's origin belongs to the
@@ -3315,6 +3463,22 @@ public final class RoseWebApp extends Application {
         });
         engine.setCreatePopupHandler(features -> null);
 
+        // Every document gets the Java bridge and the delegated download
+        // listener; SPA navigations keep the same window object.
+        engine.getLoadWorker().stateProperty().addListener((obs, oldState, newState) -> {
+            if (newState != Worker.State.SUCCEEDED) return;
+            try {
+                JSObject window = (JSObject) engine.executeScript("window");
+                window.setMember("__rosetackHostDownload", downloads);
+                window.setMember("__rosetackHostPick", picks);
+                window.setMember("__rosetackHostOpen", opens);
+                engine.executeScript(DOWNLOAD_BRIDGE);
+                engine.executeScript(PICK_BRIDGE);
+                engine.executeScript(OPEN_BRIDGE);
+            } catch (RuntimeException ignored) {
+            }
+        });
+
         final String deepRoute = route;
         final boolean[] applied = { false };
         engine.getLoadWorker().stateProperty().addListener((obs, oldState, newState) -> {
@@ -3325,10 +3489,31 @@ public final class RoseWebApp extends Application {
         });
 
         stage.setTitle(${JSON.stringify(app.name)});
+        java.io.InputStream icon = RoseWebApp.class.getResourceAsStream("/web/icon.png");
+        if (icon != null) stage.getIcons().add(new javafx.scene.image.Image(icon));
         Scene scene = new Scene(view, 1440, 900);
         stage.setScene(scene);
         stage.setMinWidth(1024);
         stage.setMinHeight(640);
+        // Browser-parity keys: reload, history, zoom - the shortcuts a user
+        // reaches for before believing the shell is a real desktop app.
+        scene.setOnKeyPressed(event -> {
+            if (event.getCode() == KeyCode.F5) {
+                engine.reload();
+            } else if (event.isAltDown() && event.getCode() == KeyCode.LEFT) {
+                if (engine.getHistory().getCurrentIndex() > 0) engine.getHistory().go(-1);
+            } else if (event.isAltDown() && event.getCode() == KeyCode.RIGHT) {
+                if (engine.getHistory().getCurrentIndex() < engine.getHistory().getEntries().size() - 1) {
+                    engine.getHistory().go(1);
+                }
+            } else if (event.isControlDown() && (event.getCode() == KeyCode.EQUALS || event.getCode() == KeyCode.PLUS)) {
+                view.setZoom(Math.min(2.0, view.getZoom() + 0.1));
+            } else if (event.isControlDown() && event.getCode() == KeyCode.MINUS) {
+                view.setZoom(Math.max(0.5, view.getZoom() - 0.1));
+            } else if (event.isControlDown() && event.getCode() == KeyCode.DIGIT0) {
+                view.setZoom(1.0);
+            }
+        });
         stage.show();
         engine.load(home);
     }
@@ -3348,6 +3533,203 @@ public final class RoseWebApp extends Application {
             }
         }
         return out.append('"').toString();
+    }
+
+    /** The native half of the file-input contract. It returns a JSON array of
+     *  name/type/base64 so the page can build real File objects. */
+    public static final class HostPick {
+        private final Stage stage;
+
+        public HostPick(Stage stage) {
+            this.stage = stage;
+        }
+
+        public String pick(String accept, boolean multiple) {
+            FileChooser chooser = new FileChooser();
+            chooser.setTitle(multiple ? "Choose files" : "Choose file");
+            List<String> extensions = extensions(accept);
+            if (!extensions.isEmpty()) {
+                chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("Accepted files", extensions));
+            }
+            chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("All files", "*.*"));
+            List<java.io.File> files;
+            if (multiple) {
+                files = chooser.showOpenMultipleDialog(stage);
+            } else {
+                java.io.File one = chooser.showOpenDialog(stage);
+                files = one == null ? null : List.of(one);
+            }
+            if (files == null || files.isEmpty()) return "[]";
+            StringBuilder json = new StringBuilder("[");
+            for (int i = 0; i < files.size(); i++) {
+                java.io.File file = files.get(i);
+                try {
+                    String type = Files.probeContentType(file.toPath());
+                    if (type == null) type = "application/octet-stream";
+                    byte[] data = Files.readAllBytes(file.toPath());
+                    if (i > 0) json.append(',');
+                    json.append('{')
+                        .append('"').append("name").append('"').append(':')
+                        .append('"').append(jsonEscape(file.getName())).append('"').append(',')
+                        .append('"').append("type").append('"').append(':')
+                        .append('"').append(jsonEscape(type)).append('"').append(',')
+                        .append('"').append("data").append('"').append(':')
+                        .append('"').append(Base64.getEncoder().encodeToString(data)).append('"')
+                        .append('}');
+                } catch (IOException error) {
+                    fail(error);
+                    return "[]";
+                }
+            }
+            return json.append(']').toString();
+        }
+
+        private static List<String> extensions(String accept) {
+            List<String> out = new ArrayList<>();
+            for (String raw : (accept == null ? "" : accept).split(",")) {
+                String token = raw.trim().toLowerCase();
+                if (token.isEmpty()) continue;
+                if (token.equals("image/*")) {
+                    out.add("*.png"); out.add("*.jpg"); out.add("*.jpeg"); out.add("*.webp");
+                    out.add("*.gif"); out.add("*.svg"); out.add("*.avif");
+                } else if (token.equals("video/*")) {
+                    out.add("*.mp4"); out.add("*.webm"); out.add("*.mov");
+                } else if (token.equals("audio/*")) {
+                    out.add("*.mp3"); out.add("*.wav"); out.add("*.ogg"); out.add("*.m4a");
+                } else if (token.startsWith(".")) {
+                    out.add("*" + token);
+                } else if (token.contains("/")) {
+                    out.add("*." + token.substring(token.indexOf('/') + 1));
+                }
+            }
+            return out;
+        }
+
+        private static String jsonEscape(String value) {
+            StringBuilder out = new StringBuilder();
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c == '\\\\' || c == '"') out.append('\\\\').append(c);
+                else if (c == '\\n') out.append("\\\\n");
+                else if (c == '\\r') out.append("\\\\r");
+                else if (c == '\\t') out.append("\\\\t");
+                else out.append(c);
+            }
+            return out.toString();
+        }
+
+        private void fail(Throwable error) {
+            Alert alert = new Alert(Alert.AlertType.ERROR);
+            alert.setTitle("Choose file");
+            alert.setHeaderText("The selected file could not be read");
+            alert.setContentText(error.getMessage() == null ? error.toString() : error.getMessage());
+            alert.showAndWait();
+        }
+    }
+
+    /** Links that ask for a new window open in the system browser. */
+    public static final class HostOpen {
+        private final HostServices host;
+
+        public HostOpen(HostServices host) {
+            this.host = host;
+        }
+
+        public void open(String url) {
+            String target = url == null ? "" : url.trim();
+            if (target.startsWith("http://") || target.startsWith("https://")
+                    || target.startsWith("mailto:") || target.startsWith("tel:")) {
+                host.showDocument(target);
+            }
+        }
+    }
+
+    /** The native half of the download contract exposed to the page. */
+    public static final class HostDownload {
+        private final Stage stage;
+
+        public HostDownload(Stage stage) {
+            this.stage = stage;
+        }
+
+        public void save(String url, String name) {
+            final String source = url == null ? "" : url;
+            CompletableFuture.supplyAsync(() -> {
+                try {
+                    return read(source);
+                } catch (Exception error) {
+                    throw new CompletionException(error);
+                }
+            }).thenAccept(data -> Platform.runLater(() -> write(name, data)))
+              .exceptionally(error -> {
+                  Platform.runLater(() -> fail(error));
+                  return null;
+              });
+        }
+
+        public void saveData(String name, String base64) {
+            try {
+                write(name, Base64.getDecoder().decode(base64));
+            } catch (RuntimeException error) {
+                fail(error);
+            }
+        }
+
+        private static byte[] read(String url) throws Exception {
+            if (url.startsWith("data:")) {
+                int comma = url.indexOf(',');
+                if (comma < 0) throw new IllegalArgumentException("malformed data URL");
+                String meta = url.substring(5, comma);
+                String payload = url.substring(comma + 1);
+                if (meta.contains(";base64")) return Base64.getDecoder().decode(payload);
+                return URLDecoder.decode(payload, StandardCharsets.UTF_8).getBytes(StandardCharsets.UTF_8);
+            }
+            if (url.startsWith("file:")) return Files.readAllBytes(Path.of(URI.create(url)));
+            URLConnection connection = URI.create(url).toURL().openConnection();
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(30000);
+            try (InputStream input = connection.getInputStream()) {
+                return input.readAllBytes();
+            }
+        }
+
+        private void write(String name, byte[] data) {
+            FileChooser chooser = new FileChooser();
+            chooser.setInitialFileName(safeName(name));
+            java.io.File file = chooser.showSaveDialog(stage);
+            if (file == null) return;
+            try {
+                Files.write(file.toPath(), data);
+            } catch (IOException error) {
+                fail(error);
+            }
+        }
+
+        private static String safeName(String name) {
+            String value = name == null ? "" : name;
+            int query = value.indexOf('?');
+            if (query >= 0) value = value.substring(0, query);
+            StringBuilder safe = new StringBuilder();
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c == '\\\\' || c == '/' || c == ':' || c == '*' || c == '?'
+                        || c == '"' || c == '<' || c == '>' || c == '|') {
+                    safe.append('_');
+                } else {
+                    safe.append(c);
+                }
+            }
+            String cleaned = safe.toString().trim();
+            return cleaned.isEmpty() ? "download" : cleaned;
+        }
+
+        private void fail(Throwable error) {
+            Alert alert = new Alert(Alert.AlertType.ERROR);
+            alert.setTitle("Download");
+            alert.setHeaderText("The download could not be saved");
+            alert.setContentText(error.getMessage() == null ? error.toString() : error.getMessage());
+            alert.showAndWait();
+        }
     }
 
     @Override

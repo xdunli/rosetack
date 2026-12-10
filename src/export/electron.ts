@@ -1355,6 +1355,17 @@ function createWindow(port) {
   return window;
 }
 
+/** Every download gets a Save dialog in the user's Downloads folder - the
+ *  Chromium default would otherwise drop it silently. */
+function installDownloadDialog() {
+  session.defaultSession.on('will-download', (_event, item) => {
+    item.setSaveDialogOptions({
+      title: 'Save download',
+      defaultPath: path.join(app.getPath('downloads'), item.getFilename()),
+    });
+  });
+}
+
 function openWindow(port) {
   currentPort = port;
   createWindow(port);
@@ -1376,6 +1387,7 @@ if (process.platform === 'darwin') {
   try { require('node:os').execSync(\`defaults write \${app.getBundleId ?? app.getName()} UIDesignRequiresCompatibility -bool NO\`); } catch (_e) { /* best effort */ }
 }
 ` : ''}app.whenReady().then(async () => {
+  installDownloadDialog();
   // No prerendered document? Run the framework's own server (styles, bundle,
   // actions all live there) instead of rendering a bare body fragment.
   const prodPort = await startProdServer();

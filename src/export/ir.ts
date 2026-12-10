@@ -300,6 +300,22 @@ function rewriteLocaleHelpers(src: string): string {
       i = stop;
       continue;
     }
+    if (ch === 'D' && src.startsWith('Date.UTC', i) && !/[\w$]/.test(src[i - 1] ?? '')) {
+      const m = /^Date\.UTC\s*\(/.exec(src.slice(i));
+      if (m) {
+        const open = i + m[0].length - 1;
+        const close = matchingParen(src, open);
+        if (close > open) {
+          const args = splitCallArgs(src.slice(open + 1, close));
+          const nums = args.map((arg) => (/^-?\d+(?:\.\d+)?$/.test(arg.trim()) ? Number(arg.trim()) : null));
+          if (nums.length >= 2 && nums.every((n) => n !== null && Number.isFinite(n))) {
+            out += String(utcMillis(nums as number[]));
+            i = close + 1;
+            continue;
+          }
+        }
+      }
+    }
     if (ch === '$') {
       const m = /^\$(num|date|rel)\s*\(/.exec(src.slice(i));
       if (m) {
@@ -387,7 +403,7 @@ function splitCallArgs(src: string): string[] {
 }
 
 function formatLocaleCall(kind: string, args: string[]): string {
-  const first = (args[0] ?? '').trim();
+  const first = foldDateUtcExpr((args[0] ?? '').trim());
   if (!first) return kind === 'num' ? '0' : "''";
   if (kind === 'num') {
     const literal = stringLiteralValue(first);
@@ -408,9 +424,63 @@ function formatLocaleCall(kind: string, args: string[]): string {
     }
     return first;
   }
-  // $rel: a relative phrase depends on "now", which an export cannot freeze.
-  // Keep the instant (the same value the web helper receives), never the call.
+  // $rel: a relative phrase needs "now". Both instants are constant in the
+  // common case, so bake the phrase the web helper would print instead of
+  // leaving a raw epoch no native label can read. A dynamic argument still
+  // keeps the instant, never the call.
+  const then = instantValue(first);
+  const reference = args[1] ? instantValue(foldDateUtcExpr(args[1].trim())) : Date.now();
+  if (then !== null && reference !== null) return JSON.stringify(relativePhrase(then, reference));
   return first;
+}
+
+/** A numeric literal or an ISO string as epoch milliseconds, else null. */
+function instantValue(src: string): number | null {
+  if (/^-?\d+(?:\.\d+)?$/.test(src)) return Number(src);
+  const literal = stringLiteralValue(src);
+  if (literal !== null) {
+    const parsed = Date.parse(literal);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return null;
+}
+
+/** English relative phrase, the shape the web `$rel` helper prints. */
+function relativePhrase(then: number, now: number): string {
+  const units: Array<[Intl.RelativeTimeFormatUnit, number]> = [
+    ['year', 31_536_000_000],
+    ['month', 2_592_000_000],
+    ['week', 604_800_000],
+    ['day', 86_400_000],
+    ['hour', 3_600_000],
+    ['minute', 60_000],
+    ['second', 1_000],
+  ];
+  const diff = then - now;
+  let value = 0;
+  let unit: Intl.RelativeTimeFormatUnit = 'second';
+  for (const [name, size] of units) {
+    unit = name;
+    value = Math.round(diff / size);
+    if (Math.abs(diff) >= size || name === 'second') break;
+  }
+  if (Math.abs(diff) < 1_000) value = 0;
+  return new Intl.RelativeTimeFormat('en', { numeric: 'auto' }).format(value, unit);
+}
+
+/** A constant `Date.UTC(...)` is a number the export can freeze. */
+function foldDateUtcExpr(src: string): string {
+  const m = /^Date\.UTC\s*\(([\s\S]*)\)$/.exec(src);
+  if (!m) return src;
+  const args = splitCallArgs(m[1]);
+  const nums = args.map((arg) => (/^-?\d+(?:\.\d+)?$/.test(arg.trim()) ? Number(arg.trim()) : null));
+  if (nums.length < 2 || !nums.every((n) => n !== null && Number.isFinite(n))) return src;
+  return String(utcMillis(nums as number[]));
+}
+
+/** `Date.UTC(...)` with a dynamic arity, typed as a plain rest call. */
+function utcMillis(args: number[]): number {
+  return (Date.UTC as (...parts: number[]) => number)(...args);
 }
 
 function stringLiteralValue(src: string): string | null {

@@ -679,6 +679,25 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
       mkdirSync(outDir, { recursive: true });
       const jc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-d', outDir, ...files], { encoding: 'utf8', timeout: 300_000 });
       assert(jc.status === 0, `java: the exported Swing tree compiles with javac (${files.length} files)${jc.status === 0 ? '' : ': ' + (jc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+
+      // The hybrid tree is a different program (JavaFX + the loopback
+      // server). Compile it when a JavaFX SDK is named, so the bridge code
+      // cannot rot behind a string assertion.
+      const javafx = process.env.ROSETACK_JAVAFX;
+      if (!javafx) skippedGates.push('java webview (set ROSETACK_JAVAFX to a JavaFX SDK)');
+      else {
+        const jw = await exportProject('java', example, { apiBase: 'x', webview: true, outRoot: join(scratch, 'java-webview-compile') });
+        const jwFiles = walk(join(jw.outDir, 'src')).filter((f) => f.endsWith('.java'));
+        const jwOut = join(scratch, 'java-webview-classes');
+        mkdirSync(jwOut, { recursive: true });
+        const jwc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', [
+          '--module-path', join(javafx, 'lib'),
+          '--add-modules', 'javafx.controls,javafx.web',
+          '-encoding', 'UTF-8',
+          '-d', jwOut, ...jwFiles,
+        ], { encoding: 'utf8', timeout: 300_000 });
+        assert(jwc.status === 0, `java --webview: the exported JavaFX tree compiles (${jwFiles.length} files)${jwc.status === 0 ? '' : ': ' + (jwc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+      }
     }
   }
   // the exported Flutter tree must actually ANALYZE clean. Same rule as
@@ -1894,6 +1913,7 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
     assert(ePreload.includes("capability === 'make-phone-call'") && ePreload.includes("invoke('rosetack:openExternal'"), 'electron: the preload dials through the openExternal IPC');
     const eMain = readFileSync(join(e.outDir, 'main.cjs'), 'utf8');
     assert(eMain.includes('if (dial) ipcMain.handle') && eMain.includes('shell.openExternal'), 'electron: main.cjs registers the openExternal handler when a page dials');
+    assert(eMain.includes("on('will-download'") && eMain.includes('setSaveDialogOptions') && eMain.includes("app.getPath('downloads')"), 'electron: downloads open a native Save dialog in Downloads');
     const wl2 = await exportProject('wails', svProj, { apiBase: 'x', outRoot: join(scratch, 'scanvibe-wails') });
     const wBridge = readFileSync(join(wl2.outDir, 'frontend', 'dist', 'rosetack-shell.js'), 'utf8');
     assert(wBridge.includes("capability === 'make-phone-call'") && wBridge.includes('BrowserOpenURL'), 'wails: the bridge dials through the shell runtime');
@@ -3709,6 +3729,9 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   assert(jIndex.includes('state.putIfAbsent("count", 0)') && jIndex.includes('state.putIfAbsent("items", List.of('), 'state is seeded once (a re-render keeps what a handler changed)');
   assert(jIndex.includes('private static Object increment(RoseApp app)') && jIndex.includes('app.set("count", RoseTheme.integer(app.v("count")) + 1)'), 'a handler mutates the typed state');
   assert(jIndex.includes('RoseTheme.label(') && jIndex.includes('RoseTheme.button(') && jIndex.includes('RoseTheme.link('), 'text/button/link map to Swing components');
+  assert(jread(`${japp}/pages/ParamLangAboutPage.java`).includes('"2020-01-02"'), 'java: a constant Date.UTC folds to its UTC day');
+  assert(jread(`${japp}/pages/ParamLangAboutPage.java`).includes('"3 days ago"'), 'java: $rel bakes a readable phrase, not a raw epoch');
+  assert(jread(`${japp}/RoseTheme.java`).includes('public static long utc('), 'java: a dynamic Date.UTC has the kit epoch helper');
   assert(jIndex.includes('for (Object itemObj : RoseTheme.list(app.v("items")))'), 'each becomes a for-each over the state list');
   assert(jIndex.includes('RoseTheme.card('), 'a CSS class becomes a styled panel');
   const jApp = jread(`${japp}/RoseApp.java`);
@@ -3727,6 +3750,7 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   assert(jread(`${japp}/pages/MediaprobePage.java`).includes('RoseTheme.apply(bar, "bar__Mediaprobe")'), 'the .bar class styles the Swing progress bar');
   assert(jread(`${japp}/pages/MediaprobePage.java`).includes('[video: /media/demo.mp4]') && jread(`${japp}/pages/MediaprobePage.java`).includes('[audio: /media/demo.mp3]'), 'video/audio carry their source URL as a placeholder');
   const jFiles = walk(join(jdir, 'src')).filter((f) => f.endsWith('.java'));
+  assert(jFiles.every((f) => !/\bDate\.UTC\(/.test(readFileSync(f, 'utf8'))), 'java: no untranslated Date.UTC survives');
   const jBad = jFiles.filter((f) => !balancedJava(readFileSync(f, 'utf8')));
   assert(jFiles.length >= 30 && jBad.length === 0, `every emitted .java file is balanced (${jFiles.length} files)`);
   // javac cannot run here, so the tree is checked as far as its shape goes:
@@ -3794,6 +3818,13 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   const jwApp = jwread(`${japp}/RoseWebApp.java`);
   assert(jwApp.includes('new WebView()') && jwApp.includes('engine.load(home)') && jwApp.includes('Worker.State.SUCCEEDED'), 'java --webview: a JavaFX WebView opens the loopback site');
   assert(jwApp.includes('--route=') && jwApp.includes('ROSETACK_ROUTE') && jwApp.includes('window.__rosetack'), 'java --webview: a deep route moves the web router');
+  assert(jwApp.includes('HostDownload') && jwApp.includes('__rosetackHostDownload') && jwApp.includes('FileChooser'), 'java --webview: download links reach a native Save dialog');
+  assert(jwApp.includes('a[download]') && jwApp.includes('blob:') && jwApp.includes('saveData'), 'java --webview: anchor downloads and blob URLs are bridged');
+  assert(jwApp.includes('HostPick') && jwApp.includes('__rosetackHostPick') && jwApp.includes('DataTransfer'), 'java --webview: file inputs receive native File objects');
+  assert(jwApp.includes('HostOpen') && jwApp.includes('__rosetackHostOpen') && jwApp.includes('target') && jwApp.includes('window.open'), 'java --webview: target=_blank and window.open reach the system browser');
+  assert(jwApp.includes('setOnKeyPressed') && jwApp.includes('KeyCode.F5') && jwApp.includes('setZoom') && jwApp.includes('getHistory'), 'java --webview: reload, history and zoom keep desktop keyboard parity');
+  assert(jwApp.includes('/web/icon.png') && jwApp.includes('stage.getIcons()'), 'java --webview: the app icon reaches the window title bar');
+  assert(jwApp.includes('FileChooser.ExtensionFilter') && jwApp.includes('showOpenMultipleDialog'), 'java --webview: the picker honours accept and multiple');
   const jwServer = jwread(`${japp}/RoseWebServer.java`);
   assert(jwServer.includes('HttpServer.create') && jwServer.includes('127.0.0.1') && jwServer.includes('getResourceAsStream'), 'java --webview: RoseWebServer serves the jar resources over loopback');
   assert(jwServer.includes('index.html') && jwServer.includes('/api/'), 'java --webview: extensionless SPA routes resolve and /api stays a 404');
@@ -3928,6 +3959,7 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   const cqrc = cwread('resources.qrc');
   assert(cqrc.includes('<file>web/index.html</file>') && cqrc.includes('<file>web/about/index.html</file>'), 'cpp --webview: resources.qrc embeds the documents');
   assert((cqrc.match(/<file>/g) ?? []).length > 40, 'cpp --webview: the whole site tree is in the resource index');
+  assert(cqrc.includes('<file>web/icon.png</file>'), 'cpp --webview: the site icon is compiled into the resource index');
   const cwCmake = cwread('CMakeLists.txt');
   assert(cwCmake.includes('WebEngineWidgets') && cwCmake.includes('resources.qrc') && cwCmake.includes('src/webview_main.cpp'), 'cpp --webview: CMake builds the Chromium shell and its resources');
   assert(!cwCmake.includes('src/pages/IndexPage.cpp'), 'cpp --webview: the hybrid build does not compile the widget tree');
@@ -3935,6 +3967,11 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   assert(cwMain.includes('QWebEngineUrlSchemeHandler') && cwMain.includes('registerScheme') && cwMain.includes('rosetack://app/index.html'), 'cpp --webview: a secure rosetack:// origin hosts the site');
   assert(cwMain.includes('LocalStorageEnabled') && cwMain.includes('index.html') && cwMain.includes('/api/'), 'cpp --webview: storage, SPA fallback and an /api 404 are wired');
   assert(cwMain.includes('--route=') && cwMain.includes('ROSETACK_ROUTE') && cwMain.includes('window.__rosetack'), 'cpp --webview: a deep route moves the web router');
+  assert(cwMain.includes('chooseFiles') && cwMain.includes('QFileDialog::getOpenFileName') && cwMain.includes('Accepted files'), 'cpp --webview: a file input opens the native picker with its accept filter');
+  assert(cwMain.includes('downloadRequested') && cwMain.includes('QWebEngineDownloadRequest') && cwMain.includes('getSaveFileName'), 'cpp --webview: downloads reach a native Save dialog');
+  assert(cwMain.includes('createWindow') && cwMain.includes('QDesktopServices::openUrl(url)'), 'cpp --webview: target=_blank goes to the system browser');
+  assert(cwMain.includes('QShortcut') && cwMain.includes('setZoomFactor') && cwMain.includes('QKeySequence::Refresh'), 'cpp --webview: reload, history and zoom keep desktop keyboard parity');
+  assert(cwMain.includes('setWindowIcon') && cwMain.includes(':/web/icon.png'), 'cpp --webview: the app icon reaches the window title bar');
   assert(cwread('README.md').includes('Qt 6 WebEngine'), 'cpp --webview: the README explains the Chromium shell');
 
   // 13a. the what a page RUNS, not what it looks like. The example's deftest page carries a
