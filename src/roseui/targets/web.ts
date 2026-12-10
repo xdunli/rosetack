@@ -305,6 +305,27 @@ function paint() {
   ctx.restore();
 }
 
+/** Whether the engine still has a live animation. The facade exposes this as a
+ *  method (shells bridge by name), so accept both shapes. */
+function engineAnimating() {
+  if (!roseui) return false;
+  return typeof roseui.animating === 'function' ? roseui.animating() : roseui.animating === true;
+}
+
+/** One animated frame at the engine clock, painted without re-laying out at a
+ *  guessed width. The loop stops as soon as no animation is live, so an idle
+ *  page returns to the cached frame path (one comparison per call). */
+function animateFrame(now) {
+  if (!(roseui && typeof roseui.frameAt === 'function')) return;
+  const bytes = roseui.frameAt(now);
+  if (bytes && bytes.length) {
+    frame = decodeFrame(bytes);
+    paint();
+    placeFocusedField();
+  }
+  if (engineAnimating()) requestAnimationFrame(animateFrame);
+}
+
 function resize(width, height) {
   dpr = Math.max(1, window.devicePixelRatio || 1);
   cssW = Math.max(1, typeof width === 'number' && width > 0 ? width : window.innerWidth);
@@ -324,6 +345,7 @@ function resize(width, height) {
       scaleY = scaleX;
       paint();
       placeFocusedField();
+      if (engineAnimating()) requestAnimationFrame(animateFrame);
       return;
     }
   }
@@ -808,6 +830,23 @@ async function boot() {
     (roseui && typeof roseui.relayout === 'function' ? ' live-relayout' : ' scaled');
   window.roseFrame = function () { return frame; };
   window.roseRepaint = paint;
+  // Animate a scene property: queue it in the engine and start the frame
+  // loop. Nothing is added to the frame protocol; each tick is a full frame.
+  window.roseAnimate = function (spec) {
+    if (!(roseui && typeof roseui.animate === 'function')) return null;
+    const handle = roseui.animate(spec);
+    requestAnimationFrame(animateFrame);
+    return handle;
+  };
+  // Stop one animation (or all with no id): the engine restores the authored
+  // values and the loop ends by itself on the next tick.
+  window.roseAnimateStop = function (id) {
+    if (roseui && typeof roseui.cancelAnimation === 'function') {
+      roseui.cancelAnimation(id == null ? null : id);
+      requestAnimationFrame(animateFrame);
+    }
+    return engineAnimating();
+  };
 }
 
 boot().catch(function (error) {

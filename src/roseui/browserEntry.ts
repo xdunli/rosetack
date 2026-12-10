@@ -78,6 +78,12 @@ export function init(options: {
     nodeRect: (action: string) => engine.nodeRect(action),
     hitTest: (x: number, y: number) => engine.hitTest(x, y),
     setTheme: (theme: never): void => engine.setTheme(theme),
+    animate: (spec: never) => engine.animate(spec),
+    cancelAnimation: (id?: string | null): void => engine.cancelAnimation(id),
+    frameAt: (time?: number): Uint8Array => engine.frameAt(time),
+    // Methods, not getters: the shell bridges these by name across the page.
+    animationTime: (): number => engine.animationTime,
+    animating: (): boolean => engine.animating,
     get frameBytes() { return engine.frameBytes; },
     get frameWidth() { return engine.frameWidth; },
     get frameHeight() { return engine.frameHeight; },

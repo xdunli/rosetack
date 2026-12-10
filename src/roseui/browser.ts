@@ -23,6 +23,8 @@ import type {
 import { buildScene } from './scene.js';
 import { layoutScene } from './layout.js';
 import { paintScene } from './paint.js';
+import { RoseTimeline } from './animation.js';
+import type { RoseAnimationSpec } from './animation.js';
 import { encodeDisplayList } from './wire.js';
 import { measureText as hostMeasureText } from './host.js';
 import { roseTheme } from './theme.js';
@@ -40,6 +42,8 @@ export interface RoseSerializedWidget {
 export type RoseSerializedTheme = Readonly<Record<string, unknown>>;
 
 export interface RoseBrowserEngineOptions {
+  /** Engine clock in milliseconds; defaults to `performance.now`. */
+  readonly now?: () => number;
   /** Serialized widget tree. Defaults to `globalThis.ROSE_SCENE`. */
   readonly tree?: RoseSerializedWidget | string;
   /**
@@ -136,6 +140,17 @@ export interface RoseBrowserEngine {
   readonly nodeCount: number;
   /** Swap the theme and rebuild the scene (the next relayout uses it). */
   setTheme(theme: RoseSerializedTheme | string): void;
+  /** Queue a scene-property animation (opacity, translation, radius, color
+   *  alpha). Engine state only: the wire stays a per-frame snapshot. */
+  animate(spec: RoseAnimationSpec): { readonly id: string; cancel(): void };
+  /** Cancel one animation id, or all of them. */
+  cancelAnimation(id?: string | null): void;
+  /** Engine clock, in milliseconds. */
+  readonly animationTime: number;
+  /** True while an animation runs or waits for its delay. */
+  readonly animating: boolean;
+  /** Advance to `time` (injected clock when omitted) and encode that frame. */
+  frameAt(time?: number): Uint8Array;
 }
 
 /* ------------------------------------------------------------------ helpers */
@@ -402,6 +417,10 @@ class BrowserEngine implements RoseBrowserEngine {
   private encodedHeight = Number.NaN;
   private encodedScrollY = Number.NaN;
   private encodedRevision = -1;
+  /** Viewport of the last relayout request, even when its frame was idle. */
+  private viewWidth = 0;
+  private viewHeight = 0;
+  private timeline: RoseTimeline | null = null;
 
   constructor(opts: RoseBrowserEngineOptions = {}) {
     this.opts = opts;
@@ -437,6 +456,7 @@ class BrowserEngine implements RoseBrowserEngine {
     this.tree = rehydrateWidget(asTree(treeInput));
     this.theme = normalizeTheme(themeInput as RoseSerializedTheme | string);
     this.scene = buildScene(this.tree, this.theme);
+    this.timeline = new RoseTimeline(this.scene, this.opts.now);
     this.measure = this.resolveMeasure(this.theme);
     this.bytes = 0;
     this.width = 0;
@@ -463,6 +483,7 @@ class BrowserEngine implements RoseBrowserEngine {
     this.measure = this.resolveMeasure(this.theme);
     if (this.tree) {
       this.scene = buildScene(this.tree, this.theme);
+      this.timeline = new RoseTimeline(this.scene, this.opts.now);
       this.bytes = 0;
       this.width = 0;
       this.height = 0;
@@ -486,6 +507,7 @@ class BrowserEngine implements RoseBrowserEngine {
       this.tree = chosen.tree;
       this.activeMinWidth = chosen.minWidth;
       this.scene = buildScene(this.tree!, this.theme!);
+      this.timeline = new RoseTimeline(this.scene, this.opts.now);
       this.measure = this.resolveMeasure(this.theme!);
       // A structural swap drops the momentary highlights, but switch/tab/input VALUES
       // survive: they are the user's data, not a gesture.
@@ -864,7 +886,10 @@ class BrowserEngine implements RoseBrowserEngine {
     }
     // Rebuild the scene from the mutated tree (other interaction values are
     // re-applied to the fresh scene on this same relayout).
-    if (this.tree) this.scene = buildScene(this.tree, this.theme!);
+    if (this.tree) {
+      this.scene = buildScene(this.tree, this.theme!);
+      this.timeline = new RoseTimeline(this.scene, this.opts.now);
+    }
     this.setTextDirty = false;
   }
 
@@ -942,22 +967,30 @@ class BrowserEngine implements RoseBrowserEngine {
     if (!this.scene || !this.theme || !this.measure) this.init();
     const w = Math.max(0, num(width, 0));
     const h = Math.max(0, num(height, 0));
+    // Remember the viewport: frameAt re-encodes at exactly this size.
+    this.viewWidth = w;
+    this.viewHeight = h;
     // Idle-frame fast path: nothing that can change the rendering has moved
     // since the last encode, and the viewport is identical, so the bytes we
-    // already produced are still exact. Any state write goes through
-    // invalidate() (or the scroll offset itself changes here), so a stale
-    // frame can never satisfy this check.
+    // already produced are still exact. A live animation is part of "nothing":
+    // while it runs, frameAt() invalidates before asking for a frame.
     if (this.encoded
         && w === this.encodedWidth && h === this.encodedHeight
         && this.scrollY === this.encodedScrollY
         && this.revision === this.encodedRevision) {
       return this.encoded;
     }
+    return this.render(w, h);
+  }
+
+  private render(w: number, h: number): Uint8Array {
     this.applyTextInputs();
     this.applyInteraction();
     const scene = this.scene!;
     const theme = this.theme!;
-    const measure = this.measure!;
+    // One shared measurer: two font tables would place a translated run by a
+    // width the layout never used.
+    const measure = this.opts.measure ?? this.measure!;
     const viewport: RoseViewport = {
       width: w,
       height: h,
@@ -978,7 +1011,13 @@ class BrowserEngine implements RoseBrowserEngine {
     this.lastLayout = layout;
     this.resolvePointer();
     this.applyPressed();
+    // This frame carries every live tween's value at the current instant.
+    this.timeline?.markFrame();
     const display = paintScene(scene, layout, theme);
+    if (this.timeline) {
+      for (let i = 0; i < display.count; i++)
+        this.timeline.translateRect(display.node[i]!, display.rect, i);
+    }
     const bytes = encodeDisplayList(display);
     this.bytes = bytes.length;
     this.width = display.width;
@@ -990,6 +1029,47 @@ class BrowserEngine implements RoseBrowserEngine {
     this.encodedScrollY = this.scrollY;
     this.encodedRevision = this.revision;
     return bytes;
+  }
+
+  animate(spec: RoseAnimationSpec): { readonly id: string; cancel(): void } {
+    // Every schedule, replacement or cancellation starts a new painted state,
+    // so the idle frame cache can never answer for it.
+    if (!this.timeline) this.init();
+    this.invalidate();
+    return this.timeline!.animate(spec);
+  }
+
+  cancelAnimation(id?: string | null): void {
+    // Cancellation puts authored values back: the frame must be re-encoded,
+    // even though the clock did not move.
+    this.invalidate();
+    this.encodedRevision = -1;
+    this.timeline?.cancel(id ?? undefined);
+  }
+
+  get animationTime(): number { return this.timeline?.currentTime ?? 0; }
+  get animating(): boolean { return (this.timeline?.activeCount ?? 0) > 0; }
+
+  /** Advance the engine clock and encode the frame at that instant. The first
+   *  call after an animation settles lands exactly on its target, so the bytes
+   *  equal a static frame with that final value; later calls fall back to the
+   *  idle byte cache. */
+  frameAt(time?: number): Uint8Array {
+    if (!this.timeline || !this.scene) this.init();
+    const w = this.viewWidth;
+    const h = this.viewHeight;
+    if (!(w > 0 && h > 0))
+      throw new Error('roseui browser engine: relayout before frameAt(time)');
+    this.timeline!.advance(time);
+    // The cached frame is exact only for the instant the timeline last painted.
+    // While a track runs that instant moves every call; once it lands, its
+    // target stays painted and is re-encoded here, after which the timeline asks
+    // for no more frames and the idle cache answers again.
+    if (this.timeline!.frameStale) {
+      this.invalidate();
+      this.encodedRevision = -1;
+    }
+    return this.relayout(w, h);
   }
 
   get frameBytes(): number { return this.bytes; }

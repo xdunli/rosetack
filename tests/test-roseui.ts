@@ -33,6 +33,7 @@ import {
 import { roseButton, roseCard, roseColumn, roseInput, roseList, roseListItem, roseRow, roseScaffold, roseSpacer, roseSwitch, roseTabs, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine, roseCanvasMeasurer } from '../src/roseui/browser.js';
+import { RoseTimeline, ease } from '../src/roseui/animation.js';
 
 let checks = 0;
 const narrowHashes = new Map<number, string>();
@@ -1358,6 +1359,29 @@ ok('the three desktop pointer shells can report a pointer too', () => {
   }
 });
 
+ok('animation stays engine state: no wire or bridge surface', () => {
+  // The display list is a per-frame snapshot; an animation is not a message.
+  const wire = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'wire.ts'), 'utf8');
+  for (const word of ['animation', 'animate', 'timeline', 'easing']) {
+    assert.ok(!wire.toLowerCase().includes(word), `wire.ts mentions "${word}"`);
+  }
+  // The web shell drives frames through the engine's clock, never its own.
+  const web = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'targets', 'web.ts'), 'utf8');
+  assert.ok(web.includes('roseui.frameAt('), 'the web shell never asks for an animated frame');
+  assert.ok(web.includes("requestAnimationFrame(animateFrame)"),
+    'the web shell never schedules the next animated frame');
+  assert.ok(web.includes('window.roseAnimate = '), 'the page cannot start an animation');
+  assert.ok(web.includes('window.roseAnimateStop = '), 'the page cannot stop an animation');
+  // The face the page sees exposes exactly the animation entry points.
+  const entry = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'roseui', 'browserEntry.ts'), 'utf8');
+  for (const entryPoint of ['animate:', 'cancelAnimation:', 'frameAt:', 'animationTime:', 'animating:']) {
+    assert.ok(entry.includes(entryPoint), `the browser entry lost ${entryPoint}`);
+  }
+});
+
 ok('every pointer shell reports a position, not a highlight', () => {
   // Same rule as the hover entry itself: the shell hands the engine the point and lets the
   // one precedence table decide.
@@ -2290,6 +2314,415 @@ ok('a state change re-renders instead of returning a stale frame', () => {
   assert.notEqual(themed, edited, 'a theme swap reused the light frame');
   assert.equal(themed, fresh(darkTheme(), (f) => f.setText('fast.field', 'edited')),
     'the themed frame diverged from a fresh engine');
+});
+
+// ----------------------------------------------------------------- animation
+/** A controlled clock: the engine never reads the wall clock in these tests. */
+const fakeClock = (): { now: number; clock: () => number } => {
+  const clock = { now: 0, clock: (): number => clock.now };
+  return clock;
+};
+
+const animTree = () => ({
+  kind: W.Scaffold,
+  props: { action: 'anim.root' },
+  children: [
+    { kind: W.Card, props: { action: 'anim.card', radius: 4, color: 0xff2b1c22 }, children: [
+      { kind: W.Text, props: { action: 'anim.title', text: 'title' } },
+      { kind: W.Button, props: { action: 'anim.button', text: 'go' } },
+    ] },
+    { kind: W.Text, props: { action: 'anim.footer', text: 'footer' } },
+  ],
+});
+
+const animEngine = (clock: { clock: () => number }) => {
+  const e = roseBrowserEngine({
+    tree: animTree() as never,
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+    now: clock.clock,
+  });
+  e.init();
+  return e;
+};
+
+/** Every op's alpha, in display-list order. */
+const opAlphas = (bytes: Uint8Array): number[] =>
+  Array.from(decodeDisplayList(bytes).color, (c) => (c >>> 24) & 0xff);
+
+
+
+const opRectX = (bytes: Uint8Array, opIndex: number): number =>
+  decodeDisplayList(bytes).rect[opIndex * 4]!;
+
+const textOpIndex = (bytes: Uint8Array, label: string): number => {
+  const dl = decodeDisplayList(bytes);
+  for (let i = 0; i < dl.count; i++) {
+    if (dl.op[i] === OP.Text && dl.strings[dl.text[i]!] === label) return i;
+  }
+  return -1;
+};
+
+ok('a fake clock interpolates opacity exactly (from, half, to, delayed)', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  const baseBytes = Buffer.from(e.relayout(800, 600));
+  const card = e.nodeIndex('anim.card');
+  assert.ok(card >= 0, 'probe: no card node');
+  const cardAlpha = (bytes: Uint8Array): number => {
+    const dl = decodeDisplayList(bytes);
+    let alpha = -1;
+    for (let i = 0; i < dl.count; i++) if (dl.node[i] === card) alpha = (dl.color[i]! >>> 24) & 0xff;
+    return alpha;
+  };
+  const staticAlphas = Array.from(decodeDisplayList(baseBytes).color, (c) => c.toString(16));
+  assert.equal(cardAlpha(baseBytes), 255, `probe: the static card is not opaque (${staticAlphas.join(',')})`);
+  e.animate({ target: 'anim.card', property: 'opacity', from: 1, to: 0, duration: 100 });
+  // The queue itself changes nothing on screen: with no clock movement the
+  // cached static frame is still exact.
+  assert.equal(Buffer.compare(Buffer.from(e.relayout(800, 600)), baseBytes), 0,
+    'queueing an animation repainted an unchanged frame');
+  assert.equal(e.animationTime, 0);
+  const zero = e.frameAt(0);
+  assert.equal(cardAlpha(zero), 255, 'opacity at t=0 is not `from`');
+  clock.now = 50;
+  const midFrame = e.frameAt();
+  assert.equal(e.animationTime, 50, 'the injected clock did not advance the engine');
+  assert.equal(cardAlpha(midFrame), 128, 'linear half-way opacity is not 0.5');
+  assert.ok(e.animating, 'a half-done animation stopped asking for frames');
+  clock.now = 99;
+  assert.equal(cardAlpha(e.frameAt()), 3, 'the tween is not live just before its end');
+  // The instant before the end still asks for a frame …
+  assert.ok(e.animating, 'the tween stopped one frame early');
+  clock.now = 100;
+  // Exactly at the end it paints `to` and lands: nothing is left to animate.
+  assert.equal(cardAlpha(e.frameAt()), 0, 'opacity at t=duration is not `to`');
+  assert.ok(!e.animating, 'a landed animation still requests frames');
+
+  // Delay: nothing moves before the delay ends, then the tween runs.
+  const d = animEngine(clock);
+  d.relayout(800, 600);
+  const dCard = d.nodeIndex('anim.card');
+  const dAlpha = (bytes: Uint8Array): number => {
+    const dl = decodeDisplayList(bytes);
+    let alpha = -1;
+    for (let i = 0; i < dl.count; i++) if (dl.node[i] === dCard) alpha = (dl.color[i]! >>> 24) & 0xff;
+    return alpha;
+  };
+  clock.now = 0;
+  d.animate({ target: 'anim.card', property: 'opacity', from: 1, to: 0, duration: 100, delay: 50 });
+  assert.equal(dAlpha(d.frameAt(25)), 255, 'a delayed animation painted early');
+  assert.equal(dAlpha(d.frameAt(50)), 255, 'the delay end is not the tween start');
+  assert.equal(dAlpha(d.frameAt(100)), 128, 'the tween did not start at the delay end');
+  assert.equal(dAlpha(d.frameAt(150)), 0, 'the delayed tween did not land');
+});
+
+ok('easing curves hit both exact endpoints', () => {
+  const names = ['linear', 'ease-in', 'ease-out', 'ease-in-out'] as const;
+  const samples: Record<string, number[]> = {};
+  for (const name of names) {
+    assert.equal(ease(name, 0), 0, `${name}(0) is not 0`);
+    assert.equal(ease(name, 1), 1, `${name}(1) is not 1`);
+    // Out-of-range clocks clamp to the endpoints.
+    assert.equal(ease(name, -2), 0, `${name} clamped a negative clock`);
+    assert.equal(ease(name, 7), 1, `${name} clamped a large clock`);
+    const mid = ease(name, 0.5);
+    assert.ok(mid > 0 && mid < 1, `${name}(0.5) left 0..1`);
+    samples[name] = [0.125, 0.25, 0.75, 0.875].map((t) => ease(name, t));
+  }
+  // Monotone curves in the same order.
+  for (const name of names) {
+    const s = samples[name]!;
+    for (let i = 1; i < s.length; i++) assert.ok(s[i]! > s[i - 1]!, `${name} is not monotone`);
+  }
+  // Shape: ease-in starts slow, ease-out starts fast, ease-in-out is symmetric.
+  assert.ok(ease('ease-in', 0.25) < ease('linear', 0.25), 'ease-in does not start slowly');
+  assert.ok(ease('ease-out', 0.25) > ease('linear', 0.25), 'ease-out does not start quickly');
+  for (const t of [0.1, 0.25, 0.4]) {
+    assert.ok(Math.abs(ease('ease-in-out', t) + ease('ease-in-out', 1 - t) - 1) < 1e-12,
+      'ease-in-out is not symmetric');
+  }
+});
+
+ok('a finished animation encodes the byte-identical static frame', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  const staticFrame = e.relayout(800, 600);
+  const staticBytes = Buffer.from(staticFrame);
+  const authoredX = opRectX(staticFrame, textOpIndex(staticFrame, 'title'));
+  const target = { target: 'anim.title', property: 'x', from: 0, to: 24, duration: 100 };
+  clock.now = 0;
+  e.animate(target);
+  clock.now = 50;
+  const mid = e.frameAt();
+  const midX = opRectX(mid, textOpIndex(mid, 'title'));
+  assert.ok(Math.abs(midX - (authoredX + 12)) < 0.01, `translation mid-point is ${midX}`);
+  assert.equal(decodeDisplayList(mid).count, decodeDisplayList(staticFrame).count,
+    'an animated frame changed the op count');
+  clock.now = 100;
+  e.frameAt();
+  assert.ok(!e.animating, 'the tween still runs at its final instant');
+  clock.now = 1000;
+  e.frameAt();
+  // The settled frame is the static frame with the property at its target:
+  // same ops, same colors, every box translated by exactly `to`.
+  const settled = decodeDisplayList(e.frameAt());
+  const still = decodeDisplayList(staticFrame);
+  assert.equal(settled.count, still.count, 'the settled frame changed the op count');
+  assert.deepEqual(Array.from(settled.op), Array.from(still.op), 'the settled frame changed its ops');
+  assert.deepEqual(Array.from(settled.color), Array.from(still.color), 'the settled frame changed its colors');
+  assert.deepEqual(Array.from(settled.strings), Array.from(still.strings), 'the settled frame changed its strings');
+  const titleNode = e.nodeIndex('anim.title');
+  let shifted = 0;
+  for (let i = 0; i < settled.count; i++) {
+    if (settled.node[i] !== titleNode) {
+      assert.equal(settled.rect[i * 4], still.rect[i * 4], `op ${i} of another node moved`);
+      continue;
+    }
+    shifted++;
+    assert.ok(Math.abs(settled.rect[i * 4]! - (still.rect[i * 4]! + 24)) < 0.01,
+      `op ${i} of the title is not 24px right of the static frame`);
+  }
+  assert.ok(shifted > 0, 'probe: the title painted nothing');
+  // An idle engine is back on the cache: a later instant returns those bytes.
+  assert.equal(Buffer.compare(Buffer.from(e.frameAt(2000)), Buffer.from(e.frameAt(3000))), 0,
+    'an idle frameAt changed the frame');
+  assert.equal(e.frameAt(3000), e.frameAt(4000), 'idle frameAt re-encoded instead of reusing');
+});
+
+ok('multiple concurrent animations stay independent', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  const decodeStatic = e.relayout(800, 600);
+  /** The last alpha painted by the node with this action id. */
+  const alphaOf = (bytes: Uint8Array, action: string): number => {
+    const dl = decodeDisplayList(bytes);
+    const node = e.nodeIndex(action);
+    let alpha = -1;
+    for (let i = 0; i < dl.count; i++) if (dl.node[i] === node) alpha = (dl.color[i]! >>> 24) & 0xff;
+    return alpha;
+  };
+  e.animate({ target: 'anim.button', property: 'opacity', from: 1, to: 0, duration: 100 });
+  e.animate({ target: 'anim.footer', property: 'y', from: 0, to: -40, duration: 200, easing: 'ease-in-out' });
+  assert.ok(e.animating, 'two queued animations are not live');
+  clock.now = 50;
+  const mid = e.frameAt();
+  assert.equal(alphaOf(mid, 'anim.button'), 128,
+    'the opacity tween did not reach 0.5 while another runs');
+  const footerOp = textOpIndex(mid, 'footer');
+  const staticFooter = textOpIndex(decodeStatic, 'footer');
+  assert.ok(footerOp >= 0 && staticFooter >= 0, 'probe: the footer painted nothing');
+  const midRect = decodeDisplayList(mid);
+  const staticRect = decodeDisplayList(decodeStatic);
+  const moved = midRect.rect[footerOp * 4 + 1]! - staticRect.rect[staticFooter * 4 + 1]!;
+  const expected = -40 * ease('ease-in-out', 0.25);
+  assert.ok(Math.abs(moved - expected) < 0.01, `the second tween moved ${moved}, expected ${expected}`);
+  clock.now = 100;
+  e.frameAt();
+  assert.ok(e.animating, 'the shorter animation ended the whole timeline');
+  clock.now = 199;
+  e.frameAt();
+  assert.ok(e.animating, 'the longer tween ended too early');
+  clock.now = 200;
+  e.frameAt();
+  assert.ok(!e.animating, 'the timeline never emptied');
+  const landed = e.frameAt();
+  assert.equal(alphaOf(landed, 'anim.button'), 0, 'the landed opacity was lost');
+  const footerEnd = textOpIndex(landed, 'footer');
+  const landedRect = decodeDisplayList(landed);
+  assert.ok(Math.abs(landedRect.rect[footerEnd * 4 + 1]! - (staticRect.rect[staticFooter * 4 + 1]! - 40)) < 0.01,
+    'the second tween did not land on its target');
+});
+
+ok('replacing a live tween continues from the value on screen', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  e.relayout(800, 600);
+  const card = e.nodeIndex('anim.card');
+  /** The alpha the card's fill carries (the last op of that node). */
+  const alpha = (bytes: Uint8Array): number => {
+    const dl = decodeDisplayList(bytes);
+    let a = -1;
+    for (let i = 0; i < dl.count; i++) if (dl.node[i] === card) a = (dl.color[i]! >>> 24) & 0xff;
+    return a;
+  };
+  clock.now = 0;
+  e.animate({ target: 'anim.card', property: 'opacity', from: 1, to: 0, duration: 100, id: 'fade' });
+  clock.now = 50;
+  assert.equal(alpha(e.frameAt()), 128);
+  // Replace at t=50 from the current 0.5 to full, with no explicit `from`.
+  e.animate({ target: 'anim.card', property: 'opacity', to: 1, duration: 50, id: 'fade' });
+  clock.now = 75;
+  // Half-way from the painted 0.5 to 1 is 0.75, within one 8-bit step.
+  assert.ok(Math.abs(alpha(e.frameAt()) - 191.25) <= 1, 'a replacement snapped instead of continuing');
+  clock.now = 100;
+  assert.equal(alpha(e.frameAt()), 255, 'the replacement did not land');
+  // A new id on the same node+property takes over the old track as well.
+  clock.now = 100;
+  e.animate({ target: 'anim.card', property: 'opacity', from: 1, to: 0, duration: 100, id: 'old' });
+  clock.now = 150;
+  assert.equal(alpha(e.frameAt()), 128);
+  clock.now = 150;
+  e.animate({ target: 'anim.card', property: 'opacity', from: 0.5, to: 0.25, duration: 100, id: 'new' });
+  clock.now = 200;
+  assert.equal(alpha(e.frameAt()), Math.round(0.375 * 255));
+});
+
+ok('cancelling an animation restores the authored frame', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  const base = Buffer.from(e.relayout(800, 600));
+  clock.now = 0;
+  const handle = e.animate({ target: 'anim.card', property: 'radius', from: 0, to: 24, duration: 100 });
+  clock.now = 40;
+  const mid = decodeDisplayList(e.frameAt());
+  assert.equal(mid.count, decodeDisplayList(base).count, 'probe: the tween changed the op count');
+  handle.cancel();
+  assert.ok(!e.animating, 'cancel left the timeline running');
+  const restored = decodeDisplayList(e.frameAt());
+  assert.deepEqual(Array.from(restored.color), Array.from(decodeDisplayList(base).color),
+    'a cancelled animation did not restore the authored frame');
+  // Cancelling a cancelled handle is harmless, and cancel-all covers the rest.
+  handle.cancel();
+  clock.now = 0;
+  e.animate({ target: 'anim.card', property: 'opacity', from: 1, to: 0, duration: 100 });
+  e.animate({ target: 'anim.title', property: 'x', from: 0, to: 10, duration: 100 });
+  clock.now = 20;
+  e.frameAt();
+  e.cancelAnimation();
+  assert.ok(!e.animating, 'cancelAnimation() left tracks behind');
+  assert.equal(Buffer.compare(Buffer.from(e.frameAt()), base), 0,
+    'cancel-all did not restore the authored frame');
+  // An unknown id or target is reported, never silently ignored.
+  assert.throws(() => e.animate({ target: 'missing', property: 'opacity', to: 0, duration: 10 }));
+  assert.throws(() => e.animate({ target: 'anim.card', property: 'width', to: 0, duration: 10 } as never));
+  assert.throws(() => e.animate({ target: 'anim.card', property: 'opacity', to: 0, duration: -1 }));
+});
+
+ok('a looping animation wraps and never lands', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  const base = Buffer.from(e.relayout(800, 600));
+  clock.now = 0;
+  e.animate({ target: 'anim.card', property: 'opacity', from: 0, to: 1, duration: 100, loop: true });
+  const cardNode = e.nodeIndex('anim.card');
+  const cardAlpha = (bytes: Uint8Array): number => {
+    const dl = decodeDisplayList(bytes);
+    let alpha = -1;
+    for (let i = 0; i < dl.count; i++) if (dl.node[i] === cardNode) alpha = (dl.color[i]! >>> 24) & 0xff;
+    return alpha;
+  };
+  const samples = [0, 50, 100, 150, 250, 225, 125].map((t) => {
+    clock.now = t;
+    return cardAlpha(e.frameAt());
+  });
+  // phase = (t % 100) / 100: 0, .5, 0, .5, .5, .25, .25
+  assert.deepEqual(samples, [0, 128, 0, 128, 128, 64, 64],
+    `unexpected loop samples ${samples.join(',')}`);
+  assert.ok(e.animating, 'a looping animation ended');
+  e.cancelAnimation();
+  assert.ok(!e.animating, 'cancelling the loop left it running');
+  clock.now = 5000;
+  assert.equal(Buffer.compare(Buffer.from(e.frameAt()), base), 0,
+    'a cancelled loop did not restore the authored frame');
+});
+
+ok('a numeric style property (radius, color alpha) interpolates', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  const base = decodeDisplayList(e.relayout(800, 600));
+  const cardNode = e.nodeIndex('anim.card');
+  /** The fill op of the card and its painted corner radius. */
+  const fillRadius = (dl: RoseDisplayList): number => {
+    for (let i = 0; i < dl.count; i++) {
+      if (dl.node[i] !== cardNode) continue;
+      if (dl.op[i] !== OP.RoundedRect && dl.op[i] !== OP.Rect) continue;
+      return dl.param0[i]!;
+    }
+    return Number.NaN;
+  };
+  const authoredRadius = fillRadius(base);
+  assert.ok(Number.isFinite(authoredRadius) && authoredRadius > 0, 'probe: the card has no radius');
+  // The authored radius sits on the painter's cap (half the shorter side), so
+  // only a radius SMALLER than it shows the tween's own value uncapped.
+  const shrunk = Math.max(0, Math.floor(authoredRadius / 2));
+  clock.now = 0;
+  e.animate({ target: 'anim.card', property: 'radius', from: authoredRadius, to: shrunk, duration: 100 });
+  const radiusAt = (t: number): number => {
+    clock.now = t;
+    return fillRadius(decodeDisplayList(e.frameAt()));
+  };
+  const start = radiusAt(0);
+  const midRadius = radiusAt(50);
+  const endRadius = radiusAt(100);
+  assert.equal(start, authoredRadius, 'the radius tween did not start at `from`');
+  const wanted = (authoredRadius + shrunk) / 2;
+  assert.ok(Math.abs(midRadius - wanted) < 0.01,
+    `radius did not interpolate (${midRadius}, wanted ${wanted})`);
+  assert.ok(Math.abs(endRadius - shrunk) < 0.01, 'the radius tween did not land on `to`');
+  // The painted radius never exceeds half the shorter side of its box.
+  e.cancelAnimation();
+
+  clock.now = 0;
+  e.animate({ target: 'anim.card', property: 'colorAlpha', from: 0, to: 1, duration: 100 });
+  clock.now = 50;
+  const faded = decodeDisplayList(e.frameAt());
+  // The card's fill is its RoundedRect op; its ops run from darker state tints
+  // to the fill, so read the fill itself.
+  let cardAlpha: number | undefined;
+  for (let i = 0; i < faded.count; i++) {
+    if (faded.node[i] === e.nodeIndex('anim.card') && faded.op[i] === OP.RoundedRect) cardAlpha = faded.color[i];
+  }
+  assert.ok(cardAlpha !== undefined, 'probe: the card lost its color');
+  assert.equal((cardAlpha >>> 24) & 0xff, 128, 'color alpha did not interpolate');
+  assert.equal(cardAlpha & 0x00ffffff, 0x2b1c22, 'color alpha changed the RGB bytes');
+});
+
+ok('animating never changes the wire format', () => {
+  const clock = fakeClock();
+  const e = animEngine(clock);
+  const base = decodeDisplayList(e.relayout(800, 600));
+  clock.now = 0;
+  e.animate({ target: 'anim.footer', property: 'x', from: 0, to: 12, duration: 100 });
+  clock.now = 50;
+  const dl = decodeDisplayList(e.frameAt());
+  assert.equal(dl.count, base.count, 'an animated frame changed the op count');
+  assert.equal(dl.strings.length, base.strings.length, 'an animated frame changed the string table');
+  // The frame header reserves no animation bits: the bytes stay ROSE FRAME v1.
+  const header = Buffer.from(e.frameAt());
+  assert.equal(header.readUInt32LE(0), ROSE_MAGIC);
+  assert.equal(header.readUInt16LE(4), ROSE_WIRE_VERSION);
+  assert.equal(header.readUInt16LE(6) & ~3, 0, 'the header grew animation flags');
+  assert.equal(header.readUInt32LE(24), 0);
+  assert.equal(header.readUInt32LE(28), 0);
+});
+
+ok('animation frames keep the op count steady (benchmark)', () => {
+  const iterations = 60;
+  const e = animEngine({ clock: () => 0 });
+  const staticFrame = e.relayout(1280, 800);
+  const staticOps = e.opCount;
+  const card = e.nodeIndex('anim.card');
+  const started = process.hrtime.bigint();
+  let maxOps = 0;
+  let minBytes = Number.POSITIVE_INFINITY;
+  let maxBytes = 0;
+  for (let i = 0; i < iterations; i++) {
+    if (i % 3 === 0) e.animate({ target: card, property: 'x', from: 0, to: 40, duration: 1000 });
+    if (i % 5 === 0) e.animate({ target: 'anim.footer', property: 'opacity', from: 1, to: 0.2, duration: 1000 });
+    if (i % 7 === 0) e.animate({ target: 'anim.title', property: 'radius', from: 0, to: 12, duration: 1000 });
+    const bytes = e.frameAt(i * (1000 / 60));
+    maxOps = Math.max(maxOps, e.opCount);
+    minBytes = Math.min(minBytes, bytes.length);
+    maxBytes = Math.max(maxBytes, bytes.length);
+  }
+  const msPerFrame = Number(process.hrtime.bigint() - started) / 1e6 / iterations;
+  assert.equal(maxOps, staticOps, 'an animated frame emitted more ops than the static frame');
+  assert.ok(staticFrame.length > 0, 'probe: the static frame is empty');
+  assert.ok(minBytes > 0 && maxBytes >= minBytes, 'animated frames encoded empty');
+  assert.ok(msPerFrame < 1000, `animated frames are far too slow (${msPerFrame} ms)`);
+  console.log(`    ${iterations} animated frames, ${msPerFrame.toFixed(3)} ms/frame, `
+    + `${maxOps} ops (static ${staticOps}), ${minBytes}..${maxBytes} bytes`);
 });
 
 ok('typed input survives a structural breakpoint swap', () => {

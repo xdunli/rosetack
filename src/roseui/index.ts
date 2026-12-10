@@ -35,6 +35,10 @@ export { galleryScene, galleryVariants } from './gallery.js';
 export { showcaseScene, showcaseBreakpoints, SHOWCASE_CATEGORIES } from './showcase.js';
 
 export { buildScene, sceneNodeCount, sceneDepth } from './scene.js';
+export { RoseTimeline, ease } from './animation.js';
+export type {
+  RoseAnimEasing, RoseAnimProperty, RoseAnimationSpec, RoseAnimationHandle,
+} from './animation.js';
 export { layoutScene, hitTest, unionBox } from './layout.js';
 export { paintScene, displayListStats } from './paint.js';
 export { encodeDisplayList, decodeDisplayList, frameBytes, opName } from './wire.js';
