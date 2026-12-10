@@ -2,7 +2,6 @@
 // rosetack Compiler - Compile .rose components to SSR + client-resume JS
 import * as fs from 'fs';
 import * as path from 'path';
-import * as os from 'os';
 import { pathToFileURL, fileURLToPath } from 'url';
 import * as esbuild from 'esbuild';
 
@@ -1883,17 +1882,62 @@ function compileMemoKey(
   }
   return parts.join('\u0000');
 }
-const __compilerStamp = (() => {
-  try { return String(fs.statSync(fileURLToPath(import.meta.url)).mtimeMs); } catch { return 'noid'; }
-})();
-const __diskCacheDir = (() => {
+// Persistent compile cache: the memo above survives the process in
+// <project>/.rosetack/cache/compile/, so a dev-server restart, a CI incremental build or a
+// second `rosetack build` reuses unchanged pages instead of recompiling them. Entries are one
+// JSON file per memo key, stamped with the compiler fingerprint - a framework upgrade or a
+// compiler edit invalidates every old entry instead of serving stale output.
+const __compileCacheFormat = 1;
+// Compiled pages are text; 200 MB is thousands of them. Past the cap the least recently
+// used entries are evicted (a read touches mtime), down to 80% so the next build has room.
+const __compileCacheCap = 200 * 1024 * 1024;
+let __compileCacheDir: string | null = null;
+let __compileCacheOn = true;
+let __cacheHits = 0;
+let __cacheMisses = 0;
+let __cacheWrites = 0;
+let __cacheBytes = -1;
+let __cacheSeq = 0;
+let __cacheEvicting: Promise<void> | null = null;
+const __cachePending = new Set<Promise<void>>();
+const __cacheTouched = new Set<string>();
+/** Test seam: what the last build's persistent cache did. */
+export function __compileCacheStats(): { dir: string | null; hits: number; misses: number; writes: number } {
+  return { dir: __compileCacheDir, hits: __cacheHits, misses: __cacheMisses, writes: __cacheWrites };
+}
+/** Test seam: forget the in-process memo, so the next build reads the disk cache like a new process. */
+export function __clearCompileMemo(): void {
+  __compileMemo.clear();
+  __publicFpCache.clear();
+}
+/** Await every pending cache write (buildProject does this before it returns). */
+export function __flushCompileCache(): Promise<void> {
+  return Promise.all([...__cachePending]).then(() => {});
+}
+// The framework's own version: FRAMEWORK_VERSION wins when the distribution ships it,
+// package.json's version otherwise. Searched relative to this module so both the src layout
+// and a bundled dist-cli find it.
+function __frameworkVersion(): string {
+  for (const rel of ['../FRAMEWORK_VERSION', '../package.json', '../../FRAMEWORK_VERSION', '../../package.json']) {
+    try {
+      const raw = fs.readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf-8');
+      const v = rel.endsWith('FRAMEWORK_VERSION') ? raw.trim() : String(JSON.parse(raw).version ?? '');
+      if (v) return v;
+    } catch { /* try the next layout */ }
+  }
+  return '0';
+}
+// The compiler fingerprint: the framework version plus this module's own mtime+size. A
+// released upgrade changes the version; a local compiler edit changes the stat. Either way
+// every entry written by the old compiler is rejected on read.
+const __compilerFingerprint = (() => {
+  let own = 'nofile';
   try {
-    const dir = path.join(os.tmpdir(), 'rosetack-compile-cache');
-    fs.mkdirSync(dir, { recursive: true });
-    return dir;
-  } catch { return null; }
+    const st = fs.statSync(fileURLToPath(import.meta.url));
+    own = `${Math.round(st.mtimeMs)}:${st.size}`;
+  } catch { /* a virtualized entry: the version alone still separates releases */ }
+  return `rosetack@${__frameworkVersion()}|${own}`;
 })();
-let __diskWrites = 0;
 function __fnv1a(str: string): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {
@@ -1928,38 +1972,133 @@ function publicFingerprint(publicDir: string): string {
   __publicFpCache.set(publicDir, { key, at: now });
   return key;
 }
-function __diskFile(key: string): string {
-  return path.join(__diskCacheDir!, __fnv1a(key + '|' + __compilerStamp) + '.json');
+function __cacheFile(key: string): string {
+  // 64 bits of name hash; the full key lives inside the file and is validated on read, so a
+  // collision only costs a miss, never a wrong hit.
+  return path.join(__compileCacheDir!, __fnv1a(key) + __fnv1a('\u0001' + key) + '.json');
 }
-function __diskGet(key: string): CompileResult | null {
-  if (!__diskCacheDir || process.env.rosetack_NO_DISK_CACHE === '1') return null;
-  try {
-    const obj = JSON.parse(fs.readFileSync(__diskFile(key), 'utf-8'));
-    if (obj && typeof obj === 'object' && typeof (obj as any).ssr === 'string') return obj as CompileResult;
-  } catch { /* miss / corrupt: fall through to fresh compile */ }
-  return null;
+// Only values that survive JSON exactly as themselves may be cached. A Map, a Set, a Date or
+// a function would come back as {} / a string / nothing - a hit that is not the compile it
+// claims to be. Plain objects, arrays, strings, finite numbers, booleans and null pass;
+// undefined object properties are dropped by JSON on both sides, so they are harmless.
+function __jsonSafe(value: unknown, depth = 0, stack: Set<object> = new Set()): boolean {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (depth > 12) return false;
+  const obj = value as object;
+  if (stack.has(obj)) return false; // a cycle cannot round-trip JSON
+  if (Array.isArray(value)) {
+    // Arrays must hold no `undefined`, no holes: JSON would turn them into null.
+    for (const v of value) if (v === undefined || !__jsonSafe(v, depth + 1, stack)) return false;
+    return true;
+  }
+  if (typeof value === 'object') {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return false;
+    stack.add(obj);
+    const ok = Object.values(value as Record<string, unknown>).every((v) => v === undefined || __jsonSafe(v, depth + 1, stack));
+    stack.delete(obj);
+    return ok;
+  }
+  return false;
 }
-function __diskSet(key: string, result: CompileResult): void {
-  if (!__diskCacheDir || process.env.rosetack_NO_DISK_CACHE === '1') return;
-  const file = __diskFile(key);
-  const payload = JSON.stringify(result);
-  // Fire-and-forget: the compile phase already runs every file in parallel, so serial sync
-  // writes were pure cold-build tax (~1 ms each on Windows/AV).
-  void fs.promises.writeFile(file, payload).catch(() => {
-    // The OS tmp reaper (or a user clean-up) can delete the cache dir under us:
-    // recreate it once and retry, or the cache stays dark until restart.
-    fs.promises.mkdir(__diskCacheDir!, { recursive: true })
-      .then(() => fs.promises.writeFile(file, payload))
-      .catch(() => { /* disk full / permission: ignore, in-process memo still holds */ });
-  });
+function __cacheValid(value: unknown, key: string): value is { v: number; compiler: string; key: string; code: CompileResult } {
+  if (!value || typeof value !== 'object') return false;
+  const e = value as Record<string, unknown>;
+  if (e.v !== __compileCacheFormat || e.compiler !== __compilerFingerprint || e.key !== key) return false;
+  const c = e.code as CompileResult | undefined;
+  return !!c && typeof c === 'object'
+    && typeof c.ssr === 'string' && typeof c.client === 'string' && typeof c.style === 'string'
+    && Array.isArray(c.stateKeys) && c.stateKeys.every((s) => typeof s === 'string')
+    && Array.isArray(c.actionNames) && c.actionNames.every((s) => typeof s === 'string')
+    && (c.guardName === null || typeof c.guardName === 'string')
+    && typeof c.hasParams === 'boolean';
+}
+function __cacheGet(key: string): CompileResult | null {
+  if (!__compileCacheOn || !__compileCacheDir) return null;
+  const file = __cacheFile(key);
   try {
-    if ((__diskWrites++ & 511) === 0) {
-      const entries = fs.readdirSync(__diskCacheDir!);
-      if (entries.length > 5000) {
-        for (const e of entries) { try { fs.unlinkSync(path.join(__diskCacheDir!, e)); } catch { /* ignore */ } }
-      }
+    const entry = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    if (!__cacheValid(entry, key)) {
+      // An entry from another compiler version, or a corrupt one: drop it instead of
+      // re-reading it (and its wrong bytes) forever.
+      try { fs.unlinkSync(file); } catch { /* another process may have replaced it */ }
+      __cacheMisses++;
+      return null;
     }
-  } catch { /* ignore */ }
+    if (!__cacheTouched.has(file)) {
+      __cacheTouched.add(file);
+      // LRU: a hit is a use. Best effort - a failed utimes only makes eviction less exact.
+      fs.promises.utimes(file, new Date(), new Date()).catch(() => {});
+    }
+    __cacheHits++;
+    return entry.code;
+  } catch {
+    __cacheMisses++; // absent, unreadable or half a file from an old cache: compile fresh
+    return null;
+  }
+}
+async function __cacheWrite(file: string, payload: string): Promise<void> {
+  const dir = __compileCacheDir;
+  if (!dir) return;
+  // Same-directory temp + rename: a reader sees the old complete file or the new one, never
+  // a half-written one, and two processes writing the same key both land complete JSON
+  // (last wins). A crash leaves only a .tmp, which eviction sweeps.
+  const tmp = `${file}.${process.pid}.${(__cacheSeq++).toString(36)}.tmp`;
+  try {
+    await fs.promises.mkdir(dir, { recursive: true });
+    await fs.promises.writeFile(tmp, payload);
+    await fs.promises.rename(tmp, file);
+    __cacheWrites++;
+    if (__cacheBytes < 0) __cacheBytes = await __cacheDirBytes(dir);
+    __cacheBytes += payload.length;
+    if (__cacheBytes > __compileCacheCap) await __cacheEvict();
+  } catch {
+    await fs.promises.rm(tmp, { force: true }).catch(() => {});
+  }
+}
+function __cacheSet(key: string, result: CompileResult): void {
+  if (!__compileCacheOn || !__compileCacheDir) return;
+  if (!__jsonSafe(result)) return; // non-JSON field: keep it in-process only, never a lossy hit
+  const payload = JSON.stringify({ v: __compileCacheFormat, compiler: __compilerFingerprint, key, code: result });
+  const pending = __cacheWrite(__cacheFile(key), payload);
+  __cachePending.add(pending);
+  void pending.finally(() => __cachePending.delete(pending));
+}
+async function __cacheDirBytes(dir: string): Promise<number> {
+  let total = 0;
+  try {
+    for (const name of await fs.promises.readdir(dir)) {
+      try { total += (await fs.promises.stat(path.join(dir, name))).size; } catch { /* raced */ }
+    }
+  } catch { /* not created yet */ }
+  return total;
+}
+function __cacheEvict(): Promise<void> {
+  // One sweep at a time: concurrent writers join the running one instead of each rescanning.
+  if (__cacheEvicting) return __cacheEvicting;
+  __cacheEvicting = (async () => {
+    const dir = __compileCacheDir;
+    if (!dir) return;
+    const entries: Array<{ file: string; size: number; at: number }> = [];
+    try {
+      for (const name of await fs.promises.readdir(dir)) {
+        if (!name.endsWith('.json')) continue;
+        const file = path.join(dir, name);
+        try { const st = await fs.promises.stat(file); entries.push({ file, size: st.size, at: st.mtimeMs }); } catch { /* raced */ }
+      }
+    } catch { return; }
+    let total = entries.reduce((n, e) => n + e.size, 0);
+    if (total <= __compileCacheCap) { __cacheBytes = total; return; }
+    // Oldest mtime first: a read touches mtime, so this approximates LRU.
+    entries.sort((a, b) => a.at - b.at);
+    for (const e of entries) {
+      if (total <= __compileCacheCap * 0.8) break;
+      try { await fs.promises.unlink(e.file); total -= e.size; } catch { /* raced */ }
+    }
+    __cacheBytes = total;
+  })().finally(() => { __cacheEvicting = null; });
+  return __cacheEvicting;
 }
 
 async function compileComponentMemo(
@@ -1974,8 +2113,11 @@ async function compileComponentMemo(
   if (key) {
     const hit = __compileMemo.get(key);
     if (hit) return { ...hit };
-    const disk = __diskGet(key);
-    if (disk) return disk;
+    const disk = __cacheGet(key);
+    if (disk) {
+      __compileMemo.set(key, disk);
+      return { ...disk }; // shallow copy, exactly what an in-process hit returns
+    }
   }
   const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry);
   if (key) {
@@ -1984,7 +2126,7 @@ async function compileComponentMemo(
       if (oldest !== undefined) __compileMemo.delete(oldest);
     }
     __compileMemo.set(key, result);
-    __diskSet(key, result);
+    __cacheSet(key, result);
   }
   return result;
 }
@@ -6122,11 +6264,24 @@ export async function assertEmittedJsParseable(outDir: string, warnings: string[
   for (const file of (await walk(outDir)).sort()) await assertJsParseable(file);
 }
 
-export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean; sourcemap?: boolean } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
+export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean; sourcemap?: boolean; cache?: boolean; cacheDir?: string } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
   // The scans below return paths joined onto `root`, and every import is resolved with
   // `path.resolve` (absolute).
   const root = path.resolve(rootArg);
   const outDir = path.resolve(outDirArg);
+  // The persistent compile cache lives in the project (never node_modules), so a build
+  // reuses the memo the previous one left. `cache: false` (the CLI's --no-cache) and the
+  // env switch turn it off; cacheDir is the test seam that points it elsewhere.
+  __compileCacheOn = opts.cache !== false
+    && process.env.ROSETACK_NO_COMPILE_CACHE !== '1'
+    && process.env.rosetack_NO_DISK_CACHE !== '1';
+  __compileCacheDir = __compileCacheOn
+    ? path.resolve(opts.cacheDir ?? path.join(root, '.rosetack', 'cache', 'compile'))
+    : null;
+  __cacheHits = 0;
+  __cacheMisses = 0;
+  __cacheWrites = 0;
+  __cacheBytes = -1;
   const minify = opts.minify !== false;
   const incremental = opts.incremental === true;
   // BUG-009's open layer: under VERCEL the platform hands every request to dist/server.js
@@ -8840,6 +8995,9 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
     // A read-only tree still builds; only the report is best-effort.
   }
 
+  // Every cache write started during the compile phase is settled before the build claims
+  // to be done - a caller that exits right after buildProject must not lose the entries.
+  await __flushCompileCache();
   return { routes: pages.map(({ info }) => info), bundle: bundleMode, config };
 }
 

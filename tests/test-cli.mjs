@@ -3750,6 +3750,34 @@ ${bufHead.replace('buffered nonce', 'plain head')}
   assert(h.serverJsFresh && h.serverCjsFresh, 'after a page edit the hot rebuild refreshes BOTH formats (no stale ESM server)');
 }
 
+// The compile memo persists across processes in .rosetack/cache/compile: a second build of
+// an unchanged project must hit every entry, every semantic input (source bytes, plugin
+// transform, public asset, compiler version) must miss, and a corrupt entry must never be
+// a wrong hit. The witness clears the in-process memo between builds, so only disk can hit.
+{
+  const ccDir = path.join(tmp, 'compile-cache-app');
+  fs.mkdirSync(ccDir, { recursive: true });
+  const cc = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'tests', 'compile-cache.mts'), ccDir], { cwd: REPO });
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (c) => { out += c; });
+    p.stderr.on('data', (c) => { err += c; });
+    p.on('close', (code) => resolve({ code, out, err }));
+  });
+  assert(cc.code === 0, `the compile-cache witness runs (stderr: ${cc.err.slice(0, 200)})`);
+  const c = JSON.parse(cc.out.trim().split('\n').pop());
+  assert(c.firstWrites >= 2 && c.secondHits === c.firstWrites && c.secondMisses === 0 && c.secondWrites === 0, 'a second build of an unchanged project hits every persistent memo entry');
+  assert(c.sameBytes, 'a cache hit compiles to exactly the bytes a fresh compile wrote');
+  assert(c.entryShape, 'entries carry the format version, the compiler fingerprint and the full memo key');
+  assert(c.afterSourceMisses === 1 && c.afterSourceHits === c.firstWrites - 1 && c.sourceCompiled, 'editing one page misses exactly that page (mtime/size are in the key)');
+  assert(c.pluginV1Misses === c.firstWrites && c.pluginV1Compiled && c.pluginHitHits === c.firstWrites, 'a plugin transform is part of the key: a new transform misses, the same one hits');
+  assert(c.pluginV2Misses === c.firstWrites && c.pluginV2Compiled, 'changing the transform body invalidates every entry');
+  assert(c.afterPublicMisses === c.firstWrites && c.afterPublicHits === 0, 'editing a public/ asset invalidates every entry (it may be inlined)');
+  assert(c.corruptHits === 0 && c.corruptMisses === c.firstWrites && c.rewrittenValid, 'a corrupted entry is ignored and rebuilt as valid JSON');
+  assert(c.offDir === null && c.offWrites === 0 && c.envOffDir === null && c.offUntouched, 'cache:false and ROSETACK_NO_COMPILE_CACHE=1 skip the cache and leave it untouched');
+}
+
 // `rosetack export` is a tool as much as a command: no target lists the matrix,
 // --json is machine-readable, and the human output groups its warnings.
 const matrix = await run(['export'], REPO);

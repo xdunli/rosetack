@@ -39,6 +39,8 @@ cookies.txt
 /.rosetack-dev/
 **/.rosetack-build/
 **/.rosetack-dev/
+# the persistent compile cache (safe to delete: it only speeds builds up)
+**/.rosetack/cache/
 
 # local toolchains and benchmark scratch (never published)
 toolchains/
