@@ -479,7 +479,7 @@ interface EachRow {
 // A row may only be reused when its rendered html is byte-identical - and even then, a row
 // carrying wiring that cannot survive node reuse must be rebuilt.
 const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-transition|data-animate|data-rosetack-c|data-rv-island/;
-const EACH_HTML_NORM = (h: string): string => h.replace(/\u27e6\/?[a-z]+:\d+\u27e7/g, '').replace(/data-b\d+/g, 'data-b');
+const EACH_HTML_NORM = (h: string): string => h.replace(/\u27e6\/?[a-z]+:\d+(?::\d+)?\u27e7/g, '').replace(/data-b\d+/g, 'data-b');
 const normHtml = (row: EachRow): string => (row.norm ??= EACH_HTML_NORM(row.html));
 
 // Longest increasing subsequence over the old positions of retained rows. Rows in the
@@ -513,7 +513,8 @@ export function eachMark(closes: Close[], items: Close, fn: (s: unknown, c: Clos
     }));
   }) - 1;
   let h = `<!--\u27e6l:${i}\u27e7-->`;
-  for (const r of closes[i]() as Array<{ html: string }>) h += r.html;
+  let j = 0;
+  for (const r of closes[i]() as Array<{ html: string }>) h += `<!--\u27e6r:${i}:${j++}\u27e7-->` + r.html;
   return h + `<!--\u27e6/l:${i}\u27e7-->`;
 }
 
@@ -568,7 +569,7 @@ export function slotBlockMark(
   return `<!--\u27e6i:${i}\u27e7-->` + String(untrack(() => hit.fn(hit.o, closes, suffix))) + `<!--\u27e6/i:${i}\u27e7-->`;
 }
 
-const MARK_RE = /^\u27e6([milh]):(\d+)\u27e7$/;
+const MARK_RE = /^\u27e6([milhr]):(\d+)(?::(\d+))?\u27e7$/;
 const END_RE = /^\u27e6\/([milh]):(\d+)\u27e7$/;
 
 const wired: WeakSet<Node> = shared('__rosetack_wired', () => new WeakSet());
@@ -762,13 +763,61 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     div.appendChild(root);
     holder = div;
   }
+  const cleanup = wireRoots([holder], closes, scope, root === document.getElementById('app'), false);
+  if (holder !== root) {
+    while (holder.firstChild) root.appendChild(holder.firstChild);
+  }
+  return cleanup;
+}
+
+/**
+ * Wire a run of sibling nodes IN PLACE. Unlike wire() it never moves the nodes:
+ * an {#each} first run adopts the server's rows, so focus, iframes and scroll
+ * survive. Every Element root is itself part of the scan (a row's root element
+ * carries its own bindings).
+ */
+function wireRange(nodes: Node[], closes: Array<unknown>, scope?: unknown): Cleanup {
+  return wireRoots(nodes, closes, scope, false, true);
+}
+
+function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHead: boolean, includeRoots: boolean): Cleanup {
+  // Every Element under the roots - and, for a range, the roots themselves.
+  const scan = <T extends Element = Element>(sel: string): T[] => {
+    const out: T[] = [];
+    for (const r of roots) {
+      if (r.nodeType === 1) {
+        const el = r as Element;
+        if (includeRoots && el.matches(sel)) out.push(el as T);
+        out.push(...Array.from(el.querySelectorAll<T>(sel)));
+      } else if (r.nodeType === 11 || r.nodeType === 9) {
+        out.push(...Array.from((r as ParentNode).querySelectorAll<T>(sel)));
+      }
+    }
+    return out;
+  };
 
   const created: Cleanup[] = [];
   const weff = (fn: () => void) => created.push(effect(fn));
 
   const comments: Comment[] = [];
-  const walker = document.createTreeWalker(holder, NodeFilter.SHOW_COMMENT);
-  while (walker.nextNode()) comments.push(walker.currentNode as Comment);
+  for (const r of roots) {
+    if (r.nodeType === 8) comments.push(r as Comment);
+    const walker = document.createTreeWalker(r, NodeFilter.SHOW_COMMENT);
+    while (walker.nextNode()) comments.push(walker.currentNode as Comment);
+  }
+
+  // Row-start comments of an {#each}, grouped by the list's marker index. A row
+  // marker belongs to exactly one list (indices are unique per render), so the
+  // grouping needs no nesting bookkeeping: r:i:j can only come from list i.
+  const rowStarts = new Map<number, Comment[]>();
+  for (const c of comments) {
+    const rm = (c.nodeValue ?? '').match(MARK_RE);
+    if (!rm || rm[1] !== 'r') continue;
+    const idx = +rm[2];
+    const list = rowStarts.get(idx) ?? [];
+    list.push(c);
+    rowStarts.set(idx, list);
+  }
 
   const nested = new Set<Comment>();
   const headPair = new Set<Comment>();
@@ -807,13 +856,9 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
 
   const headBlocks: Array<{ idx: number; start: Comment; end: Comment; nodes: ChildNode[] }> = [];
 
-  const ownsHead = root === document.getElementById('app');
-
   let islandSkip = false;
   if (ownsHead) {
-    const islandEls = Array.from(
-      (holder as Element).querySelectorAll('[data-rv-island]')
-    ).filter((el) => !(el.parentElement && el.parentElement.closest('[data-rv-island]')));
+    const islandEls = scan('[data-rv-island]').filter((el) => !(el.parentElement && el.parentElement.closest('[data-rv-island]')));
     islandSkip = islandEls.length > 0;
     for (const isl of islandEls) {
       const fire = () => wire(isl, closes, scope);
@@ -842,6 +887,10 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     if (!m) continue;
     const kind = m[1];
     const idx = +m[2];
+
+    // Row markers are segment boundaries the enclosing each effect adopts; they
+    // are never a block of their own.
+    if (kind === 'r') continue;
 
     if (islandSkip && kind !== 'h' && (c.parentNode as Element).closest?.('[data-rv-island]')) continue;
 
@@ -938,10 +987,48 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
         __disp?: Cleanup;
         __kmap?: Map<string, EachRow>;
         __rows?: EachRow[];
+        __ever?: boolean;
       };
       weff(() => {
         const items = (closes[idx] as (s?: unknown) => unknown)(scope) as EachRow[];
         const parent = start.parentNode!;
+        // First client run over server-rendered rows: adopt each row's DOM range
+        // in place instead of deleting it and parsing/wiring every row again.
+        // Only when the segment count matches the item count - otherwise the
+        // SSR rows are stale and the regular rebuild below is the right answer.
+        if (!st.__ever && !st.__rows) {
+          st.__ever = true;
+          const marks = rowStarts.get(idx) ?? [];
+          if (marks.length === items.length) {
+            const counts = new Map<string, number>();
+            for (const r of items) if (r.keyed) counts.set(r.key!, (counts.get(r.key!) ?? 0) + 1);
+            const kmap = new Map<string, EachRow>();
+            const rows: EachRow[] = [];
+            const disps: Cleanup[] = [];
+            for (let j = 0; j < items.length; j++) {
+              const r = items[j]!;
+              const from = marks[j]!;
+              const to = marks[j + 1] ?? end;
+              const nodes: Node[] = [];
+              let n: Node | null = from.nextSibling;
+              while (n && n !== to) {
+                nodes.push(n);
+                n = n.nextSibling;
+              }
+              // In place: the rows are already in the document, so no node moves
+              // means the focused input (and every iframe) survives the adoption.
+              disps.push(wireRange(nodes, r.closes, r.scope));
+              const row: EachRow = { ...r, nodes, disp: disps[disps.length - 1] };
+              rows.push(row);
+              if (r.keyed && counts.get(r.key!) === 1) kmap.set(r.key!, row);
+            }
+            for (const mk of marks) mk.remove();
+            st.__rows = rows;
+            st.__kmap = kmap;
+            st.__disp = () => disps.forEach((d) => d());
+            return;
+          }
+        }
         const keyed = items.length > 0 && items.every((r) => r.keyed);
         if (keyed) {
           const prev = st.__kmap ?? new Map<string, EachRow>();
@@ -1051,7 +1138,7 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     }
   }
 
-  if (root === document.getElementById('app')) {
+  if (ownsHead) {
     if (headBlocks.length > 0) {
       const blocks = headBlocks;
       weff(() => {
@@ -1072,7 +1159,7 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     // navigation path clears in __navReset, where the head is provably stale.
   }
 
-  const all = (holder as Element).querySelectorAll('*');
+  const all = scan('*');
   all.forEach((el) => {
     if (islandSkip && el.closest('[data-rv-island]')) return;
     for (const an of el.getAttributeNames()) {
@@ -1124,7 +1211,7 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     }
   });
 
-  const uses = (holder as Element).querySelectorAll('[data-use]');
+  const uses = scan('[data-use]');
   uses.forEach((el) => {
     if (islandSkip && el.closest('[data-rv-island]')) return;
     const name = el.getAttribute('data-use')!;
@@ -1143,7 +1230,7 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     }
   });
 
-  const refs = (holder as Element).querySelectorAll('[data-bind-this]');
+  const refs = scan('[data-bind-this]');
   refs.forEach((el) => {
     if (islandSkip && el.closest('[data-rv-island]')) return;
     const key = el.getAttribute('data-bind-this')!;
@@ -1151,7 +1238,7 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     created.push(() => setState(key, null));
   });
 
-  const trans = (holder as Element).querySelectorAll<HTMLElement>('[data-transition]');
+  const trans = scan<HTMLElement>('[data-transition]');
   if (trans.length > 0) {
     trans.forEach((el) => {
       if (islandSkip && el.closest('[data-rv-island]')) return;
@@ -1245,7 +1332,7 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
     });
   }
 
-  const anim = (holder as Element).querySelectorAll<HTMLElement>('[data-animate]');
+  const anim = scan<HTMLElement>('[data-animate]');
   if (anim.length > 0) {
     anim.forEach((el) => {
       if (islandSkip && el.closest('[data-rv-island]')) return;
@@ -1586,8 +1673,11 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
   }
 
   const DELEGATED_SET = new Set(['click', 'input', 'change', 'submit']);
-  const evRoot = holder as Element;
-  const evTargets = [evRoot, ...Array.from(evRoot.querySelectorAll('*'))];
+  const evTargets: Element[] = [];
+  for (const r of roots) {
+    if (r.nodeType === 1) evTargets.push(r as Element, ...Array.from((r as Element).querySelectorAll('*')));
+    else if (r.nodeType === 11 || r.nodeType === 9) evTargets.push(...Array.from((r as ParentNode).querySelectorAll('*')));
+  }
   for (const el of evTargets) {
     if (!el.getAttributeNames) continue;
     if (islandSkip && el.closest && el.closest('[data-rv-island]')) continue;
@@ -1623,10 +1713,6 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
         if (s) s.delete(an);
       });
     }
-  }
-
-  if (holder !== root) {
-    while (holder.firstChild) root.appendChild(holder.firstChild);
   }
 
   return () => created.forEach((fn) => fn());

@@ -122,9 +122,13 @@ document.body.appendChild(stateEl);
 appEl.innerHTML = home.html;
 const headerBefore = appEl.querySelector('header')!;
 const h1Before = appEl.querySelector('h1')!;
+const listRowsBefore = [...appEl.querySelectorAll('ul li')];
+assert(listRowsBefore.length === 4, 'zero hydration: the SSR lists rendered their rows');
 await start(appEl, '/', true);
 assert(appEl.querySelector('header') === headerBefore, 'zero hydration: layout node identity preserved');
 assert(appEl.querySelector('h1') === h1Before, 'zero hydration: page node identity preserved');
+const listRowsAfter = [...appEl.querySelectorAll('ul li')];
+assert(listRowsAfter.length === listRowsBefore.length && listRowsAfter.every((li, i) => li === listRowsBefore[i]), 'zero hydration: {#each} rows are adopted, not deleted and rebuilt');
 assert(appEl.textContent!.includes('Welcome to RoseTack'), 'adopted DOM keeps SSR text');
 assert(!appEl.textContent!.includes('\u27e6'), 'markers resolved to values after adoption');
 
