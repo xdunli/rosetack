@@ -139,3 +139,17 @@ jobs:
             exit 0
           fi
           gh release create "$tag" --title "rosetack $tag" --notes-file release-notes.md
+
+      # The history bundle rides along with the release: one zip holding
+      # rosetack.bundle, restorable with `git clone rosetack.bundle rosetack`.
+      - name: Attach the history bundle
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          out="$RUNNER_TEMP/bundle"
+          node scripts/release-zip.mjs --out "$out" --force
+          gh release upload "$tag" "$out"/*.zip --clobber

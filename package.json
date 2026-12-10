@@ -25,6 +25,7 @@
     "test:export": "tsx tests/test-export.ts",
     "test:go": "tsx src/cli/index.ts build example && node tests/test-go.mjs",
     "test:pack": "node tests/test-pack.mjs",
+    "test:release": "node tests/test-release.mjs",
     "test:resilience": "tsx tests/test-resilience.ts",
     "test:env": "tsx tests/test-env.ts",
     "test:export-runs": "tsx tests/test-export-runs.ts",
