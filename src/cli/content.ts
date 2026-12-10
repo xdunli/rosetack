@@ -20,7 +20,7 @@ export function parseFrontmatter(raw: string): {
   frontmatter: Record<string, string | string[]>;
   body: string;
 } {
-  raw = raw.replace(/^\uFEFF/, "");
+  raw = raw.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   if (!raw.startsWith("---")) return { frontmatter: {}, body: raw };
   const end = raw.indexOf("\n---", 3);
   if (end < 0) return { frontmatter: {}, body: raw };
@@ -67,6 +67,7 @@ function safeLinkUrl(url: string): string | null {
 
 export function renderMarkdown(md: string, vars?: Record<string, unknown>): string {
   if (vars) md = interpolate(md, vars);
+  md = md.replace(/\r\n?/g, "\n");
   const blocks: string[] = [];
   // fenced code blocks first: stash them, placeholder back in later
   let src = md.replace(/```(\w*)\n([\s\S]*?)```/g, (_m, lang, code) => {
