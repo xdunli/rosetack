@@ -30,14 +30,17 @@ function assert(cond, msg) {
   console.log('ok - ' + msg);
 }
 
-/** Run the CLI with args, in cwd; resolve with { code, out, err }. */
+/** Run the CLI with args, in cwd; resolve with { code, out, err }.
+ *  The streams decode as utf8 across chunk boundaries: a pipe chunk can end
+ *  mid-character (the OS pipe buffer splits a multi-byte glyph), and appending
+ *  raw Buffers decodes each chunk alone, so the halves become U+FFFD. */
 function run(args, cwd, env) {
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [...TSX, ...args], { cwd, env: env ? { ...process.env, ...env } : undefined });
     let out = '';
     let err = '';
-    p.stdout.on('data', (c) => { out += c; });
-    p.stderr.on('data', (c) => { err += c; });
+    p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+    p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
     p.on('close', (code) => resolve({ code, out, err }));
   });
 }
@@ -75,6 +78,24 @@ async function rmTreeStable(dir) {
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
+}
+
+// Regression: child output arrives as bytes, and a pipe chunk can split a
+// multi-byte character. Appending raw Buffers decodes each chunk on its own and
+// the halves become U+FFFD; a utf8 decoder holds the partial sequence until the
+// rest arrives. ⟧ (U+27E7) is E2 9F A7 - exactly what a split HTML comment marker
+// delivered - so the failure compared two different texts that were one text.
+{
+  const GLYPH = '\u27E7';
+  const bytes = Buffer.from(GLYPH, 'utf8');
+  const code = `process.stdout.write(Buffer.from([${bytes[0]}])); setTimeout(() => process.stdout.write(Buffer.from([${bytes[1]}, ${bytes[2]}])), 100);`;
+  const decoded = await new Promise((resolve) => {
+    const p = spawn(process.execPath, ['-e', code]);
+    let out = '';
+    p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+    p.on('close', () => resolve(out));
+  });
+  assert(decoded === GLYPH && !decoded.includes('\uFFFD'), 'a multi-byte glyph split across pipe chunks decodes whole, never as U+FFFD');
 }
 
 const tmp = fs.mkdtempSync(path.join(process.env.TEMP || '/tmp', 'rosetack-cli-'));
@@ -157,8 +178,8 @@ assert(usage.out.includes('--install'), 'the usage line documents the one-comman
   const watchOut = path.join(tmp, 'watch-out');
   let log = '';
   const child = spawn(process.execPath, [...TSX, 'export', 'android', watchRoot, '--out', watchOut, '--watch'], { cwd: REPO, env: { ...process.env, NO_COLOR: '1' } });
-  child.stdout.on('data', (d) => { log += String(d); });
-  child.stderr.on('data', (d) => { log += String(d); });
+  child.stdout.setEncoding('utf8').on('data', (d) => { log += d; });
+  child.stderr.setEncoding('utf8').on('data', (d) => { log += d; });
   const waitFor = async (needle, ms) => {
     const until = Date.now() + ms;
     while (Date.now() < until) {
@@ -202,8 +223,8 @@ if (process.platform !== 'win32') {
   fs.mkdirSync(path.join(shellCapDir, 'android'), { recursive: true });
   let shellLog = '';
   const shellChild = spawn(process.execPath, [...TSX, 'export', 'capacitor', shellWatchRoot, '--out', shellWatchOut, '--watch'], { cwd: REPO, env: { ...process.env, NO_COLOR: '1' } });
-  shellChild.stdout.on('data', (d) => { shellLog += String(d); });
-  shellChild.stderr.on('data', (d) => { shellLog += String(d); });
+  shellChild.stdout.setEncoding('utf8').on('data', (d) => { shellLog += d; });
+  shellChild.stderr.setEncoding('utf8').on('data', (d) => { shellLog += d; });
   const waitForShell = async (needle, ms) => {
     const until = Date.now() + ms;
     while (Date.now() < until) {
@@ -582,8 +603,8 @@ const prev = spawn(process.execPath, [...TSX, 'preview'], {
   env: { ...process.env, PORT: String(hookPort) },
 });
 let prevOut = '';
-prev.stdout.on('data', (c) => { prevOut += c; });
-prev.stderr.on('data', (c) => { prevOut += c; });
+prev.stdout.setEncoding('utf8').on('data', (c) => { prevOut += c; });
+prev.stderr.setEncoding('utf8').on('data', (c) => { prevOut += c; });
 const hookBase = `http://localhost:${hookPort}`;
 try {
   for (let i = 0; i < 100; i++) {
@@ -634,8 +655,8 @@ const srv2 = spawn(process.execPath, [...TSX, 'serve'], {
   env: { ...process.env, PORT: String(hookServePort), rosetack_WORKERS: '1' },
 });
 let hookServeOut = '';
-srv2.stdout.on('data', (c) => { hookServeOut += c; });
-srv2.stderr.on('data', (c) => { hookServeOut += c; });
+srv2.stdout.setEncoding('utf8').on('data', (c) => { hookServeOut += c; });
+srv2.stderr.setEncoding('utf8').on('data', (c) => { hookServeOut += c; });
 try {
   for (let i = 0; i < 100 && !hookServeOut.includes('onServe'); i++) {
     await new Promise((r) => setTimeout(r, 150));
@@ -687,8 +708,8 @@ assert(fs.readFileSync(path.join(plugCache, 'dist', 'index.html'), 'utf8').inclu
     const p = spawn(process.execPath, [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'tests', 'double-build.mts'), dbDir], { cwd: REPO });
     let out = '';
     let err = '';
-    p.stdout.on('data', (c) => { out += c; });
-    p.stderr.on('data', (c) => { err += c; });
+    p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+    p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
     p.on('close', (code) => resolve({ code, out, err }));
   });
   assert(dbOut.code === 0, `the in-process double build runs (stderr: ${dbOut.err.slice(0, 200)})`);
@@ -1059,8 +1080,8 @@ try {
     env: { ...process.env, PORT: String(occupied) },
   });
   let hopOut = '';
-  hop.stdout.on('data', (c) => { hopOut += c; });
-  hop.stderr.on('data', (c) => { hopOut += c; });
+  hop.stdout.setEncoding('utf8').on('data', (c) => { hopOut += c; });
+  hop.stderr.setEncoding('utf8').on('data', (c) => { hopOut += c; });
   try {
     // Read the port out of the banner instead of guessing +1/+2: another listener on this
     // machine can own the next port too …
@@ -1102,8 +1123,8 @@ try {
       env: { ...process.env, PORT: String(occupied) },
     });
     let strictOut = '';
-    strict.stdout.on('data', (c) => { strictOut += c; });
-    strict.stderr.on('data', (c) => { strictOut += c; });
+    strict.stdout.setEncoding('utf8').on('data', (c) => { strictOut += c; });
+    strict.stderr.setEncoding('utf8').on('data', (c) => { strictOut += c; });
     const strictCode = await new Promise((resolve) => strict.on('exit', (code) => resolve(code)));
     assert(strictCode !== 0, `--strict-port exits non-zero when the port is taken (${occupied})`);
     assert(strictOut.includes(`port ${occupied} is in use`), 'the strict failure names the port');
@@ -1154,8 +1175,8 @@ const srv = spawn(process.execPath, [...TSX, 'serve'], {
   env: { ...process.env, PORT: String(servePort), rosetack_WORKERS: '2', rosetack_MAX_BODY: '200' },
 });
 let serveOut = '';
-srv.stdout.on('data', (c) => { serveOut += c; });
-srv.stderr.on('data', (c) => { serveOut += c; });
+srv.stdout.setEncoding('utf8').on('data', (c) => { serveOut += c; });
+srv.stderr.setEncoding('utf8').on('data', (c) => { serveOut += c; });
 const serveBase = `http://localhost:${servePort}`;
 try {
   for (let i = 0; i < 100; i++) {
@@ -1190,7 +1211,7 @@ try {
   const req = (agent, url, init = {}) => new Promise((resolve, reject) => {
     const r = http2.request(url, { agent, ...init }, (res) => {
       let body = '';
-      res.on('data', (c) => { body += c; });
+      res.setEncoding('utf8').on('data', (c) => { body += c; });
       res.on('end', () => resolve({ status: res.statusCode, body }));
     });
     r.on('error', reject);
@@ -1347,8 +1368,8 @@ const race = spawn(process.execPath, [path.join(raceDir, 'dist', 'prod.mjs')], {
   env: { ...process.env, PORT: String(racePort), rosetack_REVALIDATE_TOKEN: 'r56-token' },
 });
 let raceOut = '';
-race.stdout.on('data', (c) => { raceOut += c; });
-race.stderr.on('data', (c) => { raceOut += c; });
+race.stdout.setEncoding('utf8').on('data', (c) => { raceOut += c; });
+race.stderr.setEncoding('utf8').on('data', (c) => { raceOut += c; });
 const countOf = (html, letter) => {
   const m = new RegExp(letter + ' <!--⟦m:\\d+⟧-->(\\d+)').exec(html);
   return m ? Number(m[1]) : -1;
@@ -1428,8 +1449,8 @@ const cookieSrv = spawn(process.execPath, [path.join(cookieDir, 'dist', 'prod.mj
   env: { ...process.env, PORT: String(cookiePort) },
 });
 let cookieOut = '';
-cookieSrv.stdout.on('data', (c) => { cookieOut += c; });
-cookieSrv.stderr.on('data', (c) => { cookieOut += c; });
+cookieSrv.stdout.setEncoding('utf8').on('data', (c) => { cookieOut += c; });
+cookieSrv.stderr.setEncoding('utf8').on('data', (c) => { cookieOut += c; });
 try {
   const cookieBase = `http://localhost:${cookiePort}`;
   for (let i = 0; i < 100; i++) {
@@ -1547,8 +1568,8 @@ const lang = spawn(process.execPath, [path.join(langDir, 'dist', 'prod.mjs')], {
   env: { ...process.env, PORT: String(langPort), rosetack_WORKERS: '1' },
 });
 let langOut = '';
-lang.stdout.on('data', (c) => { langOut += c; });
-lang.stderr.on('data', (c) => { langOut += c; });
+lang.stdout.setEncoding('utf8').on('data', (c) => { langOut += c; });
+lang.stderr.setEncoding('utf8').on('data', (c) => { langOut += c; });
 try {
   const langBase = `http://localhost:${langPort}`;
   for (let i = 0; i < 100; i++) {
@@ -1647,8 +1668,8 @@ const scSrv = spawn(process.execPath, [path.join(scDir, 'dist', 'prod.mjs')], {
   env: { ...process.env, PORT: String(scPort), rosetack_WORKERS: '1' },
 });
 let scOut = '';
-scSrv.stdout.on('data', (c) => { scOut += c; });
-scSrv.stderr.on('data', (c) => { scOut += c; });
+scSrv.stdout.setEncoding('utf8').on('data', (c) => { scOut += c; });
+scSrv.stderr.setEncoding('utf8').on('data', (c) => { scOut += c; });
 try {
   const scBase = `http://localhost:${scPort}`;
   for (let i = 0; i < 100; i++) {
@@ -1777,8 +1798,8 @@ const tagSrv = spawn(process.execPath, [path.join(tagDir, 'dist', 'prod.mjs')], 
   env: { ...process.env, PORT: String(tagPort), rosetack_WORKERS: '1' },
 });
 let tagOut = '';
-tagSrv.stdout.on('data', (c) => { tagOut += c; });
-tagSrv.stderr.on('data', (c) => { tagOut += c; });
+tagSrv.stdout.setEncoding('utf8').on('data', (c) => { tagOut += c; });
+tagSrv.stderr.setEncoding('utf8').on('data', (c) => { tagOut += c; });
 try {
   const tagBase = `http://localhost:${tagPort}`;
   for (let i = 0; i < 100; i++) {
@@ -1987,8 +2008,8 @@ const vercelRun = await new Promise((resolve) => {
   const p = spawn(process.execPath, [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(scratch, 'runner.mjs')], { cwd: scratch });
   let out = '';
   let err = '';
-  p.stdout.on('data', (c) => { out += c; });
-  p.stderr.on('data', (c) => { err += c; });
+  p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+  p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
   p.on('close', (code) => resolve({ code, out, err }));
 });
 fs.rmSync(apiDir, { recursive: true, force: true });
@@ -2029,8 +2050,8 @@ const engineRun = await new Promise((resolve) => {
   const p = spawn(process.execPath, [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(scratch, 'engine-check.mjs')], { cwd: scratch });
   let out = '';
   let err = '';
-  p.stdout.on('data', (c) => { out += c; });
-  p.stderr.on('data', (c) => { err += c; });
+  p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+  p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
   p.on('close', (code) => resolve({ code, out, err }));
 });
 assert(engineRun.code === 0, `the engine bundle answers as the scanned default export (stderr: ${engineRun.err.slice(-300)})`);
@@ -2061,8 +2082,8 @@ fs.writeFileSync(devPage, devBody(''));
 const devPort = await takePort(0);
 const devSrv = spawn(process.execPath, [...TSX, 'dev'], { cwd: devDir, env: { ...process.env, PORT: String(devPort) } });
 let devOut = '';
-devSrv.stdout.on('data', (c) => { devOut += c; });
-devSrv.stderr.on('data', (c) => { devOut += c; });
+devSrv.stdout.setEncoding('utf8').on('data', (c) => { devOut += c; });
+devSrv.stderr.setEncoding('utf8').on('data', (c) => { devOut += c; });
 const devBase = await new Promise((resolve) => {
   const t = setInterval(() => {
     const m = /http:\/\/localhost:(\d+)/.exec(devOut);
@@ -2137,8 +2158,8 @@ fs.writeFileSync(path.join(bareDir, 'src', 'pages', 'index.rose'), `<script>\n  
 const barePort = await takePort(0);
 const bareSrv = spawn(process.execPath, [...TSX, 'dev'], { cwd: bareDir, env: { ...process.env, PORT: String(barePort) } });
 let bareOut = '';
-bareSrv.stdout.on('data', (c) => { bareOut += c; });
-bareSrv.stderr.on('data', (c) => { bareOut += c; });
+bareSrv.stdout.setEncoding('utf8').on('data', (c) => { bareOut += c; });
+bareSrv.stderr.setEncoding('utf8').on('data', (c) => { bareOut += c; });
 const bareBase = await new Promise((resolve) => {
   const t = setInterval(() => {
     const m = /http:\/\/localhost:(\d+)/.exec(bareOut);
@@ -2501,8 +2522,8 @@ console.log(JSON.stringify({ a, b, leak: RT.hasState('route') }));
     const p = spawn(process.execPath, [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(isoScratch, 'runner.mjs')], { cwd: isoScratch });
     let out = '';
     let err = '';
-    p.stdout.on('data', (c) => { out += c; });
-    p.stderr.on('data', (c) => { err += c; });
+    p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+    p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
     p.on('close', (code) => resolve({ code, out, err }));
   });
   fs.rmSync(isoScratch, { recursive: true, force: true });
@@ -2645,8 +2666,8 @@ console.log(JSON.stringify(out));
     const p = spawn(process.execPath, [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), dualRunner, `http://localhost:${assetPort}`]);
     let out = '';
     let err = '';
-    p.stdout.on('data', (c) => { out += c; });
-    p.stderr.on('data', (c) => { err += c; });
+    p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+    p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
     p.on('close', (code) => resolve({ code, out, err }));
   });
   fs.rmSync(cfDir, { recursive: true, force: true });
@@ -2755,7 +2776,7 @@ export default [{
     env: { ...process.env, PORT: String(pgPort), rosetack_WORKERS: '1' },
   });
   let pgErr = '';
-  pgProc.stderr.on('data', (c) => { pgErr += c; });
+  pgProc.stderr.setEncoding('utf8').on('data', (c) => { pgErr += c; });
   const pgBase = `http://localhost:${pgPort}`;
   try {
     for (let i = 0; i < 100; i++) {
@@ -2806,6 +2827,7 @@ export default [{
     if (url.pathname === '/token') {
       seen.tokenHits++;
       let body = '';
+      req.setEncoding('utf8');
       for await (const c of req) body += c;
       seen.tokenBody = Object.fromEntries(new URLSearchParams(body));
       const { createHash } = await import('node:crypto');
@@ -2964,7 +2986,7 @@ export default [{
     env: { ...process.env, PORT: String(surfacePort), rosetack_WORKERS: '1' },
   });
   let surfaceErr = '';
-  surfaceProc.stderr.on('data', (c) => { surfaceErr += c; });
+  surfaceProc.stderr.setEncoding('utf8').on('data', (c) => { surfaceErr += c; });
   const surfaceBase = `http://localhost:${surfacePort}`;
   try {
     for (let i = 0; i < 100; i++) {
