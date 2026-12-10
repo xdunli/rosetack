@@ -2151,6 +2151,10 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 
+extension Notification.Name {
+    static let roseWebRoute = Notification.Name("RoseWebRoute")
+}
+
 /**
  * The hybrid home: the exported web build, bundled as Resources/web.
  *
@@ -2168,6 +2172,7 @@ struct RoseWebView: UIViewRepresentable {
         let view = WKWebView(frame: .zero, configuration: config)
         view.uiDelegate = context.coordinator
         view.allowsBackForwardNavigationGestures = true
+        context.coordinator.view = view
         guard let root = Bundle.main.resourceURL?.appendingPathComponent("web") else { return view }
         view.loadFileURL(root.appendingPathComponent("index.html"), allowingReadAccessTo: root)
         return view
@@ -2179,6 +2184,25 @@ struct RoseWebView: UIViewRepresentable {
     // nothing, and a form-heavy page that looks perfect cannot upload.
     final class Coordinator: NSObject, WKUIDelegate, UIDocumentPickerDelegate {
         private var completion: (([URL]?) -> Void)?
+        weak var view: WKWebView?
+        private var routeObserver: NSObjectProtocol?
+
+        override init() {
+            super.init()
+            routeObserver = NotificationCenter.default.addObserver(forName: .roseWebRoute, object: nil, queue: .main) { [weak self] note in
+                self?.open(note.object as? String)
+            }
+        }
+
+        deinit {
+            if let observer = routeObserver { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        private func open(_ route: String?) {
+            guard let route, !route.isEmpty, let view else { return }
+            let encoded = (try? JSONEncoder().encode(route)).flatMap { String(data: $0, encoding: .utf8) } ?? "\\"/\\""
+            view.evaluateJavaScript("try { history.pushState(null, '', \\(encoded)); } catch (e) {} if (window.__rosetack && window.__rosetack.navigate) window.__rosetack.navigate(\\(encoded));")
+        }
 
         func webView(
             _ webView: WKWebView,
@@ -2254,6 +2278,15 @@ function renderApp(
                         RoseKit.roseModalRequested = false
                     }
                 }` : '';
+  const openURL = webview ? `
+                .onOpenURL { url in
+                    // cold/warm deep links: rebuild acme://blog/7 as /blog/7
+                    // and let the WebView's own router move there.
+                    let target = (url.host.map { "/" + $0 } ?? "") + url.path
+                    if target.hasPrefix("/") && target != "/" {
+                        NotificationCenter.default.post(name: .roseWebRoute, object: target)
+                    }
+                }` : '';
   const appBody = hasApp ? `@main
 struct rosetackApp: App {
     @Environment(\\.scenePhase) private var scenePhase: ScenePhase
@@ -2265,7 +2298,7 @@ ${appSwift.launch ? indentBlock(appSwift.launch, '        ') : '        // nothi
 
     var body: some Scene {
         WindowGroup {
-            ${webview ? 'RoseWebView()' : 'RoseRootView()'}
+            ${webview ? 'RoseWebView()' : 'RoseRootView()'}${openURL}
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
 ${appSwift.show ? indentBlock(appSwift.show, '                        ') : '                        // nothing declared'}
@@ -2280,7 +2313,7 @@ ${appSwift.hide ? indentBlock(appSwift.hide, '                        ') : '    
 struct rosetackApp: App {
     var body: some Scene {
         WindowGroup {
-            ${webview ? 'RoseWebView()' : 'RoseRootView()'}
+            ${webview ? 'RoseWebView()' : 'RoseRootView()'}${openURL}
         }
     }
 }`;

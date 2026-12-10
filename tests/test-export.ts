@@ -283,7 +283,7 @@ try {
     const fWebView = readFileSync(join(fWeb.outDir, 'lib', 'rose_webview.dart'), 'utf8');
     const fWebPubspec = readFileSync(join(fWeb.outDir, 'pubspec.yaml'), 'utf8');
     assert(existsSync(join(fWeb.outDir, 'assets', 'web', 'index.html')), 'flutter --webview: the built site lands in assets/web');
-    assert(fWebMain.includes('RoseWebView()') && fWebMain.includes("import 'rose_webview.dart';"), 'flutter --webview: the app starts on the WebView');
+    assert(fWebMain.includes('RoseWebView(initialRoute:') && fWebMain.includes("import 'rose_webview.dart';"), 'flutter --webview: the app starts on the WebView');
     assert(fWebView.includes('loadFlutterAsset') && fWebView.includes('WebViewController'), 'flutter --webview: RoseWebView loads the bundled site');
     assert(fWebPubspec.includes('webview_flutter:') && fWebPubspec.includes('assets/web/index.html'), 'flutter --webview: pubspec carries the plugin and the asset');
     // ArkTS: onCreate seeds AppStorage + runs the launch body, onForeground/
@@ -357,6 +357,8 @@ assert(webHome.includes('setDownloadListener') && webHome.includes('roseDownload
     const xWebPbx = readFileSync(join(xWeb.outDir, 'rosetackApp.xcodeproj', 'project.pbxproj'), 'utf8');
     assert(xWebView.includes('loadFileURL') && xWebView.includes('Bundle.main.resourceURL'), 'xcode --webview: RoseWebView loads the bundled index with read access');
 assert(xWebView.includes('runOpenPanelWith') && xWebView.includes('UIDocumentPickerViewController'), 'xcode --webview: file inputs open the document picker');
+assert(xWebView.includes('RoseWebRoute') && xWebView.includes('evaluateJavaScript'), 'xcode --webview: deep links move the WebView router');
+assert(xWebApp.includes('.onOpenURL') && xWebApp.includes('roseWebRoute'), 'xcode --webview: the app forwards open URLs to the WebView');
 assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebView.includes('createWebViewWith'), 'xcode --webview: back gestures and target=_blank both work');
     assert(xWebApp.includes('RoseWebView()') && !xWebApp.includes('RoseRootView()'), 'xcode --webview: the app starts on the web surface');
     assert(xWebPbx.includes('Resources/web') && xWebPbx.includes('web in Resources'), 'xcode --webview: the project copies the web folder into the bundle');

@@ -2596,14 +2596,18 @@ async function addPlatformRunners(out: string, warnings: string[], app: AppIdent
 }
 
 function renderRoseWebView(): string {
-  return `import 'package:flutter/material.dart';
+  return `import 'dart:convert';
+
+import 'package:flutter/material.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 /// The hybrid home: the built site in assets/web, rendered by the platform
 /// WebView. The Flutter screens stay in the tree, but the first frame is the
 /// web output - the same fidelity trade the Android and Xcode exporters make.
 class RoseWebView extends StatefulWidget {
-  const RoseWebView({super.key});
+  const RoseWebView({super.key, this.initialRoute = '/'});
+
+  final String initialRoute;
 
   @override
   State<RoseWebView> createState() => _RoseWebViewState();
@@ -2611,6 +2615,7 @@ class RoseWebView extends StatefulWidget {
 
 class _RoseWebViewState extends State<RoseWebView> {
   late final WebViewController _controller;
+  bool _appliedInitial = false;
 
   @override
   void initState() {
@@ -2619,6 +2624,14 @@ class _RoseWebViewState extends State<RoseWebView> {
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(const Color(0xFFFFFFFF))
       ..setNavigationDelegate(NavigationDelegate(
+        onPageFinished: (url) {
+          if (_appliedInitial || widget.initialRoute == '/') return;
+          _appliedInitial = true;
+          final route = jsonEncode(widget.initialRoute);
+          _controller.runJavaScript(
+            "try { history.pushState(null, '', $route); } catch (e) {} if (window.__rosetack && window.__rosetack.navigate) window.__rosetack.navigate($route);",
+          );
+        },
         onNavigationRequest: (request) {
           final uri = Uri.tryParse(request.url);
           if (uri == null) return NavigationDecision.prevent;
@@ -2708,7 +2721,7 @@ ${appDart.hide ? appDart.hide.split('\n').map((l) => `      ${l}`).join('\n') : 
   @override
   Widget build(BuildContext context) {`;
   const appReturn = webview
-    ? `    return const RoseWebView();`
+    ? `    return RoseWebView(initialRoute: roseDeepLinkRoute(WidgetsBinding.instance.platformDispatcher.defaultRouteName));`
     : `    return MaterialApp(
       title: 'rosetack',
       navigatorKey: rosetackNavigatorKey,
