@@ -369,11 +369,20 @@ export function rewriteStateWrites(
     let opLen = 1;
     for (const a of COMPOUND) if (after.startsWith(a)) { op = a.slice(0, -1); opLen = 2; break; }
     const isAssign = op !== null || /^=(?!=)/.test(after);
-    // A `)` predecessor is an `if (test) count += 1` / `while (n) total = 0` body without
-    // braces - still a statement.
-    if (isAssign && (['', ';', '{', '}', ')', '=>'].includes(p) || LABEL.test(src))) {
+    // A `(` predecessor is a write in a ternary arm (`flag ? (flag = false) : ...`),
+    // and `?`/`:` are the arms themselves. `)` is an unbraced if/while body.
+    const statementPos = ['', ';', '{', '}', ')', '(', '?', ':', '=>'].includes(p) || LABEL.test(src);
+    if (isAssign && statementPos) {
       const valueStart = end + gap + opLen;
-      const stop = rhsEnd(valueStart);
+      let stop = rhsEnd(valueStart);
+      // In a parenthesized arm the RHS stops at that arm's `)`; the outer
+      // expression keeps its `? :` shape and both arms get their own setter.
+      if (p === '(' || p === '?' || p === ':') {
+        const paren = code.indexOf(')', valueStart);
+        const newline = code.indexOf('\n', valueStart);
+        const armEnd = paren < 0 ? (newline < 0 ? code.length : newline) : paren;
+        stop = Math.min(stop, armEnd);
+      }
       const rhs = code.slice(valueStart, stop).trim();
       if (rhs) {
         // `n = ++n` is the increment wearing two hats: the assignment branch grabs the
@@ -388,7 +397,10 @@ export function rewriteStateWrites(
           }
         }
         take(spell(name, op === null ? rhs : `${name}() ${op} (${rhs})`), true);
+        // Keep the arm's closing `)` when the value stopped there: the outer
+        // expression still needs it, or the next arm's setter swallows it.
         i = stop;
+        if (code[i] === ')') { take(')', true); i++; }
         continue;
       }
     }

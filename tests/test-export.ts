@@ -674,6 +674,17 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     assert(xApp.includes('struct RoseAlertView') && xApp.includes('UIAlertController') && xApp.includes('RoseKit.roseModalTitle'), 'xcode: the modal rides an alert cover wired to the kit options');
     assert(xApp.includes('fullScreenCover(isPresented: Binding(get: { RoseKit.roseScanRequested }') && xApp.includes('struct RoseScannerView') && xApp.includes('DataScannerViewController'), 'xcode: the app presents the DataScanner cover and the kit ships the scanner view');
     assert(xKit.includes('RoseKit.roseScanRequested = true'), 'xcode: the scan bridge flips the request flag the app observes');
+  // A component's bare `$state` write must be an app setter in both desktop trees:
+  // callifyBareReads used to leave `RoseTheme.bool(app.v(...)) = ...` behind.
+  {
+    const cs = await exportProject('dotnet', example, { apiBase: 'x', outRoot: join(scratch, 'component-write-dotnet') });
+    const csPanel = readFileSync(join(cs.outDir, 'Components', 'PanelView.cs'), 'utf8');
+    assert(csPanel.includes('app.Set(instanceId + ":open", !RoseTheme.Bool(app.V(instanceId + ":open")));') && !/RoseTheme\.Bool\([^\n]*\)\s*=(?!=)/.test(csPanel), 'dotnet: a component state write targets the app setter, never a read call');
+
+    const jr = await exportProject('java', example, { apiBase: 'x', outRoot: join(scratch, 'component-write-java') });
+    const jPanel = readFileSync(join(jr.outDir, 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'components', 'PanelView.java'), 'utf8');
+    assert(jPanel.includes('app.set(instanceId + ":open", !RoseTheme.bool(app.v(instanceId + ":open")));') && !/RoseTheme\.bool\([^\n]*\)\s*=(?!=)/.test(jPanel), 'java: a component state write targets the app setter, never a read call');
+  }
   // the exported Swing tree must actually COMPILE. The shape gate above reads the tree …
   {
     const jdkOk = (() => {

@@ -33,6 +33,7 @@ import { parseSvg, opsToPathData, wpfFill, type SvgShape } from './svg-path.js';
 import { bakeRouteStates, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteMemberReads, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteStringMethods, collectForms, formFieldKey, type FormInfo, persistKeys, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent } from './state-ops.js';
 import { translateExpr, rewriteToFixedCalls, type ExprDialect, matchArrow } from './expr-ir.js';
 import { rewriteLoweredLogicalAssign, rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, effectBodies, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
+import { rewriteStateWrites } from '../compiler/state-writes.js';
 import { rewriteNativeCalls, literalOptions, nativeUsage, type NativeCapability } from './native-api.js';
 import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
 
@@ -7112,6 +7113,11 @@ function rewriteNetSearchWrites(body: string, isState: (key: string) => boolean)
 }
 
 function translateBody(body: string, file: string, stateNames: string[], known: Set<string>, stateTypes: Map<string, string>, warnings: string[], keepAwait = false, pageFields: string[] = []): string {
+  // Script functions can carry bare `$state` writes (`open = !open`) that the export IR
+  // does not canonicalize. Spell them through the app setter before callifyBareReads
+  // turns the LEFT-HAND SIDE into RoseTheme.Bool(app.V(...)), which cannot be assigned.
+  const states = new Set(stateNames);
+  body = rewriteStateWrites(body, (name) => states.has(name), (name, expr) => `set${name.charAt(0).toUpperCase()}${name.slice(1)}(${expr})`);
   // esbuild lowers `x ||= y` to `x || (x = y)`; C# accepts neither side.
   body = rewriteLoweredLogicalAssign(body, (read, op, rhs) => {
     const key = /app\.V\("([^"]+)"\)/.exec(read)?.[1] ?? (stateNames.includes(read) ? read : null);

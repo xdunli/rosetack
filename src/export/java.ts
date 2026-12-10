@@ -32,6 +32,7 @@ import { parseSvg, opsToPathData, type SvgOp, type SvgShape } from './svg-path.j
 import { bakeRouteStates, chunkLiteral, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, awaitHeadIsLiteral, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, rewriteStringMethods, rewriteForOf, rewriteLoweredLogicalAssign, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
 import { translateExpr, rewriteToFixedCalls, matchArrow, type ExprDialect } from './expr-ir.js';
 import { receiverStartAtDot, rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, effectBodies } from './state-ops.js';
+import { rewriteStateWrites } from '../compiler/state-writes.js';
 import { rewriteNativeCalls, literalOptions, nativeUsage, type NativeCapability } from './native-api.js';
 import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
 
@@ -6741,6 +6742,10 @@ function javaReceiverStart(s: string): number {
 
 
 function translateBody(body: string, file: string, stateNames: string[], known: Set<string>, stateTypes: Map<string, string>, warnings: string[], nullable: Set<string> = new Set()): string {
+  // Bare `$state` writes in script functions need the app setter: callifyBareReads
+  // would otherwise turn the target into RoseTheme.bool(app.v(...)) = ... (unexpected type).
+  const states = new Set(stateNames);
+  body = rewriteStateWrites(body, (name) => states.has(name), (name, expr) => `set${name.charAt(0).toUpperCase()}${name.slice(1)}(${expr})`);
   // esbuild lowers `x ||= y` to `x || (x = y)`; Java accepts neither side.
   body = rewriteLoweredLogicalAssign(body, (read, op, rhs) => {
     const key = /app\.v\("([^"]+)"\)/.exec(read)?.[1] ?? (stateNames.includes(read) ? read : null);
