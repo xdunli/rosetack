@@ -123,6 +123,16 @@ const hasCargo = (): boolean => {
   }
   return CARGO_BIN !== undefined;
 };
+/** wry's Linux backend cannot link without webkit2gtk. Probe that system
+ *  library before cargo compiles the whole wry/tao dependency graph: without
+ *  the library the build can only fail, and paying minutes for the failure
+ *  proves nothing about the exporter. */
+const wrySystemReady = (): boolean => {
+  if (process.platform !== 'linux') return true;
+  return ['webkit2gtk-4.1', 'webkit2gtk-4.0'].some(
+    (pkg) => spawnSync('pkg-config', ['--exists', pkg], { stdio: 'ignore' }).status === 0,
+  );
+};
 /** Run one cargo integration test in an exported crate and assert it passes.
  *  A host without rustc cannot prove anything about the generated crate, so
  *  the run is skipped and `hasCargo()` names the missing gate in the report -
@@ -10690,6 +10700,8 @@ export function total(items: LineItem[]): number {
     const cargoBin = cargoPaths.map((c) => spawnSync(c, ['--version'], { encoding: 'utf8' })).find((r) => !r.error);
     if (!cargoBin) {
       console.log('ok - no cargo toolchain on PATH, so the desktop shell is not compiled here (cargo build --release)');
+    } else if (!wrySystemReady()) {
+      console.log('ok - wry system libraries (webkit2gtk) absent on this host - the compile gate is skipped before the build');
     } else {
       const cargo = cargoPaths.find((c) => !spawnSync(c, ['--version'], { encoding: 'utf8' }).error)!;
       const built = spawnSync(cargo, ['build', '--release'], { cwd: rdEx.outDir, encoding: 'utf8', timeout: 600_000 });

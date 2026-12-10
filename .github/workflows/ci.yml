@@ -57,6 +57,10 @@ jobs:
       - name: Run the export suite
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+          # The export gate compiles generated crates to run their semantics,
+          # not to ship an optimized binary. opt-level 0 halves a cold crate
+          # build while preserving release's overflow behavior.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
         run: ROSETACK_GROUP=export node tests/test-all.mjs
 
   cli:
