@@ -1,0 +1,24 @@
+<script>
+  // A server-sent event stream: $sse owns the text/event-stream headers, the
+  // heartbeat (0 here - the demo closes at once), the writer's disconnect
+  // signal, and the one close path. The server pipes this body instead of
+  // buffering it (see the prod/serve exits). ?slow=1 keeps the stream open
+  // briefly so a test can prove the first event arrives early.
+  export async function GET(req: Request) {
+    const slow = new URL(req.url).searchParams.get('slow') === '1';
+    if (!slow) {
+      return $sse((sse) => {
+        sse.event('progress', { step: 1 }, { id: '1' });
+        sse.send({ done: true }, { id: '2' });
+      }, { heartbeat: 0 });
+    }
+    return $sse(async (sse) => {
+      sse.send('first');
+      await Promise.race([
+        new Promise((resolve) => setTimeout(resolve, 500)),
+        new Promise<void>((resolve) => sse.onClose(resolve)),
+      ]);
+      sse.send('second');
+    }, { heartbeat: 0 });
+  }
+</script>

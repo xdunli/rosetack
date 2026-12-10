@@ -81,6 +81,31 @@ declare function $sessionCookie(
  *  the gate a desktop shell puts in front of a convenience switch. */
 declare function $isLocal(request?: Request): boolean;
 
+interface SSEEventOptions {
+  event?: string;
+  id?: string;
+  retry?: number;
+}
+
+interface SSEWriter {
+  readonly closed: boolean;
+  readonly signal: AbortSignal;
+  readonly lastEventId: string;
+  send(data: unknown, opts?: SSEEventOptions): boolean;
+  event(name: string, data: unknown, opts?: Omit<SSEEventOptions, 'event'>): boolean;
+  comment(text: string): boolean;
+  close(): void;
+  onClose(fn: () => void): () => void;
+  drain(): Promise<void>;
+}
+
+/** A server-sent events Response: text/event-stream, no buffering, heartbeats,
+ *  client-disconnect cancellation, and one close handler per stream. */
+declare function $sse(
+  run: (sse: SSEWriter) => void | Promise<void>,
+  init?: { heartbeat?: number; retry?: number; lastEventId?: string; headers?: HeadersInit; status?: number },
+): Response;
+
 /** Run once after the client has adopted the server's DOM. */
 declare function onMount(fn: () => void): void;
 

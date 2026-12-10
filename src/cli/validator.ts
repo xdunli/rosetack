@@ -17,6 +17,19 @@ export function responseEtag(response: { headers: Headers }, raw: Buffer): strin
   return response.headers.get('etag') ?? contentEtag(raw);
 }
 
+/** An HTTP-date for a file mtime (the Last-Modified header). */
+export function lastModified(mtimeMs: number): string {
+  return new Date(Math.floor(mtimeMs / 1000) * 1000).toUTCString();
+}
+
+/** RFC 9110 §13.1.3: only consulted when If-None-Match is absent. */
+export function ifModifiedSince(header: string | string[] | undefined | null, mtimeMs: number): boolean {
+  if (!header) return false;
+  const at = Date.parse(Array.isArray(header) ? header.join(',') : header);
+  if (!Number.isFinite(at)) return false;
+  return Math.floor(mtimeMs / 1000) <= Math.floor(at / 1000);
+}
+
 /** RFC 9110 §13.1.2: `If-None-Match` is a list, `*` matches any current
  *  representation, and the comparison is weak - the `W/` prefix is not part of
  *  the identity, so a client that echoed a strong tag still revalidates. */

@@ -18,25 +18,23 @@ import { generatePWA, injectPwaHead, type PwaOptions } from '../pwa.js';
 import { beginStageBatch, endStageBatch } from '../export/desktop-shell.js';
 import { AI_PROMPT } from './prompt.js';
 import { createEdgeHandler } from './edge.js';
-import { runShutdownHooks } from './shutdown.js';
+import { drainServer, runShutdownHooks } from './shutdown.js';
 import { requestOrigin } from './origin.js';
 import { hotVaryValues } from './hot-vary.js';
-import { ifNoneMatch, responseEtag } from './validator.js';
+import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
+import { applyServerTimeouts, createHttpServer, readBodyBounded, resolveServerOptions, trackResponseWrites, SERVER_TIMEOUT_DEFAULTS, type TlsOptions } from './server-options.js';
+import { pickContentEncoding, shouldCompressResponse } from './compression.js';
+import { ifRangeAllows, parseByteRanges } from './range.js';
+import { isEventStream, pipeWebResponse } from './stream.js';
 
 import type * as ts from 'typescript';
 
 // --- wire performance: compression + conditional caching (stdlib only) --- The Go binary already compresses; the Node server must match.
 type Encoding = 'br' | 'gzip' | 'deflate';
 
-function pickEncoding(req: any): Encoding | null {
-  const ae: string = req.headers['accept-encoding'] || '';
-  // Trade-off: substring match, no q-value parsing - every browser that sends
-  if (ae.includes('br')) return 'br';
-  if (ae.includes('gzip')) return 'gzip';
-  if (ae.includes('deflate')) return 'deflate';
-  return null;
-
+function pickEncoding(req: any, size = Number.POSITIVE_INFINITY): Encoding | null {
+  return pickContentEncoding(String(req.headers?.['accept-encoding'] || ''), size) as Encoding | null;
 }
 
 // Vary is a list header, and two independent parties write it: the framework negotiates the
@@ -69,7 +67,7 @@ function createCompressor(enc: Encoding): zlib.Gzip | zlib.Deflate | zlib.Brotli
 // Formats that are already compressed.
 const NO_COMPRESS_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.avif', '.gif', '.ico',
-  '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.pdf', '.zip', '.gz', '.br',
+  '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.m4a', '.ogg', '.wav', '.pdf', '.zip', '.gz', '.br',
 ]);
 
 // Extensions a vanished watch target must carry to count as a deleted source
@@ -129,7 +127,7 @@ async function sendHtml(req: any, res: any, status: number, html: string, extraH
     res.end();
     return;
   }
-  const enc = devMode ? null : pickEncoding(req);
+  const enc = devMode ? null : pickEncoding(req, Buffer.byteLength(html));
   if (enc) {
     res.setHeader('Content-Encoding', enc);
     res.end(await compressAsync(enc, html));
@@ -156,6 +154,10 @@ function writeWebHeaders(web: any, res: any): void {
 
 
 async function sendWebResponse(req: any, web: any, res: any): Promise<void> {
+  if (isEventStream(web)) {
+    await pipeWebResponse(req, res, web, serverWriteTimeout);
+    return;
+  }
   const raw = Buffer.from(await web.arrayBuffer());
   writeWebHeaders(web, res);
   // Same dimension the streamed and buffered page branches declare: the worker that fronts
@@ -173,6 +175,17 @@ async function sendWebResponse(req: any, web: any, res: any): Promise<void> {
       res.end();
       return;
     }
+  }
+  const accept = String(req?.headers?.['accept-encoding'] || '');
+  const enc = shouldCompressResponse({ method: req?.method, status: web.status, headers: web.headers, acceptEncoding: accept, bodyLength: raw.length })
+    ? pickContentEncoding(accept, raw.length)
+    : null;
+  if (enc) {
+    const body = await compressAsync(enc, raw);
+    res.setHeader('Content-Encoding', enc);
+    res.setHeader('Content-Length', String(body.length));
+    res.end(body);
+    return;
   }
   res.end(raw);
 }
@@ -263,34 +276,6 @@ function cacheState(res: any, state: 'HIT' | 'MISS' | 'STALE' | 'REVALIDATED'): 
   if (CACHE_STATE_HEADER) res.setHeader('x-rosetack-cache', state);
 }
 
-/**
- * One byte range, in the inclusive form HTTP states it. `null` sends the whole
- * file (a legal answer to any range request); `'invalid'` answers 416 so a
- * media element learns the real size and restarts. Multi-range is answered
- * with the full body rather than assembling a multipart response.
- */
-function parseByteRange(header: string, size: number): { start: number; end: number } | 'invalid' | null {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
-  if (!m) return null;
-  const [, from, to] = m;
-  if ((!from && !to) || !size) return 'invalid';
-  let start: number;
-  let end: number;
-  if (!from) {
-    const suffix = Number(to);
-    if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid';
-    start = Math.max(0, size - suffix);
-    end = size - 1;
-  } else {
-    start = Number(from);
-    end = to ? Number(to) : size - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return 'invalid';
-    if (start >= size) return 'invalid';
-    if (end >= size) end = size - 1;
-  }
-  return { start, end };
-}
-
 const __portArg = process.argv.find((a) => a === '--port' || a.startsWith('--port='));
 if (__portArg) {
   const __v = __portArg.includes('=') ? __portArg.slice('--port='.length) : process.argv[process.argv.indexOf(__portArg) + 1];
@@ -307,6 +292,11 @@ const SRC_DIR = process.argv[3] && !process.argv[3].startsWith('-') ? path.resol
 const OUT_DIR = path.join(process.cwd(), 'dist');
 
 const PORT = Number(process.env.PORT) || 3000;
+
+// Set by each long-running command from its resolved server options; the
+// handlers below are shared by dev, preview, and serve.
+let serverWriteTimeout: number = SERVER_TIMEOUT_DEFAULTS.writeTimeout;
+let serverReadBodyTimeout: number = SERVER_TIMEOUT_DEFAULTS.readBodyTimeout;
 
 // Import dist/server.js, cached until the file changes on disk. Preview and serve never rebuild, so they import dist/server.js itself.
 let serverModule: any = null;
@@ -975,7 +965,7 @@ function enumerateParams(pattern: string, names: string[], raw: Record<string, u
   });
 }
 
-const ASSET_EXT = new Set(['.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.woff', '.woff2', '.txt', '.xml']);
+const ASSET_EXT = new Set(['.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.m4a', '.ogg', '.wav', '.pdf', '.wasm', '.map', '.txt', '.xml']);
 
 function pageHeaders(ssrModule: any, pathname: string, nonce = ''): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -1030,23 +1020,7 @@ const MAX_BODY = Number(process.env.rosetack_MAX_BODY) || 1024 * 1024;
  * small response instead of a 10 GB buffer.
  */
 function readBody(req: any, res: any, onDone: (body: any) => void): void {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  let refused = false;
-  req.on('data', (c: Buffer) => {
-    if (refused) return;
-    size += c.length;
-    if (size > MAX_BODY) {
-      refused = true;
-      res.statusCode = 413;
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.end(`Payload too large (limit ${MAX_BODY} bytes)`);
-      return;
-    }
-    chunks.push(c);
-  });
-  req.on('end', () => { if (!refused) onDone(Buffer.concat(chunks)); });
-  req.on('error', () => {});
+  readBodyBounded(req, res, serverReadBodyTimeout, MAX_BODY, onDone);
 }
 
 /**
@@ -1637,31 +1611,29 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
             ssrModule.setQuery?.(queryOf(req.url));
             if ((req.method || 'GET') !== 'GET') ssrModule.invalidateRenderCache?.();
             let apiRes = await ssrModule.handleApi(reqMethod, apiPath, request);
+            // An event stream is never buffered: hand the body to the socket as
+            // it is produced, and let the reader cancel on disconnect.
+            let apiHook = hookCtx;
+            if (isEventStream(apiRes)) {
+              if (apiHook) {
+                apiRes = await ssrModule.runResponseHooks(apiHook, apiRes);
+                apiHook = null;
+              }
+              if (isEventStream(apiRes)) {
+                await pipeWebResponse(req, res, apiRes, serverWriteTimeout);
+                return;
+              }
+            }
  // the JSON half of an app is the most-polled dynamic document there is, and it used to be
  // the one buffered exit with no validator at all.
-            const apiRaw = Buffer.from(await apiRes.arrayBuffer());
-            if (hookCtx) {
+            let apiRaw = Buffer.from(await apiRes.arrayBuffer());
+            if (apiHook) {
               const hooked = await ssrModule.runResponseHooks(
-                hookCtx,
+                apiHook,
                 new Response(apiRaw, { status: apiRes.status, headers: apiRes.headers }),
               );
               apiRes = hooked;
-              if (!hooked.bodyUsed) {
-                const hookedRaw = Buffer.from(await hooked.arrayBuffer());
-                writeWebHeaders(apiRes, res);
-                res.statusCode = apiRes.status;
-                if (hookedRaw.length > 0) {
-                  const apiEtag = responseEtag(apiRes, hookedRaw);
-                  res.setHeader('ETag', apiEtag);
-                  if ((reqMethod === 'GET' || reqMethod === 'HEAD') && ifNoneMatch(req.headers['if-none-match'], apiEtag)) {
-                    res.statusCode = 304;
-                    res.end();
-                    return;
-                  }
-                }
-                res.end(hookedRaw);
-                return;
-              }
+              if (!hooked.bodyUsed) apiRaw = Buffer.from(await hooked.arrayBuffer());
             }
             writeWebHeaders(apiRes, res);
             res.statusCode = apiRes.status;
@@ -1674,7 +1646,18 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
                 return;
               }
             }
-            res.end(apiRaw);
+            const apiAccept = String(req.headers['accept-encoding'] || '');
+            const apiEnc = shouldCompressResponse({ method: reqMethod, status: apiRes.status, headers: apiRes.headers, acceptEncoding: apiAccept, bodyLength: apiRaw.length })
+              ? pickContentEncoding(apiAccept, apiRaw.length)
+              : null;
+            if (apiEnc) {
+              const body = await compressAsync(apiEnc, apiRaw);
+              res.setHeader('Content-Encoding', apiEnc);
+              res.setHeader('Content-Length', String(body.length));
+              res.end(body);
+            } else {
+              res.end(apiRaw);
+            }
           } catch (err) {
             console.error(`rosetack: ${req.method} ${req.url} api handler failed:`, err instanceof Error ? err.stack ?? err.message : String(err));
             // A throw after the headers went out (a bad header value, a body stream that
@@ -1828,6 +1811,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           'Content-Type': types[ext] || 'application/octet-stream',
           'Cache-Control': devMode ? 'no-cache' : rev ? `public, max-age=0, stale-while-revalidate=${rev.seconds}` : 'public, max-age=3600',
           'ETag': entry.etag,
+          'Last-Modified': lastModified(entry.mtimeMs),
         };
         if (ext === '.html') Object.assign(fileHeaders, pageHeaders(ssrModule, pathnameOf(req.url)));
         let status = 200;
@@ -1841,7 +1825,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         // After the route headers and the response hooks: an app-declared Vary must not
         // drop the negotiated-encoding dimension (and vice versa) …
         addVary(res, 'Accept-Encoding');
-        if (ifNoneMatch(req.headers['if-none-match'], entry.etag)) {
+        if (ifNoneMatch(req.headers['if-none-match'], entry.etag) || (!req.headers['if-none-match'] && ifModifiedSince(req.headers['if-modified-since'], entry.mtimeMs))) {
           res.statusCode = 304;
           res.end();
           return;
@@ -1849,25 +1833,26 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         // A <video>/<audio> seeks by asking for bytes: 206 with Content-Range,
         // and 416 with the size when the offset is past the end. Only the
         // identity representation is sliced - an encoded body has other offsets.
-        if (req.headers.range) {
-          const range = parseByteRange(String(req.headers.range), entry.raw.length);
-          if (range === 'invalid') {
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (req.headers.range && ifRangeAllows(req.headers['if-range'], entry.etag, entry.mtimeMs)) {
+          const parsed = parseByteRanges(String(req.headers.range), entry.raw.length);
+          if (parsed.kind === 'invalid') {
             res.statusCode = 416;
             res.setHeader('Content-Range', `bytes */${entry.raw.length}`);
             res.setHeader('Content-Length', '0');
             res.end();
             return;
           }
-          if (range) {
+          // A single range answers 206; multiple ranges answer the whole file.
+          if (parsed.kind === 'ranges' && parsed.ranges.length === 1) {
+            const range = parsed.ranges[0]!;
             res.statusCode = 206;
-            res.setHeader('Accept-Ranges', 'bytes');
             res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${entry.raw.length}`);
             res.setHeader('Content-Length', String(range.end - range.start + 1));
             res.end(entry.raw.subarray(range.start, range.end + 1));
             return;
           }
         }
-        res.setHeader('Accept-Ranges', 'bytes');
         const enc = devMode ? null : entry.compressible ? pickEncoding(req) : null;
         res.statusCode = status;
         if (enc) {
@@ -2140,6 +2125,55 @@ function compilerFingerprint(): string {
   return 'unknown';
 }
 
+/** --tls --cert <pem> --key <pem> [--passphrase <text>] for the Node servers. */
+function tlsFromFlags(): TlsOptions | undefined {
+  if (!argv.includes('--tls')) return undefined;
+  const cert = flagArg('--cert');
+  const key = flagArg('--key');
+  if (!cert || !key) throw new Error('rosetack: --tls needs --cert <pem> and --key <pem>');
+  const passphrase = flagArg('--passphrase');
+  return { cert, key, ...(passphrase ? { passphrase } : {}) };
+}
+
+function serverScheme(tls: TlsOptions | null | undefined): 'http' | 'https' {
+  return tls ? 'https' : 'http';
+}
+
+/**
+ * One signal path for every long-running Node server: first signal drains,
+ * a second is ignored (the deadline owns the exit), and a deadline forces
+ * the sockets closed. Exit 1 reports a forced shutdown.
+ */
+function installServerLifecycle(
+  server: any,
+  timeoutMs: number,
+  label: string,
+  hooks?: () => Promise<unknown>,
+  onDrain?: () => void,
+): void {
+  let stopping = false;
+  const stop = (signal: string) => {
+    if (stopping) return;
+    stopping = true;
+    console.log(`rosetack: ${signal} - draining ${label}`);
+    void drainServer(server, {
+      reason: signal,
+      timeoutMs,
+      hooks,
+      onDrain,
+      log: (message) => console.log('rosetack:', message),
+    }).then((result) => {
+      console.log(`rosetack: ${label} ${result.drained ? 'drained' : 'forced'} in ${result.durationMs}ms`);
+      process.exit(result.timedOut ? 1 : 0);
+    });
+  };
+  process.on('SIGINT', () => stop('SIGINT'));
+  process.on('SIGTERM', () => stop('SIGTERM'));
+  process.on('message', (message: any) => {
+    if (message && message.type === 'rosetack:shutdown') stop(String(message.signal || 'SIGTERM'));
+  });
+}
+
 async function dev(): Promise<void> {
   devMode = true;
   process.env.rosetack_DEV = '1';
@@ -2207,21 +2241,43 @@ async function dev(): Promise<void> {
     timeout = setTimeout(() => { void startDevBuild(); }, 50);
   });
 
-  const http = await import('http');
-  const server = http.createServer(devWrap(serveStatic(OUT_DIR, false, true)));
+  let config: any = {};
+  try { config = await loadConfig(SRC_DIR); } catch { /* build already reported it */ }
+  const serverOptions = resolveServerOptions({ https: tlsFromFlags() }, config.server ?? {});
+  const timeouts = serverOptions.timeouts;
+  serverWriteTimeout = timeouts.writeTimeout;
+  serverReadBodyTimeout = timeouts.readBodyTimeout;
+  const handler = devWrap(serveStatic(OUT_DIR, false, true));
+  const server = createHttpServer((req, res) => {
+    trackResponseWrites(res, timeouts.writeTimeout);
+    handler(req, res);
+  }, serverOptions.https);
+  applyServerTimeouts(server, timeouts);
+  installServerLifecycle(server, timeouts.shutdownTimeout, 'dev server', () => runShutdownHooks('dev signal'));
 
   listenFree(server, PORT, (port) => {
-    console.log('🌹 http://localhost:' + port);
+    console.log(`🌹 ${serverScheme(serverOptions.https)}://localhost:${port}`);
   });
 }
 
 async function preview(): Promise<void> {
   await build();
-  const http = await import('http');
-  const server = http.createServer(serveStatic(OUT_DIR, true));
+  let config: any = {};
+  try { config = await loadConfig(SRC_DIR); } catch { /* build already reported it */ }
+  const serverOptions = resolveServerOptions({ https: tlsFromFlags() }, config.server ?? {});
+  const timeouts = serverOptions.timeouts;
+  serverWriteTimeout = timeouts.writeTimeout;
+  serverReadBodyTimeout = timeouts.readBodyTimeout;
+  const handler = serveStatic(OUT_DIR, true);
+  const server = createHttpServer((req, res) => {
+    trackResponseWrites(res, timeouts.writeTimeout);
+    handler(req, res);
+  }, serverOptions.https);
+  applyServerTimeouts(server, timeouts);
+  installServerLifecycle(server, timeouts.shutdownTimeout, 'preview server', () => runShutdownHooks('preview signal'));
 
   listenFree(server, PORT, (port) => {
-    console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} preview at http://localhost:${port}`);
+    console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} preview at ${serverScheme(serverOptions.https)}://localhost:${port}`);
   });
 }
 
@@ -2230,6 +2286,11 @@ async function serve(): Promise<void> {
     console.error(`rosetack: ${OUT_DIR} has no server.js - run rosetack build first`);
     process.exit(1);
   }
+  // Parse and validate the transport flags before forking: a worker is the
+  // wrong place to discover a missing --cert, and the primary would otherwise
+  // exit 0 after the worker failed.
+  const cliTls = tlsFromFlags();
+  if (cliTls) resolveServerOptions({ https: cliTls });
   const cluster = (await import('node:cluster')).default as any;
   cluster.schedulingPolicy = cluster.SCHED_RR;
   const os = await import('node:os');
@@ -2244,27 +2305,52 @@ async function serve(): Promise<void> {
       }
     });
     let live = workers;
-    const stop = () => {
-      for (const w of Object.values<any>(cluster.workers ?? {})) w.kill();
-      setTimeout(() => process.exit(0), 5000).unref();
+    let stopping = false;
+    let failed = false;
+    let force: ReturnType<typeof setTimeout> | undefined;
+    const stop = (signal: string) => {
+      if (stopping) return;
+      stopping = true;
+      console.log(`rosetack: ${signal} - asking ${live} worker${live === 1 ? '' : 's'} to drain`);
+      for (const w of Object.values<any>(cluster.workers ?? {})) {
+        try { w.send({ type: 'rosetack:shutdown', signal }); } catch { w.kill(); }
+      }
+      force = setTimeout(() => {
+        console.error('rosetack: workers did not drain before the deadline - forcing exit');
+        for (const w of Object.values<any>(cluster.workers ?? {})) { try { w.kill('SIGKILL'); } catch { /* gone */ } }
+        process.exit(1);
+      }, 15_000);
+      force.unref();
     };
-    process.on('SIGTERM', stop);
-    process.on('SIGINT', stop);
-    cluster.on('exit', () => { if (--live <= 0) process.exit(0); });
-    console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} serve: ${workers} worker${workers > 1 ? 's' : ''} on http://localhost:${port} (cluster, bounded bodies, graceful shutdown, access log on stdout)`);
+    process.on('SIGTERM', () => stop('SIGTERM'));
+    process.on('SIGINT', () => stop('SIGINT'));
+    cluster.on('exit', (worker: any) => {
+      // A crash or a failed worker boot is not a clean shutdown: report it.
+      if (!stopping && worker?.exitedAfterDisconnect !== true) failed = true;
+      if (--live > 0) return;
+      if (force) clearTimeout(force);
+      process.exit(failed ? 1 : 0);
+    });
+    const scheme = argv.includes('--tls') ? 'https' : 'http';
+    console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} serve: ${workers} worker${workers > 1 ? 's' : ''} on ${scheme}://localhost:${port} (cluster, bounded bodies, graceful shutdown, access log on stdout)`);
     return;
   }
   
   process.on('disconnect', () => process.exit(0));
  
   let servicePlugins: any[] = [];
+  let serveConfig: any = {};
   try {
-    const serveConfig = await loadConfig(SRC_DIR);
+    serveConfig = await loadConfig(SRC_DIR);
     setExtraCsp(serveConfig.csp?.connectSrc ?? '', serveConfig.csp?.imgSrc ?? '');
-    servicePlugins = serveConfig.plugins.filter((p) => p && p.onServe);
+    servicePlugins = serveConfig.plugins.filter((p: any) => p && p.onServe);
   } catch (err) {
     console.error('rosetack: rosetack.config.js failed to load for the serve hooks:', err instanceof Error ? err.message : String(err));
   }
+  const serverOptions = resolveServerOptions({ https: cliTls }, serveConfig.server ?? {});
+  const timeouts = serverOptions.timeouts;
+  serverWriteTimeout = timeouts.writeTimeout;
+  serverReadBodyTimeout = timeouts.readBodyTimeout;
  
   const storeBridge = {
     install: (send: ((name: string, value: unknown) => void) | null) => {
@@ -2285,7 +2371,6 @@ async function serve(): Promise<void> {
   } catch (err) {
     console.error('rosetack: dist/server.js failed to load for the serve hooks:', err instanceof Error ? err.message : String(err));
   }
-  const http = await import('node:http');
   // T9: dynamic GET/HEAD rides the edge handler - the same compiled code the adapters run.
   const edgeReady = createEdgeHandler(OUT_DIR);
   // Warm every fixed dynamic route once per worker: the render memo is per-worker.
@@ -2329,9 +2414,10 @@ async function serve(): Promise<void> {
     if (!dynRouteSet || dynRouteSet.size !== list.length) dynRouteSet = new Set(list);
     return dynRouteSet;
   };
-  const server = http.createServer(async (req: any, res: any) => {
+  const server = createHttpServer(async (req: any, res: any) => {
     let bytesWritten = 0;
     const started = process.hrtime.bigint();
+    trackResponseWrites(res, timeouts.writeTimeout);
     if ((req.url || '').startsWith('/__rosetack_store')) return storeStream(req, res);
     try {
       if ((req.method === 'GET' || req.method === 'HEAD') && dynRoutesOf().has(pathnameOf(req.url || '/'))) {
@@ -2350,7 +2436,11 @@ async function serve(): Promise<void> {
         // The body below is content-negotiated on Accept-Encoding, so a cache must know the
         // response varies by it - the same header the static and streamed branches set.
         addVary(res, 'Accept-Encoding');
-        const htmlDoc = (response.headers.get('content-type') ?? '').startsWith('text/html');
+        if (isEventStream(response)) {
+          bytesWritten = await pipeWebResponse(req, res, response, timeouts.writeTimeout);
+          access();
+          return;
+        }
  // the validator no longer lives behind the text/html gate. A feed, a sitemap …
         if (response.body) {
           const raw = Buffer.from(await response.arrayBuffer());
@@ -2366,7 +2456,10 @@ async function serve(): Promise<void> {
               return;
             }
           }
-          const enc = htmlDoc && req.method === 'GET' ? pickEncoding(req) : null;
+          const accept = String(req.headers['accept-encoding'] || '');
+          const enc = shouldCompressResponse({ method: req.method, status: response.status, headers: response.headers, acceptEncoding: accept, bodyLength: raw.length })
+            ? pickContentEncoding(accept, raw.length)
+            : null;
           if (enc) {
             const body = await compressAsync(enc, raw);
             res.setHeader('Content-Encoding', enc);
@@ -2387,12 +2480,10 @@ async function serve(): Promise<void> {
       }
     } catch { /* any edge hiccup falls through to the proven pipeline */ }
     baseHandler(req, res);
-  });
-  server.requestTimeout = 30_000;
-  server.headersTimeout = 65_000;
-  server.keepAliveTimeout = 5_000;
+  }, serverOptions.https);
+  applyServerTimeouts(server, timeouts);
   listenFree(server, PORT, async (port) => {
-    console.log(`🌹 RoseTack worker ${process.pid} listening on http://localhost:${port}`);
+    console.log(`🌹 RoseTack worker ${process.pid} listening on ${serverScheme(serverOptions.https)}://localhost:${port}`);
     for (const p of servicePlugins) {
       try {
         await p.onServe({ port, workers, store: storeBridge });
@@ -2401,29 +2492,26 @@ async function serve(): Promise<void> {
       }
     }
   });
-  const stop = () => {
-    // Close the app's network listeners ($udp/$tcp/$listen) before draining.
-    try { (serverModule as { __stopNetwork?: () => void } | null)?.__stopNetwork?.(); } catch { /* best-effort */ }
-    // onShutdown first: close what onServe opened, then drain. A throwing
-    for (const p of servicePlugins) {
-      if (!p.onShutdown) continue;
-      try {
-        void Promise.resolve(p.onShutdown()).catch((err: unknown) => {
-          console.error('rosetack: plugin', p.name, 'onShutdown failed:', err instanceof Error ? err.message : err);
-        });
-      } catch (err) {
-        console.error('rosetack: plugin', p.name, 'onShutdown failed:', err instanceof Error ? err.message : err);
-      }
-    }
-    // App-registered hooks (an embedded database that must checkpoint and flush its WAL).
-    server.close(() => {
-      void runShutdownHooks('worker signal').finally(() => process.exit(0));
-    });
-    server.closeIdleConnections?.();
-    setTimeout(() => process.exit(0), 5000).unref();
-  };
-  process.on('SIGTERM', stop);
-  process.on('SIGINT', stop);
+  installServerLifecycle(
+    server,
+    timeouts.shutdownTimeout,
+    `worker ${process.pid}`,
+    async () => {
+      const pluginHooks = servicePlugins.map((p: any) => {
+        if (!p.onShutdown) return Promise.resolve();
+        return Promise.resolve()
+          .then(() => p.onShutdown())
+          .catch((err: unknown) => {
+            console.error('rosetack: plugin', p.name, 'onShutdown failed:', err instanceof Error ? err.message : err);
+          });
+      });
+      await Promise.all([runShutdownHooks('worker signal'), Promise.allSettled(pluginHooks)]);
+    },
+    () => {
+      // Close the app's network listeners ($udp/$tcp/$listen) before draining.
+      try { (serverModule as { __stopNetwork?: () => void } | null)?.__stopNetwork?.(); } catch { /* best-effort */ }
+    },
+  );
 }
 
 

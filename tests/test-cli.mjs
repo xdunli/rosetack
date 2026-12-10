@@ -1871,7 +1871,7 @@ try {
   assert(cliSrc.includes('const etag = responseEtag(web, raw);'), 'a short-circuiting middleware/hook Response publishes a content-derived validator (dev + preview)');
   assert(cliSrc.includes('const apiEtag = responseEtag(apiRes, apiRaw);'), 'an /api route answers conditional GETs under dev and preview too');
   assert(cliSrc.includes('const etag = responseEtag(response, raw);'), 'the serve worker validates every buffered edge response, not only the HTML it compresses');
-  assert(cliSrc.includes("const enc = htmlDoc && req.method === 'GET' ? pickEncoding(req) : null;"), 'compression stays HTML-only while the validator gate opens to every body');
+  assert(cliSrc.includes('shouldCompressResponse({ method: req.method, status: response.status') && cliSrc.includes('pickContentEncoding(accept, raw.length)'), 'dynamic compression negotiates q-values across compressible types, not only HTML');
   const prodSrc = fs.readFileSync(path.join(REPO, 'src/cli/prod-server.ts'), 'utf8');
   assert(!/W\/"\$\{raw\.length\}/.test(prodSrc), 'no length-derived validator is minted anywhere in the prod server');
   assert(prodSrc.includes('etag: responseEtag(response, raw),'), 'the warm render stores the validator the request path would have derived');

@@ -1409,6 +1409,30 @@ export interface rosetackConfig {
    * the default is 60ms, and 0 streams the shell immediately.
    */
   stream?: { shellDelayMs?: number };
+  /**
+   * Transport settings for the long-running Node servers (`dev`, `preview`,
+   * `serve`). Timeouts are milliseconds; 0 disables one only when explicit.
+   * `https` takes PEM certificate/key strings or file paths.
+   */
+  server?: {
+    timeouts?: {
+      headersTimeout?: number;
+      requestTimeout?: number;
+      writeTimeout?: number;
+      keepAliveTimeout?: number;
+      readBodyTimeout?: number;
+      shutdownTimeout?: number;
+    };
+    timeout?: {
+      headersTimeout?: number;
+      requestTimeout?: number;
+      writeTimeout?: number;
+      keepAliveTimeout?: number;
+      readBodyTimeout?: number;
+      shutdownTimeout?: number;
+    };
+    https?: { cert: string; key: string; passphrase?: string };
+  };
 }
 
 /**
@@ -1436,6 +1460,7 @@ export async function loadConfig(root: string): Promise<rosetackConfig> {
     csp: (mod.csp as CspConfig | undefined) ?? undefined,
     watch: (mod.watch as string[] | undefined) ?? undefined,
     stream: (mod.stream as { shellDelayMs?: number } | undefined) ?? undefined,
+    server: (mod.server as rosetackConfig['server'] | undefined) ?? undefined,
   };
 }
 
@@ -6048,7 +6073,7 @@ function compileSlot(acc: string): string {
   return `${acc} += String(children);\n`;
 }
 
-const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $isLocal, serializeRequestCookies, $store, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
+const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
 
 // BUG.md BF: a page's $state named like one of these makes esbuild alias the import to the
 // same short name as the local destructuring …

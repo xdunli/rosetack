@@ -3515,6 +3515,166 @@ export function serializeRequestCookies(): string[] | null {
   return bag && bag.length ? bag : null;
 }
 
+export interface SSEEventOptions {
+  /** The event name browsers dispatch (EventSource's addEventListener type). */
+  event?: string;
+  /** The id echoed back as Last-Event-ID after a reconnect. */
+  id?: string;
+  /** Reconnection delay hint, in milliseconds. */
+  retry?: number;
+}
+
+export interface SSEWriter {
+  readonly closed: boolean;
+  /** The Last-Event-ID the request carried (empty on a first connection). */
+  readonly lastEventId: string;
+  /** Aborts when the client disconnects or the stream closes. */
+  readonly signal: AbortSignal;
+  /** Write one event. Returns false when the stream is closed or backpressured. */
+  send(data: unknown, opts?: SSEEventOptions): boolean;
+  /** Write a named event (a shorthand for send with `event`). */
+  event(name: string, data: unknown, opts?: Omit<SSEEventOptions, 'event'>): boolean;
+  /** Write a comment line - the conventional heartbeat. */
+  comment(text: string): boolean;
+  /** End the stream and run every close handler exactly once. */
+  close(): void;
+  /** Run when the stream closes, whether from close() or a client disconnect. */
+  onClose(fn: () => void): () => void;
+  /** Resolve once the consumer has room for more (a no-op when it has). */
+  drain(): Promise<void>;
+}
+
+export interface SSEInit {
+  /** Heartbeat interval; 0 disables it. Defaults to 15 seconds. */
+  heartbeat?: number;
+  /** Initial reconnection delay hint, in milliseconds. */
+  retry?: number;
+  /** The Last-Event-ID the request carried, exposed to the handler as state. */
+  lastEventId?: string;
+  headers?: HeadersInit;
+  status?: number;
+}
+
+/**
+ * A server-sent events Response for an API route. The handler writes events
+ * through the writer; it can await sse.onClose() to stay open until the client
+ * leaves, and every write returns false once the stream is gone.
+ *
+ * ```rose
+ * export function GET() {
+ *   return $sse((sse) => {
+ *     sse.event('progress', { step: 1 });
+ *     sse.send('done', { id: '2' });
+ *   });
+ * }
+ * ```
+ */
+export function $sse(run: (sse: SSEWriter) => void | Promise<void>, init: SSEInit = {}): Response {
+  const encoder = new TextEncoder();
+  const abort = new AbortController();
+  const closeHandlers = new Set<() => void>();
+  let controller: ReadableStreamDefaultController<Uint8Array> | null = null;
+  let closed = false;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let pullWait: (() => void) | null = null;
+
+  const oneLine = (value: string): string => String(value).replace(/[\r\n]+/g, ' ');
+  const settle = () => {
+    if (closed) return;
+    closed = true;
+    if (heartbeat) clearInterval(heartbeat);
+    heartbeat = undefined;
+    abort.abort();
+    for (const fn of [...closeHandlers]) {
+      try { fn(); } catch { /* a close handler never breaks the stream */ }
+    }
+    closeHandlers.clear();
+    pullWait?.();
+    pullWait = null;
+  };
+  const enqueue = (text: string): boolean => {
+    if (closed) return false;
+    try {
+      controller?.enqueue(encoder.encode(text));
+      return (controller?.desiredSize ?? 0) > 0;
+    } catch {
+      settle();
+      return false;
+    }
+  };
+  const send = (data: unknown, opts: SSEEventOptions = {}): boolean => {
+    if (closed) return false;
+    let out = '';
+    if (opts.event) out += `event: ${oneLine(opts.event)}\n`;
+    if (opts.id !== undefined) out += `id: ${oneLine(String(opts.id))}\n`;
+    if (opts.retry !== undefined && Number.isFinite(opts.retry)) out += `retry: ${Math.max(0, Math.floor(opts.retry))}\n`;
+    const text = typeof data === 'string' ? data : JSON.stringify(data ?? null);
+    for (const line of String(text).split(/\r\n|\r|\n/)) out += `data: ${line}\n`;
+    return enqueue(out + '\n');
+  };
+  const writer: SSEWriter = {
+    get closed() { return closed; },
+    lastEventId: init.lastEventId ?? '',
+    signal: abort.signal,
+    send,
+    event(name, data, opts = {}) { return send(data, { ...opts, event: name }); },
+    comment(text) {
+      const lines = String(text).split(/\r\n|\r|\n/).map((line) => `: ${line}\n`).join('');
+      return enqueue(lines + '\n');
+    },
+    close() {
+      if (closed) return;
+      settle();
+      try { controller?.close(); } catch { /* already closed */ }
+    },
+    onClose(fn) {
+      if (closed) { fn(); return () => {}; }
+      closeHandlers.add(fn);
+      return () => closeHandlers.delete(fn);
+    },
+    drain() {
+      if (closed || (controller?.desiredSize ?? 1) > 0) return Promise.resolve();
+      return new Promise<void>((resolve) => { pullWait = resolve; });
+    },
+  };
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+      if (init.retry !== undefined && Number.isFinite(init.retry)) enqueue(`retry: ${Math.max(0, Math.floor(init.retry))}\n\n`);
+      const every = init.heartbeat ?? 15_000;
+      if (every > 0) {
+        heartbeat = setInterval(() => {
+          if (!writer.comment('hb')) settle();
+        }, every);
+        (heartbeat as unknown as { unref?: () => void }).unref?.();
+      }
+      void Promise.resolve()
+        .then(() => run(writer))
+        .catch((err) => {
+          send({ error: err instanceof Error ? err.message : String(err) }, { event: 'error' });
+        })
+        .finally(() => writer.close());
+    },
+    pull() {
+      const wake = pullWait;
+      pullWait = null;
+      wake?.();
+    },
+    cancel() {
+      settle();
+    },
+  });
+
+  const headers = new Headers({
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-cache, no-transform',
+    'x-accel-buffering': 'no',
+  });
+  if (init.headers) for (const [k, v] of new Headers(init.headers)) headers.set(k, v);
+  return new Response(stream, { status: init.status ?? 200, headers });
+}
+
 export function reportVitals(): void {
   if (typeof window === 'undefined' || typeof performance === 'undefined') return;
   const live: Record<string, number> = {};

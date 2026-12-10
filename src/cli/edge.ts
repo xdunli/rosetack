@@ -52,6 +52,8 @@ type ServerModule = {
 
 
 export { onShutdown, runShutdownHooks, shutdownHookCount } from './shutdown.js';
+export { corsMiddleware, csrfMiddleware, csrfToken, verifyCsrfToken, rateLimitMiddleware, cookieValue } from './middleware.js';
+export type { CorsOptions, CsrfOptions, RateLimitOptions, MiddlewareHooks } from './middleware.js';
 
 // CSRF guard: a state-changing request that did not come from this site is refused before middleware, hooks and routing see it.
 function crossSiteWrite(request: Request): Response | null {

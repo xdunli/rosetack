@@ -377,6 +377,8 @@ Handlers return a plain object, a standard `Response`, or nothing for `204`. The
 
 `prerender = true` bakes the `GET` body into `dist/api/<route>.json`, which the Go binary can serve without Node.js. Dynamic API handlers run on Node.js and Edge.
 
+Server-sent events are a `Response` too: `$sse((sse) => { sse.event('progress', { step: 1 }); })` answers `text/event-stream` with no buffering, a heartbeat, `Last-Event-ID`, and a disconnect signal. The handler can `await` `sse.onClose()` to stay open until the client leaves; every write returns `false` once it is gone.
+
 <div align="center">
 
 ![A baked API route returning a JSON response](assets/api-json.png)
@@ -649,7 +651,7 @@ If a CDN or WAF rewrites documents, a hash can no longer match. Routes can opt i
 </script>
 ```
 
-The route becomes dynamic because a nonce is minted per response. The Node server, Edge adapter, and Go binary read the same build-time header configuration. A CSRF guard checks the origin of state-changing requests before middleware runs.
+The route becomes dynamic because a nonce is minted per response. The Node server, Edge adapter, and Go binary read the same build-time header configuration. A CSRF guard checks the origin of state-changing requests before middleware runs. Opt-in middleware factories (`corsMiddleware`, `csrfMiddleware`, `rateLimitMiddleware`) are exported from `rosetack/edge` for `rosetack.config.js` when a project needs CORS headers, signed tokens, or a per-key request budget beyond the per-route `limit`.
 
 ## Post-quantum cryptography
 
@@ -728,7 +730,7 @@ In `split` mode:
 | `npm run build:go` | Single binary | Embedded site and precompressed bytes |
 | Static hosting | CDN or object storage | Documents, assets, precompressed files only |
 
-`serve` uses `cluster` to start one worker per CPU, sets request and keep-alive timeouts, limits body size, and drains in-flight requests on shutdown.
+`serve` uses `cluster` to start one worker per CPU, sets request and keep-alive timeouts, limits body size, and drains in-flight requests on shutdown. `server.timeouts` in `rosetack.config.js` (or `ROSETACK_REQUEST_TIMEOUT`, `ROSETACK_HEADERS_TIMEOUT`, `ROSETACK_WRITE_TIMEOUT`, `ROSETACK_KEEP_ALIVE_TIMEOUT`, `ROSETACK_READ_BODY_TIMEOUT`, `ROSETACK_SHUTDOWN_TIMEOUT`) overrides the safe defaults. TLS is `serve --tls --cert <pem> --key <pem>` or `server.https = { cert, key }`; the production server reads `ROSETACK_TLS_CERT` / `ROSETACK_TLS_KEY`.
 
 The Go binary provides:
 
@@ -963,6 +965,7 @@ npm run test:all
 npm run test:cli
 npm run test:e2e
 npm run test:edge
+npm run test:server
 npm run test:go
 npm run test:roseui
 npm run test:roseui:runtime

@@ -13,9 +13,13 @@ import { fnv1a32 } from '../hash.js';
 import { createEdgeHandler } from './edge.ts';
 import { requestOrigin } from './origin.ts';
 import { hotVaryValues } from './hot-vary.js';
-import { ifNoneMatch, responseEtag } from './validator.js';
+import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
-import { onShutdown, runShutdownHooks } from './shutdown.ts';
+import { drainServer, onShutdown, runShutdownHooks } from './shutdown.ts';
+import { applyServerTimeouts, createHttpServer, resolveServerOptions, trackResponseWrites } from './server-options.js';
+import { pickContentEncoding, shouldCompressResponse } from './compression.js';
+import { ifRangeAllows, parseByteRanges } from './range.js';
+import { isEventStream, pipeWebResponse } from './stream.js';
 
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
 const brotliFast = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } };
@@ -208,8 +212,8 @@ function invalidateHot(): void {
 const gzipFallback: zlib.ZlibOptions = { level: 6 };
 
 function pickEncoding(raw: Buffer, accept: string): 'br' | 'gzip' | null {
-  if (raw.length <= 1024) return null;
-  return /br\b/i.test(accept) ? 'br' : /gzip\b/i.test(accept) ? 'gzip' : null;
+  const enc = pickContentEncoding(accept, raw.length);
+  return enc === 'deflate' ? null : enc;
 }
 
 // Vary is a list header, and two independent parties write it: the server negotiates the
@@ -224,7 +228,7 @@ function addVary(res: http.ServerResponse, dim: string): void {
 
 const NO_COMPRESS_EXT = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.avif', '.gif', '.ico',
-  '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.pdf', '.zip', '.gz', '.br',
+  '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.m4a', '.ogg', '.wav', '.pdf', '.zip', '.gz', '.br',
 ]);
 
 /**
@@ -490,7 +494,17 @@ const TYPES: Record<string, string> = {
   '.jpg': 'image/jpeg',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
   '.woff2': 'font/woff2',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.wav': 'audio/wav',
+  '.pdf': 'application/pdf',
+  '.wasm': 'application/wasm',
+  '.map': 'application/json; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
   '.xml': 'application/xml',
   '.webmanifest': 'application/manifest+json',
@@ -509,6 +523,14 @@ try {
     if (!(k in process.env)) process.env[k] = v;
   }
 } catch { /* no .env: fine */ }
+// A production dist carries no project config: TLS and timeout overrides come
+// from the environment (including dist/.env, loaded above), the same names the
+// CLI accepts.
+const envTls = process.env.ROSETACK_TLS_CERT && process.env.ROSETACK_TLS_KEY
+  ? { cert: process.env.ROSETACK_TLS_CERT, key: process.env.ROSETACK_TLS_KEY, passphrase: process.env.ROSETACK_TLS_PASSPHRASE }
+  : undefined;
+const serverOptions = resolveServerOptions({ https: envTls });
+const timeouts = serverOptions.timeouts;
 const REVALIDATE_TOKEN = process.env.rosetack_REVALIDATE_TOKEN || '';
 let revalidateMod: any = null;
 
@@ -582,35 +604,6 @@ function bakedHeadersFor(pathname: string): Record<string, string> {
   }
   bakedHeaderCache.set(pathname, out);
   return out;
-}
-
-/**
- * One byte range for a static file. `null` means "not a range we handle"
- * (multi-range or a malformed unit) and the caller sends the whole file;
- * `'invalid'` is a syntactically valid range outside the file, which answers
- * 416 with the size - that is how a media element learns to restart.
- */
-function parseByteRange(header: string, size: number): { start: number; end: number } | 'invalid' | null {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
-  if (!m) return null;
-  const [, from, to] = m;
-  if (!from && !to) return 'invalid';
-  if (!size) return 'invalid';
-  let start: number;
-  let end: number;
-  if (!from) {
-    const suffix = Number(to);
-    if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid';
-    start = Math.max(0, size - suffix);
-    end = size - 1;
-  } else {
-    start = Number(from);
-    end = to ? Number(to) : size - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return 'invalid';
-    if (start >= size) return 'invalid';
-    if (end >= size) end = size - 1;
-  }
-  return { start, end };
 }
 
 function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string | null, rawUrl: string): boolean {
@@ -722,6 +715,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   res.statusCode = 200;
   res.setHeader('Content-Type', TYPES[ext]);
   res.setHeader('ETag', entry.etag);
+  res.setHeader('Last-Modified', lastModified(entry.mtimeMs));
   addVary(res, 'Accept-Encoding');
   const isEntryDoc = pathname === '/' || pathname.endsWith('/') || TYPES[ext].startsWith('text/html');
   if (isEntryDoc) {
@@ -738,7 +732,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
         ? 'public, max-age=31536000, immutable'
         : 'public, max-age=3600',
   );
-  if (ifNoneMatch(req.headers['if-none-match'], entry.etag)) {
+  if (ifNoneMatch(req.headers['if-none-match'], entry.etag) || (!req.headers['if-none-match'] && ifModifiedSince(req.headers['if-modified-since'], entry.mtimeMs))) {
     res.statusCode = 304;
     res.end();
     writeAccessLine(req, res, 0);
@@ -748,24 +742,28 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   // scrub, and Safari may refuse to play a file it cannot range at all. Only
   // the identity representation is ranged - a compressed variant has its own
   // length, and a client that asked for gzip did not ask for offsets.
-  const range = req.headers.range ? parseByteRange(String(req.headers.range), entry.raw.length) : null;
-  if (range === 'invalid') {
-    res.statusCode = 416;
-    res.setHeader('Content-Range', `bytes */${entry.raw.length}`);
-    res.setHeader('Content-Length', '0');
-    res.end();
-    writeAccessLine(req, res, 0);
-    return true;
-  }
-  if (range) {
-    res.statusCode = 206;
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${entry.raw.length}`);
-    res.setHeader('Content-Length', String(range.end - range.start + 1));
-    const slice = entry.raw.subarray(range.start, range.end + 1);
-    res.end(slice);
-    writeAccessLine(req, res, slice.length);
-    return true;
+  res.setHeader('Accept-Ranges', 'bytes');
+  if (req.headers.range && ifRangeAllows(req.headers['if-range'], entry.etag, entry.mtimeMs)) {
+    let single: { start: number; end: number } | undefined;
+    const parsed = parseByteRanges(String(req.headers.range), entry.raw.length);
+    if (parsed.kind === 'invalid') {
+      res.statusCode = 416;
+      res.setHeader('Content-Range', `bytes */${entry.raw.length}`);
+      res.setHeader('Content-Length', '0');
+      res.end();
+      writeAccessLine(req, res, 0);
+      return true;
+    }
+    if (parsed.kind === 'ranges' && parsed.ranges.length === 1) single = parsed.ranges[0]!;
+    if (single) {
+      res.statusCode = 206;
+      res.setHeader('Content-Range', `bytes ${single.start}-${single.end}/${entry.raw.length}`);
+      res.setHeader('Content-Length', String(single.end - single.start + 1));
+      const slice = entry.raw.subarray(single.start, single.end + 1);
+      res.end(slice);
+      writeAccessLine(req, res, slice.length);
+      return true;
+    }
   }
   res.setHeader('Accept-Ranges', 'bytes');
   const accept = String(req.headers['accept-encoding'] || '');
@@ -782,7 +780,8 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   return true;
 }
 
-const server = http.createServer(async (req, res) => {
+const server = createHttpServer(async (req, res) => {
+  trackResponseWrites(res, timeouts.writeTimeout);
   // The generation this request's renders belong to: captured before handle() runs …
   const reqGen = hotGen;
   try {
@@ -875,7 +874,11 @@ const server = http.createServer(async (req, res) => {
     // The bytes below are content-negotiated on Accept-Encoding, so a cache must know the
     // response varies by it.
     addVary(res, 'Accept-Encoding');
-    const htmlDoc = (response.headers.get('content-type') ?? '').startsWith('text/html');
+    if (isEventStream(response)) {
+      const bytes = await pipeWebResponse(req, res, response, timeouts.writeTimeout);
+      writeAccessLine(req, res, bytes);
+      return;
+    }
     const accept = String(req.headers['accept-encoding'] ?? '');
     const raw = response.body ? Buffer.from(await response.arrayBuffer()) : null;
     if (raw) {
@@ -890,24 +893,20 @@ const server = http.createServer(async (req, res) => {
         writeAccessLine(req, res, 0);
         return;
       }
-      // Only an HTML document is compressed here: the rest are the small machine-read
-      // documents …
-      if (htmlDoc) {
-        const memo: { raw: Buffer; br?: Buffer; gzip?: Buffer } = { raw };
-        const enc = pickEncoding(raw, accept);
-        const body = enc ? await encodedBodyAsync(memo, enc) : raw;
-        if (enc) {
-          res.setHeader('Content-Encoding', enc);
-          res.setHeader('Content-Length', String(body.length));
-        }
-        if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, memo, etag, reqGen);
-        res.end(body);
-        writeAccessLine(req, res, body.length);
-      } else {
-        if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, { raw }, etag, reqGen);
-        res.end(raw);
-        writeAccessLine(req, res, raw.length);
+      // Any compressible type is negotiated here, not only HTML; the size
+      // threshold, q-values, event streams, ranges, and no-transform decide.
+      const memo: { raw: Buffer; br?: Buffer; gzip?: Buffer } = { raw };
+      const enc = shouldCompressResponse({ method: req.method, status: response.status, headers: response.headers, acceptEncoding: accept, bodyLength: raw.length })
+        ? pickEncoding(raw, accept)
+        : null;
+      const body = enc ? await encodedBodyAsync(memo, enc) : raw;
+      if (enc) {
+        res.setHeader('Content-Encoding', enc);
+        res.setHeader('Content-Length', String(body.length));
       }
+      if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, memo, etag, reqGen);
+      res.end(body);
+      writeAccessLine(req, res, body.length);
     } else {
       res.end();
       writeAccessLine(req, res, 0);
@@ -921,29 +920,32 @@ const server = http.createServer(async (req, res) => {
     res.end('server error');
     writeAccessLine(req, res, 13);
   }
-});
+}, serverOptions.https);
 
 if (!process.env.VERCEL) {
+  applyServerTimeouts(server, timeouts);
   // A bare listen(port) binds EVERY interface: the app (write endpoints included) answers
   // the whole LAN, not just the machine that started it.
   const host = process.env.ROSETACK_HOST || '127.0.0.1';
+  const scheme = serverOptions.https ? 'https' : 'http';
   server.listen(port, host, () => {
-    console.log(`🌹 RoseTack prod server on http://${host}:${port}`);
+    console.log(`🌹 RoseTack prod server on ${scheme}://${host}:${port}`);
   });
 
   let stopping = false;
   const stop = (signal: NodeJS.Signals) => {
     if (stopping) return;
     stopping = true;
-    const force = setTimeout(() => process.exit(1), 10_000);
-    force.unref?.();
-    server.close(() => {
-      void runShutdownHooks(signal).finally(() => {
-        clearTimeout(force);
-        process.exit(0);
-      });
+    console.log(`rosetack: ${signal} - draining in-flight requests`);
+    void drainServer(server, {
+      reason: signal,
+      timeoutMs: timeouts.shutdownTimeout,
+      hooks: () => runShutdownHooks(signal),
+      log: (message) => console.log('rosetack:', message),
+    }).then((result) => {
+      console.log(`rosetack: prod server ${result.drained ? 'drained' : 'forced'} in ${result.durationMs}ms`);
+      process.exit(result.timedOut ? 1 : 0);
     });
-    server.closeIdleConnections?.();
   };
   process.on('SIGINT', () => stop('SIGINT'));
   process.on('SIGTERM', () => stop('SIGTERM'));
