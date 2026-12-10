@@ -60,7 +60,7 @@ let lastPostState: any = null;
 const { start, startNotFound, adopt, $action, ensureLocale, loadLocale } = await import('../dist/client.js');
 // applyHead is not on the client entry's export list (the runtime's wire() calls it
 // internally on navigation) - the same source the bundle is built from …
-const { applyHead } = await import('../src/runtime/index.js');
+const { applyHead, $effect, state, untrack } = await import('../src/runtime/index.js');
 
 const document = dom.window.document;
 const appEl = document.getElementById('app')!;
@@ -932,6 +932,8 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const shorthand = await compiledThorn('<script>\nlet count = $state(0);\nconst obj = { count };\nconst pair = { count: count };\n</script>\n<p>{obj.count}</p>\n');
   assert(shorthand.ssr.includes('const obj = { count };') && !shorthand.ssr.includes('{ count() }'), 'a shorthand state property keeps its key (never callified)');
   assert(shorthand.ssr.includes('const pair = { count: count() };'), 'an explicit property value still reads the state');
+  const untracked = await compiledThorn('<script>\nlet count = $state(0);\nlet other = $state(0);\n$effect(() => { const v = untrack(() => count()); other(); });\n</script>\n<p>{count()}</p>\n');
+  assert(/import \{[^}]*\buntrack\b[^}]*\} from '\.\/runtime\.js'/.test(untracked.client), 'untrack is part of the page runtime import (a user effect can call it)');
   const tdzSrc = '<script>\nlet st = $data(() => ({ counts: { posts: 1 } }));\nconst counts = st().counts;\n</script>\n<p>{counts.posts}</p>\n';
   const tdz = await compiledThorn(tdzSrc);
   const tdzDecl = tdz.ssr.indexOf('const [st, setSt] = state("st"');
@@ -1882,6 +1884,32 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   await start(appEl, '/deftest', false);
   await tick();
   assert((appEl.querySelector('.eff-mirror') as HTMLElement)?.textContent === '14', 'F43: a fresh $effect registers on route re-entry (2*7=14)');
+}
+
+// --- untrack() reads without subscribing: an effect re-runs for `other`, never for `count` ---
+{
+  const [count, setCount] = state('untrack-count', 0);
+  const [other, setOther] = state('untrack-other', 0);
+  const seen: number[] = [];
+  let runs = 0;
+  const stop = $effect(() => {
+    runs++;
+    seen.push(untrack(() => count()));
+    other();
+  });
+  await tick();
+  assert(runs === 1 && seen[0] === 0, 'untrack: the effect runs once and reads count through untrack');
+  setCount(1);
+  await tick();
+  assert(runs === 1, 'untrack: a signal read only inside untrack does not re-run the effect');
+  setOther(1);
+  await tick();
+  assert(runs === 2, 'untrack: a signal read outside untrack still re-runs the effect');
+  assert(seen[1] === 1, 'untrack: the re-run sees the fresh value of the untracked signal');
+  stop();
+  setOther(2);
+  await tick();
+  assert(runs === 2, 'untrack: disposal still stops the effect');
 }
 
 // --- two separately-bundled runtime copies must share one state --- This is the property

@@ -50,7 +50,7 @@ let trackingDeps: Set<SignalEntry> | null = null;
  * multiplied) on top of the child's own fine-grained patch. The gating read
  * (the condition, the items array) stays tracked; the body render does not.
  */
-function untrack<T>(fn: () => T): T {
+export function untrack<T>(fn: () => T): T {
   const prevEffect = currentEffect;
   const prevTracking = trackingDeps;
   currentEffect = null;

@@ -89,6 +89,9 @@ declare function onCleanup(fn: () => void): void;
 
 declare function $effect(fn: () => void | (() => void)): () => void;
 
+/** Run fn without subscribing the current effect to the signals it reads. */
+declare function untrack<T>(fn: () => T): T;
+
 /** Re-render the current route in place - `$data` re-runs, zero requests. */
 declare function refresh(): Promise<void>;
 
