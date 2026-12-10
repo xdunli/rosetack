@@ -1806,6 +1806,111 @@ export function rewriteMapperSets(body: string, spell: (key: string, param: stri
   return out;
 }
 
+/** Lower JS-only `||=`, `&&=`, `??=` for locals and `st['field']`. */
+export function rewriteJsOnlyCompoundAssign(code: string): string {
+  let out = '';
+  let i = 0;
+
+  const readTarget = (at: number): { read: string; end: number } | null => {
+    let j = at;
+    if (code.startsWith('st[', j)) {
+      j += 3;
+      const quote = code[j];
+      if (quote !== "'" && quote !== '"') return null;
+      j++;
+      while (j < code.length && code[j] !== quote) {
+        if (code[j] === '\\') { j += 2; continue; }
+        j++;
+      }
+      if (code[j] !== quote || code[j + 1] !== ']') return null;
+      // Keep the target's own quoting byte-for-byte: `st["k"]` stays double.
+      return { read: code.slice(at, j + 2), end: j + 2 };
+    }
+    if (!/[A-Za-z_$]/.test(code[j] ?? '')) return null;
+    j++;
+    while (j < code.length && /[\w$]/.test(code[j] ?? '')) j++;
+    return { read: code.slice(at, j), end: j };
+  };
+
+  const rhsEnd = (at: number): number => {
+    let j = at;
+    let depth = 0;
+    let quote = '';
+    while (j < code.length) {
+      const c = code[j] ?? '';
+      if (quote) { if (c === '\\') j += 2; else { if (c === quote) quote = ''; j++; } continue; }
+      if (c === '"' || c === "'" || c === '`') { quote = c; j++; continue; }
+      if (c === '#' || (c === '/' && code[j + 1] === '/')) { const e = code.indexOf('\n', j); j = e < 0 ? code.length : e; continue; }
+      if (c === '/' && code[j + 1] === '*') { const e = code.indexOf('*/', j + 2); j = e < 0 ? code.length : e + 2; continue; }
+      if (c === '(' || c === '[' || c === '{') { depth++; j++; continue; }
+      if (c === ')' || c === ']' || c === '}') { if (depth === 0) return j; depth--; j++; continue; }
+      if (depth === 0 && (c === ';' || c === '\n' || c === ',')) return j;
+      j++;
+    }
+    return j;
+  };
+
+  const horizontal = (at: number): number => { let j = at; while (code[j] === ' ' || code[j] === '\t') j++; return j; };
+  const spell = (read: string, which: 'or' | 'and' | 'nullish', rhs: string): string =>
+    which === 'or'
+      ? `${read} = ${read} or ${rhs}`
+      : which === 'and'
+        ? `${read} = ${rhs} if ${read} else ${read}`
+        : `${read} = ${read} if ${read} is not None else ${rhs}`;
+
+  const matchAt = (at: number): { replacement: string; end: number } | null => {
+    const parsed = readTarget(at);
+    if (!parsed) return null;
+    const read = parsed.read;
+    const j = horizontal(parsed.end);
+
+    // Direct JS-only compound assignments.
+    for (const [op, which] of [['||=', 'or'], ['&&=', 'and'], ['??=', 'nullish']] as const) {
+      if (!code.startsWith(op, j)) continue;
+      const valueStart = horizontal(j + op.length);
+      const valueEnd = rhsEnd(valueStart);
+      const rhs = code.slice(valueStart, valueEnd).trim();
+      if (!rhs) return null;
+      return { replacement: spell(read, which, rhs), end: valueEnd };
+    }
+
+    // esbuild target es2020 lowers `a op= b` to `a op (a = b)`.
+    for (const [op, which] of [['||', 'or'], ['&&', 'and'], ['??', 'nullish']] as const) {
+      if (!code.startsWith(op, j) || code[j + op.length] === '=') continue;
+      const open = horizontal(j + op.length);
+      if (code[open] !== '(') continue;
+      const close = matchParen(code, open);
+      if (close < 0) return null;
+      const inner = code.slice(open + 1, close);
+      const eq = inner.indexOf('=');
+      if (eq <= 0) return null;
+      const left = inner.slice(0, eq).trim();
+      const rhs = inner.slice(eq + 1).trim();
+      if (left.replace(/\s+/g, '') !== read.replace(/\s+/g, '')) return null;
+      let end = close + 1;
+      if (code[end] === ';') end++;
+      const next = code[end];
+      if (next && next !== '\n' && next !== '}') return null;
+      return { replacement: spell(read, which, rhs), end };
+    }
+    return null;
+  };
+
+  while (i < code.length) {
+    const ch = code[i] ?? '';
+    if (ch === '#' || (ch === '/' && code[i + 1] === '/')) { const e = ch === '#' ? code.indexOf('\n', i) : code.indexOf('\n', i + 2); const end = e < 0 ? code.length : e; out += code.slice(i, end); i = end; continue; }
+    if (ch === '/' && code[i + 1] === '*') { const e = code.indexOf('*/', i + 2); const end = e < 0 ? code.length : e + 2; out += code.slice(i, end); i = end; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { const end = skipStr(code, i); out += code.slice(i, end); i = end; continue; }
+    const atStatementStart = i === 0 || /[;{}\n\s]/.test(code[i - 1] ?? '');
+    if (atStatementStart) {
+      const hit = matchAt(i);
+      if (hit) { out += hit.replacement; i = hit.end; continue; }
+    }
+    out += ch; i++;
+  }
+  return out;
+}
+
 /**
  * Replace outside string literals and comments only.
  *

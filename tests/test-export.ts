@@ -1909,6 +1909,48 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     const pc = spawnSync(PY, ['-c', `import ast; ast.parse(open(${JSON.stringify(join(sr.outDir, 'pages', 'index.py'))}, encoding='utf-8').read())`], { encoding: 'utf8' });
     assert(pc.status === 0, `python: the state-reads page byte-compiles${pc.status === 0 ? '' : ': ' + (pc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
   }
+  // ROUND python-compound-assign: the JS-only `||=`, `&&=` and `??=` (esbuild
+  // lowers all three) must become plain Python assignments for locals and
+  // `st['field']` targets, and a string that merely looks like one is text.
+  {
+    const rCA = join(scratch, 'round-python-compound-assign');
+    const pCA = join(rCA, 'src', 'pages');
+    mkdirSync(pCA, { recursive: true });
+    writeFileSync(join(pCA, 'index.rose'), `
+<script>
+  let s = $state('');
+  function localsOnly() {
+    let a = '';
+    a ||= 'x';
+    a &&= 'gate';
+    a ??= 'y';
+    let text = "keep ||= &&= ??= here";
+    a = a + text;
+  }
+  function withState() {
+    s ||= 'x';
+    s ??= 'y';
+    st['field'] ||= 'z';
+    st['field'] ??= 'w';
+  }
+</script>
+<button on:click={localsOnly}>go</button>
+<button on:click={withState}>state</button>
+`);
+    const ca = await exportProject('python', rCA, { apiBase: 'x', outRoot: join(scratch, 'round-python-compound-assign-out') });
+    const caPage = readFileSync(join(ca.outDir, 'pages', 'index.py'), 'utf8');
+    assert(caPage.includes('a = a or "x"') && caPage.includes('a = "gate" if a else a') && caPage.includes('a = a if a is not None else "y"'),
+      'python: ||=, &&= and ??= on a local lower to plain assignments');
+    assert(caPage.includes("if not st.get('s'):") && caPage.includes("st['s'] = \"x\"") && caPage.includes("if st.get('s') is None:"),
+      'python: a page-state ||= / ??= stays a conditional write');
+    assert(caPage.includes('st["field"] = st["field"] or "z"') && caPage.includes('st["field"] = st["field"] if st["field"] is not None else "w"'),
+      'python: explicit st[...] targets lower too');
+    assert(caPage.includes('"keep ||= &&= ??= here"'), 'python: a string that looks like a compound assignment is not rewritten');
+    assert(!/def (?:localsOnly|withState)\(\):\s*\n\s+# rosetack: TS body not translatable/.test(caPage),
+      'python: the compound-assignment handlers are translated, not stubbed');
+    const cac = spawnSync(PY, ['-c', `import ast; ast.parse(open(${JSON.stringify(join(ca.outDir, 'pages', 'index.py'))}, encoding='utf-8').read())`], { encoding: 'utf8' });
+    assert(cac.status === 0, `python: the compound-assignment page byte-compiles${cac.status === 0 ? '' : ': ' + (cac.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+  }
   // the exported SwiftUI tree must actually type-check. `swiftc` on a Command Line Tools
   // install cannot expand `@State` (the macro plugin ships with Xcode) …
   {

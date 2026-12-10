@@ -36,7 +36,7 @@ import { appIdentity, appBuildNumber, type AppIdentity } from './app-identity.js
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { parseRose, substituteParams, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, findSlotNode, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteIdents, callSiteBinds, type Node as IrNode, type Attr as IrAttr , implicitStateNames } from './ir.js';
 import { elementStyleBinding, parseStylesheet, cascadeFor, mergeModels, flexDirectionOf, sanitizeFor, ruleMatches, unsupportedForTarget, listMarkerOf, type StyleSheet, type StyleModel, type StyleSubject, type StyleRule, type Justify, type Align, type ElementStyleBinding, type Gradient , filterDowngradesFor,} from './style-engine.js';
-import { isSubmitButton, bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteAutoSetterWrites, rewriteArrayMutations, replaceOutsideStrings, rewriteDirectSetValue, rewriteThrowNew, initializerLeak, renderWarningSection, rewriteInitializer, rewriteFormReads, coerceStringConcat, coerceStringConcatInAssignments, rewriteLength, rewriteJoinCalls, rewriteStringMethods, type StringMethodSpell, persistKeys, customFontFamilies, genericFontFamily, serverOnlyGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, callifyBareReads, rewriteForOf, rewriteLoweredLogicalAssign, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams, topLevelAssign } from './state-ops.js';
+import { isSubmitButton, bakeRouteStates, rewritePromiseExprs, rewriteMapperSets, rewriteAutoSetterWrites, rewriteArrayMutations, replaceOutsideStrings, rewriteDirectSetValue, rewriteThrowNew, initializerLeak, renderWarningSection, rewriteInitializer, rewriteFormReads, coerceStringConcat, coerceStringConcatInAssignments, rewriteLength, rewriteJoinCalls, rewriteStringMethods, type StringMethodSpell, persistKeys, customFontFamilies, genericFontFamily, serverOnlyGlobals, rewriteContentReads, contentBindNames, bakeContent, effectBodies, callifyBareReads, rewriteForOf, rewriteLoweredLogicalAssign, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams, topLevelAssign, rewriteJsOnlyCompoundAssign } from './state-ops.js';
 import { translateExpr, type ExprDialect, matchArrow, rewriteToFixedCalls } from './expr-ir.js';
 import { normalizeHandler as normalizeInlineHandler, inlineHandlerName, type HandlerDialect } from './handler-ir.js';
 import { parseSvg, type SvgShape } from './svg-path.js';
@@ -6358,6 +6358,11 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
     if (op === '&&') return `if (st.get('${read}')) st['${read}'] = ${rhs}`;
     return `if (st.get('${read}') is None) st['${read}'] = ${rhs}`;
   })
+  // The same lowered shapes with a LOCAL or explicit `st['field']` target have
+  // no operator of their own in Python: `||=`, `&&=` and `??=` become plain
+  // assignments. This must run before the generic `||` / `&&` / `??` pass, and
+  // it is independent of page state, so it sits outside any stateNames gate.
+  body = rewriteJsOnlyCompoundAssign(body);
   // A regex literal is a pattern string for re.sub (backslashes preserved).
   body = rewriteRegexReplace(body, (recv, pat, repl, global) => {
     const p = pat.replace(/'/g, "\\'");
@@ -6578,8 +6583,11 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
   out = out.replace(/\bnull\b/g, 'None').replace(/\bundefined\b/g, 'None');
   out = out.replace(/\btrue\b/g, 'True').replace(/\bfalse\b/g, 'False');
   out = out.replace(/===/g, '==').replace(/!==/g, '!=');
-  out = out.replace(/\|\|/g, ' or ').replace(/&&/g, ' and ');
-  out = out.replace(/\?\?/g, ' or ');
+  // A `||` / `&&` / `??` inside a string literal is text, not an operator - a
+  // handler that stores `"a ||= b"` must keep the message byte-for-byte.
+  out = replaceOutsideStrings(out, /\|\|/g, () => ' or ');
+  out = replaceOutsideStrings(out, /&&/g, () => ' and ');
+  out = replaceOutsideStrings(out, /\?\?/g, () => ' or ');
   out = out.replace(/\?\./g, '.');
   // A JS template literal becomes a Python single-quoted string. Its body may ALREADY
   // contain single quotes from earlier rewrites (`st.get('items')`) …
