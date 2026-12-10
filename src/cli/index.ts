@@ -2764,7 +2764,7 @@ async function doctorCmd(): Promise<void> {
   probe('gradle', 'gradle', ['--version'], 'no gradle - android APK builds need it (or Android Studio)', ['export android apk']);
   probe('adb', 'adb', ['version'], 'no adb - --install cannot reach a device without it', ['export android --install']);
   probe('flutter', 'flutter', ['--version'], 'no flutter - the flutter target compiles without it', ['export flutter']);
-  probe('dotnet', 'dotnet', ['--version'], 'no dotnet - the WPF target compiles without it', ['export wpf']);
+  probe('dotnet', 'dotnet', ['--version'], 'no dotnet - the WPF target compiles without it', ['export dotnet']);
   probe('go', 'go', ['version'], 'no go - the single-binary server builds without it', ['single binary']);
   localBin('cap', 'cap', 'no Capacitor CLI', ['export capacitor']);
   localBin('cordova', 'cordova', 'no Cordova CLI', ['export cordova']);
