@@ -2203,6 +2203,34 @@ function flip(): void { known = true; v = '84'; }
   assert(buildServiceWorker(opts, ['/client.js', '/app.js']) !== sw, 'a new asset list gets a new cache name');
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  rt.clearRequestState();
+  const shared = { label: 'shared' };
+  const map = new Map<unknown, unknown>([['key', shared]]);
+  const cyclic: any = { name: 'root', map, set: new Set([shared]), when: new Date(1700000000000), bad: () => 1 };
+  cyclic.self = cyclic;
+  rt.setState('graph', cyclic);
+  const graphJson = rt.serializeState(undefined, { graph: true });
+  assert(!graphJson.includes('<') && !graphJson.includes('function'), 'graph snapshots carry no raw < or function source');
+  rt.clearRequestState();
+  rt.resumeState(graphJson);
+  const restored = rt.state<any>('graph', null)[0]();
+  assert(restored.self === restored, 'graph snapshots restore cycles by reference');
+  assert(restored.map.get('key') === restored.set.values().next().value, 'graph snapshots preserve shared identity across containers');
+  assert(restored.map instanceof Map && restored.set instanceof Set && restored.when instanceof Date, 'graph snapshots restore Map, Set and Date');
+  assert(restored.when.getTime() === 1700000000000 && restored.bad === null, 'graph snapshots restore dates and null out opaque values');
+
+  rt.clearRequestState();
+  rt.setState('plain', { html: '</script>', n: 1 });
+  const plainJson = rt.serializeState();
+  assert(!plainJson.includes('<') && JSON.parse(plainJson).plain.html === '</script>', 'default snapshots escape < while staying JSON-compatible');
+  rt.clearRequestState();
+  rt.resumeState(JSON.stringify([['legacy'], [{ a: 1 }]]));
+  assert(rt.state<any>('legacy', null)[0]().a === 1, 'legacy [keys, values] snapshots still resume');
+  rt.clearRequestState();
+}
+
 console.log(`\nAll client pipeline checks passed - ${checks} assertions.`);
 // A fixture page can still carry a live interval (the heartbeat demo mounts one; the suite
 // ends without navigating away), and its jsdom timer holds the Node loop …

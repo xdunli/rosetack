@@ -2037,31 +2037,181 @@ export function restoreState(entries: Map<string, SignalEntry>): void {
   entries.forEach((e: SignalEntry, k: string) => map.set(k, e));
 }
 
-export function serializeState(): string {
+type StateGraphTag =
+  | { t: 'o'; v: Array<[string, StateGraphNode]> }
+  | { t: 'a'; v: StateGraphNode[] }
+  | { t: 'm'; v: Array<[StateGraphNode, StateGraphNode]> }
+  | { t: 's'; v: StateGraphNode[] }
+  | { t: 'd'; v: number }
+  | { t: 'r'; v: number }
+  | { t: 'p'; v: null };
+
+type StateGraphNode = StateGraphTag | number | string | boolean | null;
+type StateGraphDocument = { __rosetackGraph: 1; root: Record<string, StateGraphNode> };
+
+/** Escape `<` so a serialized state script can never close its own element. */
+function safeStateJson(value: unknown): string {
+  return JSON.stringify(value).replace(/</g, '\\u003c');
+}
+
+/**
+ * Encode a single state value as a tagged graph node. Containers are visited by
+ * identity, so a cycle becomes a `ref` and two references to the same container
+ * keep sharing one decoded object. Functions, DOM nodes and other opaque values
+ * are placeholders (`null`); a Map/Set whose own identity is referenced works
+ * too because the container is registered before walking its children.
+ */
+function encodeStateNode(value: unknown, ids: Map<object, number>): StateGraphNode {
+  if (value === null) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value !== 'object') return null;
+  const object = value as object;
+  const proto = Object.getPrototypeOf(object);
+  if (proto !== Object.prototype && proto !== Array.prototype && proto !== Map.prototype &&
+      proto !== Set.prototype && proto !== Date.prototype) return null;
+  const known = ids.get(object);
+  if (known !== undefined) return { t: 'r', v: known };
+  const id = ids.size;
+  ids.set(object, id);
+  if (object instanceof Date) return { t: 'd', v: Number.isNaN(object.getTime()) ? null : object.getTime() };
+  if (object instanceof Map) {
+    const entries: Array<[StateGraphNode, StateGraphNode]> = [];
+    object.forEach((v, k) => entries.push([encodeStateNode(k, ids), encodeStateNode(v, ids)]));
+    return { t: 'm', v: entries };
+  }
+  if (object instanceof Set) {
+    const values: StateGraphNode[] = [];
+    object.forEach((v) => values.push(encodeStateNode(v, ids)));
+    return { t: 's', v: values };
+  }
+  if (Array.isArray(object)) return { t: 'a', v: object.map((v) => encodeStateNode(v, ids)) };
+  const entries: Array<[string, StateGraphNode]> = [];
+  for (const key of Object.keys(object)) entries.push([key, encodeStateNode((object as Record<string, unknown>)[key], ids)]);
+  return { t: 'o', v: entries };
+}
+
+/** Encode all signal values as a tagged graph document. */
+export function encodeStateGraph(keys?: string[]): StateGraphDocument {
+  const values: Record<string, StateGraphNode> = {};
+  const ids = new Map<object, number>();
+  const signals = renderMaps().signals;
+  const selected = keys ?? [...signals.keys()];
+  for (const key of selected) {
+    const e = signals.get(key);
+    if (e) values[key] = encodeStateNode(e.value, ids);
+  }
+  return { __rosetackGraph: 1, root: values };
+}
+
+function isStateGraphNode(value: unknown): value is StateGraphNode {
+  if (value === null || typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const tag = value as { t?: unknown; v?: unknown };
+  const v = tag.v;
+  switch (tag.t) {
+    case 'o': return Array.isArray(v) && v.length <= 0x7fffffff;
+    case 'a': return Array.isArray(v);
+    case 'm': return Array.isArray(v);
+    case 's': return Array.isArray(v);
+    case 'd': return typeof v === 'number' || v === null;
+    case 'r': return typeof v === 'number';
+    case 'p': return v === null;
+    default: return false;
+  }
+}
+
+/** Decode a tagged state graph; throws on malformed input so resumeState can fall back. */
+export function decodeStateGraph(json: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(json);
+  if (!parsed || typeof parsed !== 'object' || (parsed as StateGraphDocument).__rosetackGraph !== 1) {
+    throw new Error('not a state graph');
+  }
+  const root = (parsed as StateGraphDocument).root;
+  if (!root || typeof root !== 'object' || Array.isArray(root)) throw new Error('invalid state graph root');
+  const nodes: unknown[] = [];
+  const decode = (node: StateGraphNode): unknown => {
+    if (node === null || typeof node !== 'object') return node;
+    const tag = node as StateGraphTag;
+    if (tag.t === 'p') return null;
+    if (tag.t === 'd') {
+      const d = new Date(tag.v ?? NaN);
+      nodes.push(d);
+      return d;
+    }
+    if (tag.t === 'r') {
+      const ref = nodes[tag.v];
+      if (ref === undefined) throw new Error('invalid state graph ref');
+      return ref;
+    }
+    if (tag.t === 'o' || tag.t === 'a') {
+      const out: unknown = tag.t === 'a' ? [] : {};
+      nodes.push(out);
+      const entries = tag.v as Array<[string | number, StateGraphNode]>;
+      for (const [key, child] of entries) {
+        if (!isStateGraphNode(child)) throw new Error('invalid state graph node');
+        (out as Record<string | number, unknown>)[tag.t === 'a' ? Number(key) : key] = decode(child);
+      }
+      return out;
+    }
+    if (tag.t === 'm' || tag.t === 's') {
+      const out = tag.t === 'm' ? new Map<unknown, unknown>() : new Set<unknown>();
+      nodes.push(out);
+      for (const entry of tag.v) {
+        if (tag.t === 'm') {
+          const pair = entry as [StateGraphNode, StateGraphNode];
+          if (!isStateGraphNode(pair[0]) || !isStateGraphNode(pair[1])) throw new Error('invalid state graph entry');
+          (out as Map<unknown, unknown>).set(decode(pair[0]), decode(pair[1]));
+        } else {
+          if (!isStateGraphNode(entry)) throw new Error('invalid state graph value');
+          (out as Set<unknown>).add(decode(entry as StateGraphNode));
+        }
+      }
+      return out;
+    }
+    throw new Error('invalid state graph tag');
+  };
+  const decoded: Record<string, unknown> = {};
+  for (const key of Object.keys(root)) {
+    const node = root[key];
+    if (!isStateGraphNode(node)) throw new Error('invalid state graph node');
+    decoded[key] = decode(node);
+  }
+  return decoded;
+}
+
+export function serializeState(keys?: string[], opts?: { graph?: boolean }): string {
+  if (opts?.graph) return safeStateJson(encodeStateGraph(keys));
   const obj: Record<string, unknown> = {};
   renderMaps().signals.forEach((v: { value: unknown }, k: string) => {
     obj[k] = v.value;
   });
-  return JSON.stringify(obj);
+  return safeStateJson(obj);
 }
 
 export function resumeState(json: string): void {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(json);
-    if (Array.isArray(parsed)) {
-      const [keys, values] = parsed as [string[], unknown[]];
-      for (let i = 0; i < keys.length; i++) {
-        entry(keys[i], values[i]).value = values[i];
-        renderMaps().seeded.add(keys[i]);
-      }
-    } else if (parsed && typeof parsed === 'object') {
-      Object.entries(parsed as Record<string, unknown>).forEach(([k, v]) => {
-        entry(k, v).value = v;
-        renderMaps().seeded.add(k);
-      });
-    }
+    parsed = decodeStateGraph(json);
   } catch {
-    // ignore corrupt state
+    try {
+      parsed = JSON.parse(json);
+    } catch {
+      return; // ignore corrupt state
+    }
+  }
+  if (Array.isArray(parsed)) {
+    const [keys, values] = parsed as [string[], unknown[]];
+    if (!Array.isArray(keys) || !Array.isArray(values)) return;
+    for (let i = 0; i < keys.length; i++) {
+      entry(keys[i], values[i]).value = values[i];
+      renderMaps().seeded.add(keys[i]);
+    }
+  } else if (parsed && typeof parsed === 'object') {
+    Object.entries(parsed as Record<string, unknown>).forEach(([k, v]) => {
+      entry(k, v).value = v;
+      renderMaps().seeded.add(k);
+    });
   }
 }
 
