@@ -678,13 +678,22 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
   // A component's bare `$state` write must be an app setter in both desktop trees:
   // callifyBareReads used to leave `RoseTheme.bool(app.v(...)) = ...` behind.
   {
+    // A callified write TARGET: a statement-boundary read call on the left of `=`.
+    // `(?![=>])` keeps the `=` of an arrow or a comparison out.
+    const csWriteTarget = /(?:^|[;{}]\s*)RoseTheme\.Bool\([^\n]*\)\s*=(?![=>])/m;
+    const javaWriteTarget = /(?:^|[;{}]\s*)RoseTheme\.bool\([^\n]*\)\s*=(?![=>])/m;
+    // The guard itself must catch a constructed bad write, or a vacuous pass
+    // would hide the next regression.
+    assert(csWriteTarget.test('RoseTheme.Bool(app.V("x")) = 1;\n'), 'the dotnet write-target guard catches a constructed bad write');
+    assert(javaWriteTarget.test('RoseTheme.bool(app.v("x")) = 1;\n'), 'the java write-target guard catches a constructed bad write');
+
     const cs = await exportProject('dotnet', example, { apiBase: 'x', outRoot: join(scratch, 'component-write-dotnet') });
     const csPanel = readFileSync(join(cs.outDir, 'Components', 'PanelView.cs'), 'utf8');
-    assert(csPanel.includes('app.Set(instanceId + ":open", !RoseTheme.Bool(app.V(instanceId + ":open")));') && !/(?:^|[;{}]\s*)RoseTheme\.Bool\([^\n]*\)\s*=(?![=>])/m.test(csPanel), 'dotnet: a component state write targets the app setter, never a read call');
+    assert(csPanel.includes('app.Set(instanceId + ":open", !RoseTheme.Bool(app.V(instanceId + ":open")));') && !csWriteTarget.test(csPanel), 'dotnet: a component state write targets the app setter, never a read call');
 
     const jr = await exportProject('java', example, { apiBase: 'x', outRoot: join(scratch, 'component-write-java') });
     const jPanel = readFileSync(join(jr.outDir, 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'components', 'PanelView.java'), 'utf8');
-    assert(jPanel.includes('app.set(instanceId + ":open", !RoseTheme.bool(app.v(instanceId + ":open")));') && !/(?:^|[;{}]\s*)RoseTheme\.bool\([^\n]*\)\s*=(?![=>])/m.test(jPanel), 'java: a component state write targets the app setter, never a read call');
+    assert(jPanel.includes('app.set(instanceId + ":open", !RoseTheme.bool(app.v(instanceId + ":open")));') && !javaWriteTarget.test(jPanel), 'java: a component state write targets the app setter, never a read call');
   }
   // the exported Swing tree must actually COMPILE. The shape gate above reads the tree …
   {
