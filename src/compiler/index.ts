@@ -973,9 +973,23 @@ function scanExprEnd(src: string, open: number): number {
     // `x.replace(/[\\/:*?"<>|]/g, '-')` would open a phantom "string" here and swallow the
     // rest of the file …
     if (ch === '/') {
+      // A comment is not an expression token: a `}` inside `/* … */` (or a quote
+      // inside `// …`) must not close the span. This is the bug where
+      // {#key show /* } */ ? 'a' : 'b'} lost everything past the comment.
+      const comment = skipComment(src, i);
+      if (comment !== null) {
+        i = comment;
+        continue;
+      }
       const lit = skipLiteral(src, i);
       if (lit !== null) {
         i = lit;
+        continue;
+      }
+      // skipLiteral is conservative after `>` (an arrow body) where a regex is
+      // still legal; isRegexStart knows that context.
+      if (isRegexStart(src, i)) {
+        i = skipRegexLiteral(src, i);
         continue;
       }
     }
@@ -999,6 +1013,7 @@ function scanExprEnd(src: string, open: number): number {
 function blockOpenerEnd(src: string, openAt: number): number {
   let i = openAt + 2; // past '{#'
   let depth = 1;
+  const headStart = i;
   while (i < src.length) {
     const ch = src[i];
     if (ch === "'" || ch === '"') {
@@ -1008,6 +1023,23 @@ function blockOpenerEnd(src: string, openAt: number): number {
     if (ch === '`') {
       i = skipTemplate(src, i);
       continue;
+    }
+    if (ch === '/') {
+      // Same rule as scanExprEnd: a `}` written inside a comment belongs to the
+      // comment, not to the opener's brace balance.
+      const comment = skipComment(src, i);
+      if (comment !== null) {
+        i = comment;
+        continue;
+      }
+      // A regex may hold `}`, `{` or a quote: {#if /}/.test(x)}. At the very
+      // start of the head the preceding token is the directive word itself
+      // (`if`, `each`), which no regex-start keyword list knows, so that
+      // position is treated as an expression start.
+      if (isRegexStart(src, i) || /^[a-z]*\s*$/.test(src.slice(headStart, i))) {
+        i = skipRegexLiteral(src, i);
+        continue;
+      }
     }
     if (ch === '{') depth++;
     else if (ch === '}' && --depth === 0) return i + 1;
@@ -1047,6 +1079,25 @@ function skipTemplate(src: string, i: number): number {
     j++;
   }
   return j;
+}
+
+/**
+ * The index just past the `//` or `/* *\/` comment starting at `i`, or null
+ * when `i` does not start one. Shared by the brace scanners: a delimiter
+ * written inside a comment is comment text, never structure. An unterminated
+ * comment runs to the end of the source, as it does in JS.
+ */
+function skipComment(src: string, i: number): number | null {
+  if (src[i] !== '/') return null;
+  if (src[i + 1] === '/') {
+    const nl = src.indexOf('\n', i + 2);
+    return nl < 0 ? src.length : nl + 1;
+  }
+  if (src[i + 1] === '*') {
+    const close = src.indexOf('*/', i + 2);
+    return close < 0 ? src.length : close + 2;
+  }
+  return null;
 }
 
 /**
@@ -4374,6 +4425,32 @@ function awaitBootCode(blocks: AwaitBlock[]): string {
 }
 
 /**
+ * `head` with every comment replaced by same-length whitespace (newlines
+ * kept); strings, templates and regex literals stay verbatim. Block heads are
+ * matched by shape regexes, and a comment is not part of the shape.
+ */
+function maskHeadComments(head: string): string {
+  let out = '';
+  let i = 0;
+  while (i < head.length) {
+    const comment = skipComment(head, i);
+    if (comment !== null) {
+      for (let k = i; k < comment; k++) out += head[k] === '\n' ? '\n' : ' ';
+      i = comment;
+      continue;
+    }
+    const lit = skipLiteral(head, i);
+    if (lit !== null) {
+      out += head.slice(i, lit);
+      i = lit;
+      continue;
+    }
+    out += head[i++];
+  }
+  return out;
+}
+
+/**
  * The capture groups of one block opener's head (everything between the
  * braces), in the order findBlock's callers destructure them, or null when
  * the head is not a valid opener of this kind (findBlock then moves on to
@@ -4387,7 +4464,11 @@ function parseBlockHead(kind: 'if' | 'each' | 'boundary' | 'island' | 'snippet',
     return m ? [m[1]] : null;
   }
   if (kind === 'each') {
-    const m = /^\s*([\s\S]+?)\s+as\s+(\{[^{}]*\}|\[[^[\]]*\]|\w+)(?:\s*,\s*(\w+))?(?:\s*\(([\s\S]+)\))?\s*$/.exec(head);
+    // The shape regex must not read a `}` inside a comment as the head's end,
+    // nor a trailing comment as part of the item pattern:
+    // {#each [1,2] as n /* } */}. Strings stay verbatim - they are data the
+    // items expression keeps.
+    const m = /^\s*([\s\S]+?)\s+as\s+(\{[^{}]*\}|\[[^[\]]*\]|\w+)(?:\s*,\s*(\w+))?(?:\s*\(([\s\S]+)\))?\s*$/.exec(maskHeadComments(head));
     return m ? [m[1], m[2], m[3] ?? '', m[4] ?? ''] : null;
   }
   if (kind === 'boundary') return [head];
