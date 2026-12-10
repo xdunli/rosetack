@@ -177,7 +177,30 @@ const installDom = (): void => {
     'resumeState keeps shared identity after an invalid Date');
 }
 
-// 5. Pure logic check: a bare `if` condition that is false on its first run
+// 5. An Invalid Date takes no node id, so a later shared object keeps the id
+//    its references use: invalid Date (opaque) -> shared object -> ref.
+{
+  clearRequestState();
+  const shared = { tag: 'shared-after-date' };
+  setState('mixed', { head: new Date(NaN), first: shared, second: { inner: [shared] } });
+  const json = serializeState(undefined, { graph: true });
+  const decoded = decodeStateGraph(json) as any;
+  assert(decoded.mixed.head === null, 'invalid Date before a shared object decodes as null');
+  assert(decoded.mixed.first.tag === 'shared-after-date', 'object after an invalid Date decodes');
+  assert(decoded.mixed.second.inner[0] === decoded.mixed.first,
+    'shared identity after an invalid Date stays identical');
+
+  clearRequestState();
+  const plain = { tag: 'plain-shared' };
+  setState('sharedOnly', { a: plain, b: [plain] });
+  const plainJson = serializeState(undefined, { graph: true });
+  const plainDecoded = decodeStateGraph(plainJson) as any;
+  assert(plainDecoded.sharedOnly.a.tag === 'plain-shared', 'plain shared object decodes');
+  assert(plainDecoded.sharedOnly.b[0] === plainDecoded.sharedOnly.a,
+    'plain shared reference without an invalid Date stays identical');
+}
+
+// 6. Pure logic check: a bare `if` condition that is false on its first run
 //    still clears stale marked content (no jsdom).
 {
   installDom();
