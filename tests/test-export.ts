@@ -3782,6 +3782,24 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
     assert(awShape.length === 0, `the component-await tree is shape-clean (${awFiles.length} files)${awShape.length ? ': ' + awShape.slice(0, 3).join(' | ') : ''}`);
   }
 
+  // 11b. JavaFX hybrid: the exact built site in src/main/resources/web, served
+  // over a loopback origin so pushState/localStorage keep their web meaning.
+  const javaWeb = await exportProject('java', example, { apiBase: 'https://api.example.com', outRoot: join(scratch, 'java-webview'), webview: true });
+  const jwdir = javaWeb.outDir;
+  const jwread = (rel: string) => readFileSync(join(jwdir, rel), 'utf8');
+  assert(existsSync(join(jwdir, 'src/main/resources/web/index.html')), 'java --webview: the built site lands in src/main/resources/web');
+  assert(jwread('src/main/resources/web/index.html').includes('rosetack-shell.js'), 'java --webview: the shell bridge is tagged into the document');
+  assert(!existsSync(join(jwdir, 'src/main/resources/web/server.js')) && !existsSync(join(jwdir, 'src/main/resources/web/prod.mjs')), 'java --webview: the Node bundle does not ship in the desktop app');
+  assert(jwread(`${japp}/Main.java`).includes('Application.launch(RoseWebApp.class, args)'), 'java --webview: Main starts JavaFX, not Swing');
+  const jwApp = jwread(`${japp}/RoseWebApp.java`);
+  assert(jwApp.includes('new WebView()') && jwApp.includes('engine.load(home)') && jwApp.includes('Worker.State.SUCCEEDED'), 'java --webview: a JavaFX WebView opens the loopback site');
+  assert(jwApp.includes('--route=') && jwApp.includes('ROSETACK_ROUTE') && jwApp.includes('window.__rosetack'), 'java --webview: a deep route moves the web router');
+  const jwServer = jwread(`${japp}/RoseWebServer.java`);
+  assert(jwServer.includes('HttpServer.create') && jwServer.includes('127.0.0.1') && jwServer.includes('getResourceAsStream'), 'java --webview: RoseWebServer serves the jar resources over loopback');
+  assert(jwServer.includes('index.html') && jwServer.includes('/api/'), 'java --webview: extensionless SPA routes resolve and /api stays a 404');
+  assert(jwread('pom.xml').includes('javafx-web') && jwread('pom.xml').includes('javafx-maven-plugin'), 'java --webview: the POM carries JavaFX Web and the run plugin');
+  assert(jwread('README.md').includes('JavaFX WebView'), 'java --webview: the README explains the hybrid shell');
+
   // 12. the WPF desktop family: a real .NET project (net8.0-windows).
   const dotnet = await exportProject('dotnet', example, { apiBase: 'https://api.example.com', outRoot: scratch });
   const ndir = dotnet.outDir;
@@ -3898,6 +3916,26 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   const cppLeftovers = cppAll.filter((f) => /\$\{|\{@|\{#|RoseMap/.test(readFileSync(f, 'utf8')) && !f.endsWith('rose.h'));
   assert(cppLeftovers.length === 0, 'no template/Rose syntax survives into C++');
   assert(cread('src/pages/DeftestPage.cpp').includes('hello'), 'the shared snippet expansion reaches C++ too');
+
+  // 12d. Qt WebEngine hybrid: the exact site compiled into the binary through
+  // resources.qrc, loaded from a secure custom origin.
+  const cppWeb = await exportProject('cpp', example, { apiBase: 'https://api.example.com', outRoot: join(scratch, 'cpp-webview'), webview: true });
+  const cwdir = cppWeb.outDir;
+  const cwread = (rel: string) => readFileSync(join(cwdir, rel), 'utf8');
+  assert(existsSync(join(cwdir, 'web', 'index.html')), 'cpp --webview: the built site lands in web/');
+  assert(cwread('web/index.html').includes('rosetack-shell.js'), 'cpp --webview: the shell bridge is tagged into the document');
+  assert(!existsSync(join(cwdir, 'web', 'server.js')) && !existsSync(join(cwdir, 'web', 'prod.mjs')), 'cpp --webview: the Node bundle does not ship in the desktop app');
+  const cqrc = cwread('resources.qrc');
+  assert(cqrc.includes('<file>web/index.html</file>') && cqrc.includes('<file>web/about/index.html</file>'), 'cpp --webview: resources.qrc embeds the documents');
+  assert((cqrc.match(/<file>/g) ?? []).length > 40, 'cpp --webview: the whole site tree is in the resource index');
+  const cwCmake = cwread('CMakeLists.txt');
+  assert(cwCmake.includes('WebEngineWidgets') && cwCmake.includes('resources.qrc') && cwCmake.includes('src/webview_main.cpp'), 'cpp --webview: CMake builds the Chromium shell and its resources');
+  assert(!cwCmake.includes('src/pages/IndexPage.cpp'), 'cpp --webview: the hybrid build does not compile the widget tree');
+  const cwMain = cwread('src/webview_main.cpp');
+  assert(cwMain.includes('QWebEngineUrlSchemeHandler') && cwMain.includes('registerScheme') && cwMain.includes('rosetack://app/index.html'), 'cpp --webview: a secure rosetack:// origin hosts the site');
+  assert(cwMain.includes('LocalStorageEnabled') && cwMain.includes('index.html') && cwMain.includes('/api/'), 'cpp --webview: storage, SPA fallback and an /api 404 are wired');
+  assert(cwMain.includes('--route=') && cwMain.includes('ROSETACK_ROUTE') && cwMain.includes('window.__rosetack'), 'cpp --webview: a deep route moves the web router');
+  assert(cwread('README.md').includes('Qt 6 WebEngine'), 'cpp --webview: the README explains the Chromium shell');
 
   // 13a. the what a page RUNS, not what it looks like. The example's deftest page carries a
   // $derived, a $effect that writes state, BARE reads of both …

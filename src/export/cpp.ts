@@ -33,6 +33,7 @@ import { literalOptions, nativeUsage, rewriteNativeCalls, type NativeCapability 
 import { bakeRouteStates, chunkLiteral, literalChunkSize, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteArrayMutations, rewriteThrowNew, renderWarningSection, rewriteSpreadWrites, rewriteFormReads, rewriteStringTruth, rewriteLength, rewriteJoinCalls, coerceStringConcat, rewriteOrFallback, rewriteNullish, rewriteInitializer, rewriteMemberReads, rewriteStringMethods, collectForms, formFieldKey, type FormInfo, persistKeys, customFontFamilies, genericFontFamily, serverOnlyGlobals, neutralizeServerGlobals, rewriteContentReads, contentBindNames, bakeContent, callifyBareReads, effectBodies } from './state-ops.js';
 import { translateExpr, type ExprDialect, matchArrow } from './expr-ir.js';
 import { rewriteMapperSets, rewriteDirectSetValue } from './state-ops.js';
+import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
 
 export interface EmitCppOptions {
   projectRoot: string;
@@ -41,6 +42,9 @@ export interface EmitCppOptions {
   /** The site's own stylesheet - its theme, tokens and global chrome. Merged
    *  under each page's own `<style>`, which wins the cascade. */
   globalCss?: string;
+  /** Ship the built site in a Qt WebEngine window instead of re-drawing it with
+   *  Qt widgets. Chromium renders the exact DOM/CSS the browser does. */
+  webview?: boolean;
   warnings: string[];
 }
 
@@ -136,6 +140,19 @@ export async function emitCpp(opts: EmitCppOptions): Promise<{ pages: string[]; 
   await fs.promises.mkdir(path.join(out, 'src', 'components'), { recursive: true });
 
   assetMap = await copyPublicAssets(root, path.join(out, 'assets'), warnings);
+  // The hybrid route: the exact built site inside Qt WebEngine. It is compiled
+  // into the executable through resources.qrc, so the shipped binary is one
+  // self-contained file and the custom rosetack:// origin still has real paths.
+  let webviewRoot: string | null = null;
+  if (opts.webview) {
+    webviewRoot = path.join(out, 'web');
+    await stageBuiltSite(root, webviewRoot, 'cpp-webview', warnings);
+    await bakeShellDocuments(pageFiles, webviewRoot, 'cpp-webview', warnings);
+    for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
+      await fs.promises.rm(path.join(webviewRoot, name), { force: true });
+    }
+    warnings.push('cpp: --webview embeds the built site through resources.qrc - Qt WebEngine renders it from a secure rosetack:// origin, pixel for pixel');
+  }
   // Each page compiles its own <style> under its own scope - two pages may both define
   // .rcard (the demo does) …
   const styles = new Map<string, CppStyle>();
@@ -154,6 +171,14 @@ export async function emitCpp(opts: EmitCppOptions): Promise<{ pages: string[]; 
   // useNative(...) calls: the kit dispatch this project's pages need. Empty when no page
   // asks for a device capability …
   const native = nativeUsage([...pages.map((p) => p.script), ...components.map((c) => c.script)]);
+  if (webviewRoot) {
+    await writeShellBridge(webviewRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: appBuildNumber(app.version),
+    });
+  }
   // /a <video> or <audio> needs Qt Multimedia; the module and the
   // widgets appear only in a project that carries one.
   const hasVideo = [...pages.map((p) => p.nodes), ...components.map((c) => c.nodes)].some((nodes) => hasTagDeep(nodes, 'video'));
@@ -169,15 +194,20 @@ export async function emitCpp(opts: EmitCppOptions): Promise<{ pages: string[]; 
   await fs.promises.writeFile(path.join(out, 'src', 'rose.h'), renderHeader(styles, opts.apiBase ?? '', content, native, hasVideo, hasAudio, bakeRouteStates(root), disposePages.length > 0), 'utf8');
   await fs.promises.writeFile(path.join(out, 'src', 'rose.cpp'), renderRoseCpp(pages, native, app, hasExternalLinks, hasVideo, hasAudio, disposePages), 'utf8');
   await fs.promises.writeFile(path.join(out, 'src', 'pages.h'), renderPagesHeader(pages, components, disposePages), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'src', 'main.cpp'), renderMain([...new Set(pages.flatMap((p) => persistKeys(p.script ?? '')))]), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'CMakeLists.txt'), renderCMake(pages, components, hasMedia), 'utf8');
+  if (opts.webview && webviewRoot) {
+    await fs.promises.writeFile(path.join(out, 'src', 'webview_main.cpp'), renderWebviewMain(app), 'utf8');
+    await fs.promises.writeFile(path.join(out, 'resources.qrc'), renderQrc(out, webviewRoot), 'utf8');
+  } else {
+    await fs.promises.writeFile(path.join(out, 'src', 'main.cpp'), renderMain([...new Set(pages.flatMap((p) => persistKeys(p.script ?? '')))]), 'utf8');
+  }
+  await fs.promises.writeFile(path.join(out, 'CMakeLists.txt'), renderCMake(pages, components, hasMedia, opts.webview === true), 'utf8');
   for (const comp of components) {
     await fs.promises.writeFile(path.join(out, 'src', 'components', comp.cls + 'View.cpp'), renderComponent(comp, styles, warnings, sheetFor(comp.style ?? '', globalCss), components), 'utf8');
   }
   for (const r of rendered) {
     await fs.promises.writeFile(path.join(out, 'src', 'pages', r.cls + 'Page.cpp'), r.text, 'utf8');
   }
-  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, opts.webview === true), 'utf8');
   return {
     pages: pages.map((p) => `src/pages/${p.cls}Page.cpp`),
     components: components.map((c) => `src/components/${c.cls}View.cpp`),
@@ -3112,6 +3142,151 @@ ${decls}
 `;
 }
 
+function renderWebviewMain(app: AppIdentity): string {
+  return `#include <QApplication>
+#include <QBuffer>
+#include <QDesktopServices>
+#include <QFile>
+#include <QMimeDatabase>
+#include <QStringList>
+#include <QUrl>
+#include <QWebEnginePage>
+#include <QWebEngineProfile>
+#include <QWebEngineSettings>
+#include <QWebEngineUrlRequestJob>
+#include <QWebEngineUrlScheme>
+#include <QWebEngineUrlSchemeHandler>
+#include <QWebEngineView>
+
+/** The site, read from resources.qrc, behind a secure custom origin. */
+class RoseSchemeHandler : public QWebEngineUrlSchemeHandler {
+public:
+    explicit RoseSchemeHandler(QObject* parent = nullptr) : QWebEngineUrlSchemeHandler(parent) {}
+
+    void requestStarted(QWebEngineUrlRequestJob* job) override {
+        const QUrl url = job->requestUrl();
+        QString path = url.path();
+        if (path.isEmpty() || path == "/") path = "/index.html";
+        if (path == "/api" || path.startsWith("/api/")) {
+            job->fail(QWebEngineUrlRequestJob::UrlNotFound);
+            return;
+        }
+        QStringList candidates;
+        candidates << path;
+        if (path.endsWith('/')) candidates << path + "index.html";
+        else candidates << path + "/index.html" << path + ".html";
+        candidates << "/index.html";
+        for (const QString& candidate : candidates) {
+            QFile file(":/web" + candidate);
+            if (!file.exists() || !file.open(QIODevice::ReadOnly)) continue;
+            const QByteArray body = file.readAll();
+            QMimeDatabase mime;
+            const QByteArray type = mime.mimeTypeForFileNameAndData(candidate, body).name().toUtf8();
+            auto* buffer = new QBuffer(job);
+            buffer->setData(body);
+            buffer->open(QIODevice::ReadOnly);
+            job->reply(type, buffer);
+            return;
+        }
+        job->fail(QWebEngineUrlRequestJob::UrlNotFound);
+    }
+};
+
+/** Main-frame links outside the app open in the system browser; the app's own
+ *  origin and history navigation stay in the WebEngine. */
+class RosePage : public QWebEnginePage {
+public:
+    explicit RosePage(QWebEngineProfile* profile, QObject* parent = nullptr)
+        : QWebEnginePage(profile, parent) {}
+
+protected:
+    bool acceptNavigationRequest(const QUrl& url, NavigationType, bool isMainFrame) override {
+        if (!isMainFrame) return true;
+        if (url.scheme() == "rosetack" || url.scheme() == "data" || url.scheme() == "about") return true;
+        if (url.scheme() == "http" || url.scheme() == "https"
+                || url.scheme() == "mailto" || url.scheme() == "tel") {
+            QDesktopServices::openUrl(url);
+        }
+        return false;
+    }
+
+    QWebEnginePage* createWindow(WebWindowType) override { return nullptr; }
+};
+
+static QString jsString(const QString& value) {
+    QString escaped = value;
+    escaped.replace("\\\\", "\\\\\\\\");
+    escaped.replace("\\"", "\\\\\\"");
+    escaped.replace("\\n", "\\\\n");
+    escaped.replace("\\r", "\\\\r");
+    return "\\"" + escaped + "\\"";
+}
+
+int main(int argc, char* argv[]) {
+    QWebEngineUrlScheme scheme("rosetack");
+    scheme.setSyntax(QWebEngineUrlScheme::Syntax::HostAndPort);
+    scheme.setDefaultPort(443);
+    scheme.setFlags(QWebEngineUrlScheme::Flag::SecureScheme
+        | QWebEngineUrlScheme::Flag::LocalAccessAllowed
+        | QWebEngineUrlScheme::Flag::CorsEnabled);
+    QWebEngineUrlScheme::registerScheme(scheme);
+
+    QApplication app(argc, argv);
+    QCoreApplication::setApplicationName(${JSON.stringify(app.name)});
+
+    QString route;
+    for (int i = 1; i < argc; ++i) {
+        const QString arg = QString::fromLocal8Bit(argv[i]);
+        if (arg.startsWith("--route=")) route = arg.mid(QString("--route=").size());
+    }
+    if (route.isEmpty()) route = qEnvironmentVariable("ROSETACK_ROUTE");
+
+    QWebEngineProfile* profile = QWebEngineProfile::defaultProfile();
+    profile->installUrlSchemeHandler("rosetack", new RoseSchemeHandler(profile));
+    RosePage page(profile);
+    page.settings()->setAttribute(QWebEngineSettings::JavascriptEnabled, true);
+    page.settings()->setAttribute(QWebEngineSettings::LocalStorageEnabled, true);
+
+    QWebEngineView view;
+    view.setPage(&page);
+    view.setWindowTitle(${JSON.stringify(app.name)});
+    view.resize(1440, 900);
+    view.setMinimumSize(1024, 640);
+    QObject::connect(&view, &QWebEngineView::loadFinished, [&](bool ok) {
+        if (ok && !route.isEmpty()) {
+            page.runJavaScript("window.__rosetack && window.__rosetack.navigate(" + jsString(route) + ");");
+        }
+    });
+    view.load(QUrl("rosetack://app/index.html"));
+    view.show();
+    return app.exec();
+}
+`;
+}
+
+function listResourceFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...listResourceFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+function renderQrc(outDir: string, webRoot: string): string {
+  const files = listResourceFiles(webRoot)
+    .map((file) => path.relative(outDir, file).split(path.sep).join('/'))
+    .sort();
+  const esc = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return `<RCC>
+    <qresource prefix="/">
+${files.map((file) => `        <file>${esc(file)}</file>`).join('\n')}
+    </qresource>
+</RCC>
+`;
+}
+
 function renderMain(persistKeys: string[] = []): string {
   return `#include "rose.h"
 
@@ -3125,7 +3300,31 @@ int main(int argc, char* argv[]) {
 `;
 }
 
-function renderCMake(pages: Array<{ cls: string }>, components: Array<{ cls: string; script: string | null }>, media = false): string {
+function renderCMake(pages: Array<{ cls: string }>, components: Array<{ cls: string; script: string | null }>, media = false, webview = false): string {
+  if (webview) {
+    return `cmake_minimum_required(VERSION 3.16)
+project(rosetackApp LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_AUTORCC ON)
+
+find_package(Qt6 COMPONENTS Widgets WebEngineWidgets REQUIRED)
+
+if(QT_VERSION_MAJOR LESS 6 OR (QT_VERSION_MAJOR EQUAL 6 AND QT_VERSION_MINOR LESS 7))
+  message(FATAL_ERROR "rosetack needs Qt 6.7 or newer - found \${QT_VERSION}")
+endif()
+
+# The hybrid build ships the exact web app: one Chromium view and the site
+# compiled into the binary through resources.qrc.
+add_executable(rosetack-app
+    src/webview_main.cpp
+    resources.qrc
+)
+
+target_link_libraries(rosetack-app PRIVATE Qt6::Widgets Qt6::WebEngineWidgets)
+`;
+  }
   const sources = [
     '    src/main.cpp',
     '    src/rose.cpp',
@@ -3153,7 +3352,26 @@ target_link_libraries(rosetack-app PRIVATE Qt6::Widgets Qt6::Network${media ? ' 
 `;
 }
 
-function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[]): string {
+function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[], webview = false): string {
+  if (webview) {
+    return `# rosetack -> C++ desktop (Qt 6 WebEngine + CMake)
+
+Generated by \`rosetack export cpp --webview\` from the project's \`.rose\` pages.
+
+- ${pageCount} page(s), ${compCount} component(s)
+- Build: \`cmake -S . -B build && cmake --build build\`, run: \`./build/rosetack-app\`
+- The exact web build is compiled into the binary through \`resources.qrc\`; the
+  secure \`rosetack://app\` origin keeps \`history.pushState\`, \`localStorage\` and
+  every relative URL behaving the way they do in a browser.
+- Deep links: \`./build/rosetack-app --route=/blog/7\` or
+  \`ROSETACK_ROUTE=/blog/7 ./build/rosetack-app\`.
+- Server: \`rosetack export cpp --webview --api <base>\` writes the base URL into
+  the shell bridge. Current: \`${apiBase || '(unset)'}\`
+
+The Qt Widgets tree is still generated as a dependency-light reference, but this
+CMake project builds the Chromium view in this mode.
+${renderWarningSection(warnings)}`;
+  }
   return `# rosetack -> C++ desktop (Qt 6 Widgets + CMake)
 
 Generated by \`rosetack export cpp\` from the project's \`.rose\` pages.

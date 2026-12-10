@@ -33,6 +33,7 @@ import { bakeRouteStates, chunkLiteral, rewritePromiseExprs, rewriteAutoSetterWr
 import { translateExpr, rewriteToFixedCalls, matchArrow, type ExprDialect } from './expr-ir.js';
 import { receiverStartAtDot, rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, effectBodies } from './state-ops.js';
 import { rewriteNativeCalls, literalOptions, nativeUsage, type NativeCapability } from './native-api.js';
+import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
 
 export interface EmitJavaOptions {
   projectRoot: string;
@@ -41,6 +42,10 @@ export interface EmitJavaOptions {
   /** The site's own stylesheet - its theme, tokens and global chrome. Merged
    *  under each page's own `<style>`, which wins the cascade. */
   globalCss?: string;
+  /** Ship the built site in a JavaFX WebView instead of re-drawing it with
+   *  Swing components. A loopback HTTP server gives the site a real origin, so
+   *  pushState, localStorage and relative URLs keep their browser meaning. */
+  webview?: boolean;
   warnings: string[];
 }
 
@@ -135,6 +140,20 @@ export async function emitJava(opts: EmitJavaOptions): Promise<{ pages: string[]
   await keepOnlyExcept(out, ['target']);
   await fs.promises.mkdir(path.join(srcRoot, 'pages'), { recursive: true });
   await fs.promises.mkdir(path.join(srcRoot, 'components'), { recursive: true });
+  const resources = path.join(out, 'src', 'main', 'resources');
+  // The hybrid route: the exact built site inside a JavaFX WebView. It is staged
+  // under the classpath, so `mvn package` puts the whole site in the jar; the
+  // generated loopback server reads it through getResourceAsStream.
+  let webviewRoot: string | null = null;
+  if (opts.webview) {
+    webviewRoot = path.join(resources, 'web');
+    await stageBuiltSite(root, webviewRoot, 'java-webview', warnings);
+    await bakeShellDocuments(pageFiles, webviewRoot, 'java-webview', warnings);
+    for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
+      await fs.promises.rm(path.join(webviewRoot, name), { force: true });
+    }
+    warnings.push('java: --webview ships the built site under src/main/resources/web - JavaFX renders it from a loopback origin, pixel for pixel');
+  }
 
   // Styles: each page compiles its own <style> under its own scope - two pages may both
   // define .rcard (the demo does) …
@@ -143,7 +162,7 @@ export async function emitJava(opts: EmitJavaOptions): Promise<{ pages: string[]
   const sheets = new Map<string, StyleSheet>();
   // CF: the site's own sheet compiles FIRST and UNSCOPED, the way SHELL_STYLES does - a
   // theme addresses global class names and element selectors …
-  assetMap = await copyPublicAssets(root, path.join(out, 'src', 'main', 'resources', 'images'), warnings);
+  assetMap = await copyPublicAssets(root, path.join(resources, 'images'), warnings);
   if (globalCss) for (const [k, v] of compileStyles(parseStylesheet(globalCss), globalCss, warnings)) styles.set(k, v);
   for (const pg of pages) warnJavaDrops(pg.style ?? '', warnings);
   for (const pg of pages) {
@@ -160,25 +179,36 @@ export async function emitJava(opts: EmitJavaOptions): Promise<{ pages: string[]
     for (const [k, v] of compileStyles(sheet, comp.style, warnings, comp.cls, [globalCss, comp.style].join('\n'))) styles.set(k, v);
   }
   for (const [k, v] of compileStyles(parseStylesheet(SHELL_STYLES), SHELL_STYLES, warnings)) styles.set(k, v);
-  const resources = path.join(out, 'src', 'main', 'resources');
   // The markdown collections, baked at export time so a page that reads them
   // works offline - the same static generation the web build does.
   const content = bakeContent(root);
   // The capabilities this project's pages ask for through useNative(...): the kit's
   // dispatch appears only when some page asked …
   const native = nativeUsage([...pages.map((p) => p.script), ...components.map((c) => c.script)]);
+  if (webviewRoot) {
+    await writeShellBridge(webviewRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: appBuildNumber(app.version),
+    });
+  }
   await fs.promises.writeFile(path.join(srcRoot, 'RoseTheme.java'), renderTheme(styles), 'utf8');
   await fs.promises.writeFile(path.join(srcRoot, 'RoseKit.java'), renderKit(opts.apiBase ?? '', content, native, bakeRouteStates(root), { id: app.id, version: app.version, build: String(appBuildNumber(app.version)) }), 'utf8');
   await fs.promises.writeFile(path.join(srcRoot, 'RoseApp.java'), renderApp(pages, [...new Set(pages.flatMap((p) => persistKeys(p.script ?? '')))], app), 'utf8');
-  await fs.promises.writeFile(path.join(srcRoot, 'Main.java'), renderMain(), 'utf8');
+  await fs.promises.writeFile(path.join(srcRoot, 'Main.java'), renderMain(opts.webview === true), 'utf8');
+  if (opts.webview) {
+    await fs.promises.writeFile(path.join(srcRoot, 'RoseWebApp.java'), renderRoseWebApp(app), 'utf8');
+    await fs.promises.writeFile(path.join(srcRoot, 'RoseWebServer.java'), renderRoseWebServer(), 'utf8');
+  }
   for (const comp of components) {
     await fs.promises.writeFile(path.join(srcRoot, 'components', comp.cls + 'View.java'), renderComponent(comp, styles, warnings, sheets.get(comp.cls) ?? parseStylesheet(''), components), 'utf8');
   }
   for (const page of pages) {
     await fs.promises.writeFile(path.join(srcRoot, 'pages', page.cls + 'Page.java'), renderPage(page, components, styles, warnings, content, sheets.get(page.cls) ?? parseStylesheet('')), 'utf8');
   }
-  await fs.promises.writeFile(path.join(out, 'pom.xml'), renderPom(app), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(app, opts.apiBase ?? '', pages.length, components.length, warnings), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'pom.xml'), renderPom(app, opts.webview === true), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(app, opts.apiBase ?? '', pages.length, components.length, warnings, opts.webview === true), 'utf8');
   return {
     pages: pages.map((p) => `src/main/java/${PKG_PATH}/pages/${p.cls}Page.java`),
     components: components.map((c) => `src/main/java/${PKG_PATH}/components/${c.cls}View.java`),
@@ -3188,7 +3218,20 @@ ${contentBlock}${nativeKit(native, appInfo)}
 `;
 }
 
-function renderMain(): string {
+function renderMain(webview = false): string {
+  if (webview) {
+    return `package ${PKG};
+
+import javafx.application.Application;
+
+/** Entry point of the hybrid desktop app: JavaFX owns the window. */
+public final class Main {
+    public static void main(String[] args) {
+        Application.launch(RoseWebApp.class, args);
+    }
+}
+`;
+  }
   return `package ${PKG};
 
 import javax.swing.*;
@@ -3203,6 +3246,255 @@ public final class Main {
             }
             new RoseApp().show();
         });
+    }
+}
+`;
+}
+
+function renderRoseWebApp(app: AppIdentity): string {
+  return `package ${PKG};
+
+import javafx.application.Application;
+import javafx.application.Platform;
+import javafx.concurrent.Worker;
+import javafx.scene.Scene;
+import javafx.scene.control.Alert;
+import javafx.scene.web.WebEngine;
+import javafx.scene.web.WebView;
+import javafx.stage.Stage;
+
+import java.io.IOException;
+
+/** The JavaFX shell: one WebView over a loopback origin, so the site keeps
+ *  history.pushState, localStorage and every relative URL exactly as the web
+ *  build has them. */
+public final class RoseWebApp extends Application {
+    private RoseWebServer server;
+
+    @Override
+    public void start(Stage stage) {
+        String route = "";
+        for (String arg : getParameters().getRaw()) {
+            if (arg.startsWith("--route=")) route = arg.substring("--route=".length());
+        }
+        if (route.isEmpty()) {
+            String fromEnv = System.getenv("ROSETACK_ROUTE");
+            if (fromEnv != null) route = fromEnv;
+        }
+        try {
+            server = RoseWebServer.start();
+        } catch (IOException e) {
+            Alert alert = new Alert(Alert.AlertType.ERROR);
+            alert.setTitle(${JSON.stringify(app.name)});
+            alert.setHeaderText("The local web server could not start");
+            alert.setContentText(e.getMessage());
+            alert.showAndWait();
+            Platform.exit();
+            return;
+        }
+
+        WebView view = new WebView();
+        WebEngine engine = view.getEngine();
+        engine.setJavaScriptEnabled(true);
+        final String home = server.baseUrl();
+        final String[] lastInternal = { home };
+
+        // A main-frame navigation away from the app's origin belongs to the
+        // system browser. Reloading the last internal URL keeps the app intact.
+        engine.locationProperty().addListener((obs, oldUrl, newUrl) -> {
+            if (newUrl == null) return;
+            if (newUrl.startsWith(home) || newUrl.startsWith("data:") || newUrl.startsWith("about:")) {
+                lastInternal[0] = newUrl;
+                return;
+            }
+            if (newUrl.startsWith("http://") || newUrl.startsWith("https://")
+                    || newUrl.startsWith("mailto:") || newUrl.startsWith("tel:")) {
+                getHostServices().showDocument(newUrl);
+                Platform.runLater(() -> engine.load(lastInternal[0]));
+            }
+        });
+        engine.setCreatePopupHandler(features -> null);
+
+        final String deepRoute = route;
+        final boolean[] applied = { false };
+        engine.getLoadWorker().stateProperty().addListener((obs, oldState, newState) -> {
+            if (newState == Worker.State.SUCCEEDED && !deepRoute.isEmpty() && !applied[0]) {
+                applied[0] = true;
+                engine.executeScript("window.__rosetack && window.__rosetack.navigate(" + jsString(deepRoute) + ");");
+            }
+        });
+
+        stage.setTitle(${JSON.stringify(app.name)});
+        Scene scene = new Scene(view, 1440, 900);
+        stage.setScene(scene);
+        stage.setMinWidth(1024);
+        stage.setMinHeight(640);
+        stage.show();
+        engine.load(home);
+    }
+
+    /** A JavaScript string literal without depending on a JSON library. */
+    private static String jsString(String value) {
+        StringBuilder out = new StringBuilder("\\"");
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '\\\\': out.append("\\\\\\\\"); break;
+                case '"': out.append("\\\\\\""); break;
+                case '\\n': out.append("\\\\n"); break;
+                case '\\r': out.append("\\\\r"); break;
+                case '\\t': out.append("\\\\t"); break;
+                default: out.append(c);
+            }
+        }
+        return out.append('"').toString();
+    }
+
+    @Override
+    public void stop() {
+        if (server != null) server.stop();
+    }
+}
+`;
+}
+
+function renderRoseWebServer(): string {
+  return `package ${PKG};
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.Executors;
+
+/** A loopback-only origin for the bundled site. The site is read from the jar
+ *  (getResourceAsStream), so a packaged build serves the same bytes a browser
+ *  would have received. */
+final class RoseWebServer {
+    private final HttpServer server;
+    private final int port;
+
+    private RoseWebServer(HttpServer server, int port) {
+        this.server = server;
+        this.port = port;
+    }
+
+    static RoseWebServer start() throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        RoseWebServer rose = new RoseWebServer(server, server.getAddress().getPort());
+        server.createContext("/", rose::handle);
+        server.setExecutor(Executors.newCachedThreadPool(runnable -> {
+            Thread thread = new Thread(runnable, "rosetack-web");
+            thread.setDaemon(true);
+            return thread;
+        }));
+        server.start();
+        return rose;
+    }
+
+    String baseUrl() {
+        return "http://127.0.0.1:" + port + "/";
+    }
+
+    void stop() {
+        server.stop(0);
+    }
+
+    private void handle(HttpExchange exchange) throws IOException {
+        try {
+            String method = exchange.getRequestMethod();
+            boolean head = "HEAD".equalsIgnoreCase(method);
+            if (!head && !"GET".equalsIgnoreCase(method)) {
+                send(exchange, 405, "text/plain; charset=utf-8", "Method Not Allowed".getBytes(StandardCharsets.UTF_8), false);
+                return;
+            }
+            String path = exchange.getRequestURI().getPath();
+            if (path == null || path.contains("..")) {
+                send(exchange, 400, "text/plain; charset=utf-8", "Bad Request".getBytes(StandardCharsets.UTF_8), head);
+                return;
+            }
+            if (path.equals("/api") || path.startsWith("/api/")) {
+                send(exchange, 404, "text/plain; charset=utf-8", "Not Found".getBytes(StandardCharsets.UTF_8), head);
+                return;
+            }
+            if (path.isEmpty() || path.equals("/")) path = "/index.html";
+            List<String> candidates = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            add(candidates, seen, path);
+            if (path.endsWith("/")) add(candidates, seen, path + "index.html");
+            else {
+                add(candidates, seen, path + "/index.html");
+                add(candidates, seen, path + ".html");
+            }
+            add(candidates, seen, "/index.html");
+
+            for (String candidate : candidates) {
+                try (InputStream input = RoseWebServer.class.getResourceAsStream("/web" + candidate)) {
+                    if (input == null) continue;
+                    byte[] body = input.readAllBytes();
+                    send(exchange, 200, mime(candidate), body, head);
+                    return;
+                }
+            }
+            send(exchange, 404, "text/plain; charset=utf-8", "Not Found".getBytes(StandardCharsets.UTF_8), head);
+        } catch (IOException ignored) {
+            exchange.close();
+        }
+    }
+
+    private static void add(List<String> candidates, Set<String> seen, String candidate) {
+        if (seen.add(candidate)) candidates.add(candidate);
+    }
+
+    private static void send(HttpExchange exchange, int status, String type, byte[] body, boolean head) throws IOException {
+        exchange.getResponseHeaders().set("Content-Type", type);
+        exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        if (head) {
+            exchange.sendResponseHeaders(status, -1);
+        } else {
+            exchange.sendResponseHeaders(status, body.length);
+            try (OutputStream output = exchange.getResponseBody()) {
+                output.write(body);
+            }
+        }
+        exchange.close();
+    }
+
+    private static String mime(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html; charset=utf-8";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "text/javascript; charset=utf-8";
+        if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+        if (lower.endsWith(".json") || lower.endsWith(".map")) return "application/json; charset=utf-8";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".avif")) return "image/avif";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".ico")) return "image/x-icon";
+        if (lower.endsWith(".woff")) return "font/woff";
+        if (lower.endsWith(".woff2")) return "font/woff2";
+        if (lower.endsWith(".ttf")) return "font/ttf";
+        if (lower.endsWith(".otf")) return "font/otf";
+        if (lower.endsWith(".wasm")) return "application/wasm";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".webm")) return "video/webm";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".xml")) return "application/xml; charset=utf-8";
+        if (lower.endsWith(".txt")) return "text/plain; charset=utf-8";
+        return "application/octet-stream";
     }
 }
 `;
@@ -3404,7 +3696,30 @@ ${branches.join('\n')}
 `;
 }
 
-function renderPom(app: AppIdentity): string {
+function renderPom(app: AppIdentity, webview = false): string {
+  const webviewDeps = webview ? `
+    <dependencies>
+        <dependency>
+            <groupId>org.openjfx</groupId>
+            <artifactId>javafx-controls</artifactId>
+            <version>21.0.6</version>
+        </dependency>
+        <dependency>
+            <groupId>org.openjfx</groupId>
+            <artifactId>javafx-web</artifactId>
+            <version>21.0.6</version>
+        </dependency>
+    </dependencies>
+` : '';
+  const webviewPlugin = webview ? `
+            <plugin>
+                <groupId>org.openjfx</groupId>
+                <artifactId>javafx-maven-plugin</artifactId>
+                <version>0.0.8</version>
+                <configuration>
+                    <mainClass>${PKG}.Main</mainClass>
+                </configuration>
+            </plugin>` : '';
   return `<?xml version="1.0" encoding="UTF-8"?>
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -3420,6 +3735,7 @@ function renderPom(app: AppIdentity): string {
         <maven.compiler.target>17</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     </properties>
+${webviewDeps}
 
     <build>
         <plugins>
@@ -3434,14 +3750,33 @@ function renderPom(app: AppIdentity): string {
                         </manifest>
                     </archive>
                 </configuration>
-            </plugin>
+            </plugin>${webviewPlugin}
         </plugins>
     </build>
 </project>
 `;
 }
 
-function renderReadme(app: AppIdentity, apiBase: string, pageCount: number, compCount: number, warnings: string[]): string {
+function renderReadme(app: AppIdentity, apiBase: string, pageCount: number, compCount: number, warnings: string[], webview = false): string {
+  if (webview) {
+    return `# rosetack -> Java desktop (JavaFX WebView, hybrid)
+
+Generated by \`rosetack export java --webview\` from the project's \`.rose\` pages.
+
+- ${pageCount} page(s), ${compCount} component(s)
+- Build and run: \`mvn javafx:run\`
+- The exact web build is under \`src/main/resources/web\`; \`RoseWebServer\` serves it
+  from a loopback origin, so the SPA router, \`history.pushState\`, \`localStorage\`
+  and every relative URL keep their browser meaning.
+- Deep links: \`mvn javafx:run -Djavafx.args="--route=/blog/7"\` or
+  \`ROSETACK_ROUTE=/blog/7 mvn javafx:run\`.
+- Server: \`rosetack export java --webview --api <base>\` writes the base URL into
+  \`RoseKit.java\` and the shell bridge. Current: \`${apiBase || '(unset)'}\`
+
+The Swing tree is still generated as a dependency-free reference, but \`Main\`
+starts the JavaFX WebView in this mode.
+${renderWarningSection(warnings)}`;
+  }
   return `# rosetack -> Java desktop (Swing, stdlib only)
 
 Generated by \`rosetack export java\` from the project's \`.rose\` pages.
