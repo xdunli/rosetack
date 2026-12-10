@@ -896,16 +896,16 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
         }
         const r = (closes[idx] as (s?: unknown) => unknown)(scope) as { html: string; closes: unknown[] } | null;
         if (!r) {
-          // The condition went false. The first run must still clear whatever the SSR flush
-          // (or an enclosing block's re-render) left between the markers: an early return …
-          if (!st.__ever) {
-            st.__ever = true;
-            let n = anchor.nextSibling;
-            while (n && n !== end) {
-              const nx = n.nextSibling;
-              n.remove();
-              n = nx;
-            }
+          // The condition went false. Always clear whatever the SSR flush (or an enclosing
+          // block's re-render) left between the markers - the first false run included, not
+          // only a run after an earlier open: an early return would keep stale content that
+          // no recorded node list covers.
+          st.__ever = true;
+          let n = anchor.nextSibling;
+          while (n && n !== end) {
+            const nx = n.nextSibling;
+            n.remove();
+            n = nx;
           }
           return;
         }

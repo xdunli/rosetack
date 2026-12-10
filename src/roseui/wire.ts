@@ -127,13 +127,16 @@ export function decodeDisplayList(bytes: Uint8Array): RoseDisplayList {
   const opCount = dv.getUint32(16, true);
   const stringCount = dv.getUint32(20, true);
 
-  const opsEnd = ROSE_HEADER_BYTES + opCount * ROSE_OP_BYTES;
-  if (opsEnd > bytes.byteLength)
+  // Validate by division, never multiplication: opCount and stringCount are hostile
+  // uint32s, and a fixed-width host can wrap the product before the comparison,
+  // letting an impossible count reach the allocations below.
+  if (opCount > Math.floor((bytes.byteLength - ROSE_HEADER_BYTES) / ROSE_OP_BYTES))
     throw new Error(`ROSE frame: ${opCount} ops overrun buffer (${bytes.byteLength} bytes)`);
-  const remaining = bytes.byteLength - opsEnd;
+  const remaining = bytes.byteLength - ROSE_HEADER_BYTES - opCount * ROSE_OP_BYTES;
   // Every string needs at least its 4-byte length prefix; check before any big alloc.
-  if (stringCount * 4 > remaining)
+  if (stringCount > remaining / 4)
     throw new Error(`ROSE frame: ${stringCount} strings overrun buffer`);
+  const opsEnd = bytes.byteLength - remaining;
 
   const op = new Uint8Array(opCount);
   const node = new Uint32Array(opCount);

@@ -943,6 +943,25 @@ ok('malformed frames are refused loudly', () => {
   badOp[ROSE_HEADER_BYTES] = 0xff;
   assert.throws(() => decodeDisplayList(badOp), /opcode|op /i);
 
+  // Hostile uint32 counts must be rejected before any sized allocation: a
+  // multiplication-based bound check can wrap and let them through.
+  const hugeOpCount = Uint8Array.from(frame.bytes);
+  new DataView(hugeOpCount.buffer).setUint32(16, 0xffffffff, true);
+  assert.throws(() => decodeDisplayList(hugeOpCount), /ops overrun/i);
+  const pastEndOpCount = Uint8Array.from(frame.bytes);
+  new DataView(pastEndOpCount.buffer).setUint32(
+    16, Math.floor((pastEndOpCount.byteLength - ROSE_HEADER_BYTES) / ROSE_OP_BYTES) + 1, true,
+  );
+  assert.throws(() => decodeDisplayList(pastEndOpCount), /ops overrun/i);
+  const hugeStringCount = Uint8Array.from(frame.bytes);
+  new DataView(hugeStringCount.buffer).setUint32(20, 0xffffffff, true);
+  assert.throws(() => decodeDisplayList(hugeStringCount), /strings overrun/i);
+  const pastEndStringCount = Uint8Array.from(frame.bytes);
+  const stringRoom = (pastEndStringCount.byteLength - ROSE_HEADER_BYTES
+    - frame.display.count * ROSE_OP_BYTES) / 4;
+  new DataView(pastEndStringCount.buffer).setUint32(20, stringRoom + 1, true);
+  assert.throws(() => decodeDisplayList(pastEndStringCount), /strings overrun/i);
+
   const badText = Uint8Array.from(frame.bytes);
   const textAt = ROSE_HEADER_BYTES + 36;
   new DataView(badText.buffer).setUint32(textAt, frame.display.strings.length, true);
