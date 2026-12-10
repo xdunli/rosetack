@@ -6639,7 +6639,7 @@ import { renderMarkdown } from './content-md.ts';
 ${appUsesAuth ? "import crypto from 'node:crypto';" : "// no route references __rosetackAuth: the node:crypto auth helpers are omitted, keeping the bundle edge-loadable"}
 ${appUsesNet ? "import * as __rosetackDgram from 'node:dgram';\nimport * as __rosetackNet from 'node:net';" : "// no route opens a network listener ($udp/$tcp/$listen): the node:dgram/node:net imports are omitted, keeping the bundle edge-loadable"}
 ${appUsesWs ? "import * as __rosetackHttp from 'node:http';\nimport * as __rosetackCrypto from 'node:crypto';" : "// no route opens a WebSocket server ($websocket): the node:http/node:crypto imports are omitted, keeping the bundle edge-loadable"}
-import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
+import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
 export { __startNetwork, __stopNetwork };
 ${runtimePlugins.length > 0
     ? `import { hooks as __pluginHooks, hasRequestHooks as __hasRequestHooks, hasResponseHooks as __hasResponseHooks } from './plugins.js';`
@@ -7030,20 +7030,32 @@ export async function renderPageCached(pathname: string, cookieHeader: string, s
   if (hit && !hit.refreshing) {
     hit.refreshing = true;
     // BUG.md A: this refresh runs AFTER the live response returned, so the module-global
-    // requestQuery may already belong to a later request. Re-seed it from THIS entry's
-    // search and restore the snapshot afterward, so the cached refresh reflects this query.
+    // requestQuery may already belong to a later request. Run the whole refresh inside its
+    // OWN context (runWithContext) so seeding this entry's query and rendering never touch
+    // the caller's request scope - the foreground request keeps its query/context untouched.
     const __q: Record<string, string> = {};
     new URLSearchParams(search || '').forEach((v, k) => { __q[k] = v; });
-    const __prevQ = getRequestQuery();
-    setRequestQuery(__q);
-    renderPage(pathname).then((fresh: any) => {
-      setRequestQuery(__prevQ);
-      if (fresh.status === 200 && !fresh.redirect) {
-        __dynCache.set(key, { page: fresh, expires: Date.now() + cfg.seconds * 1000 });
-      } else {
+    runWithContext(() => {
+      // Without a context store the query is a module-level value that runWithContext does
+      // not swap, so snapshot and restore it HERE (inside the isolated scope) - the restore
+      // is part of the background task and never runs in the caller's scope.
+      const __prevQ = getRequestQuery();
+      try {
+        setRequestQuery(__q);
+        return renderPage(pathname).then((fresh: any) => {
+          if (fresh.status === 200 && !fresh.redirect) {
+            __dynCache.set(key, { page: fresh, expires: Date.now() + cfg.seconds * 1000 });
+          } else {
+            __dynCache.delete(key);
+          }
+        }).catch(() => { __dynCache.delete(key); })
+          .finally(() => { setRequestQuery(__prevQ); });
+      } catch (err) {
+        setRequestQuery(__prevQ);
         __dynCache.delete(key);
+        throw err;
       }
-    }).catch(() => { setRequestQuery(__prevQ); __dynCache.delete(key); });
+    });
     return hit.page;
   }
   // Miss: render with this request's query. The caller (edge/cli) already seeded
@@ -7114,8 +7126,10 @@ function toWebRequest(raw, form) {
 // platform header an edge runtime leaves (see clientAddress in the runtime).
 export { clientAddress, getContext };
 
-export async function runMiddleware(rawReq, form) {
-  resetRequestContext();
+export async function runMiddleware(rawReq, form, fresh = true) {
+  // fresh=false: a second call for the same request (the edge gate/data branches after
+  // the initial middleware) must NOT wipe the query/context the first call set up.
+  if (fresh) resetRequestContext();
   if (!middleware || !rawReq) return null;
   const remote = clientAddress(rawReq);
   if (remote) getContext().remoteAddress = remote;

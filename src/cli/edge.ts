@@ -26,8 +26,9 @@ type ServerModule = {
   hotVaryFor?(pathname: string): string[] | null;
   /** pages/_middleware.rose's handler, or null when the project has none */
   middleware: ((request: Request) => Promise<Response | void | null>) | null;
-  /** run the middleware once per request; returns its short-circuit Response or null */
-  runMiddleware(rawReq: any, form?: FormData): Promise<Response | null>;
+  /** run the middleware once per request; returns its short-circuit Response or null.
+   *  fresh=false on a repeat call for the same request keeps the query/context already set. */
+  runMiddleware(rawReq: any, form?: FormData, fresh?: boolean): Promise<Response | null>;
  /** The runtime plugin hooks, and whether the project declares any */
   runRequestHooks(ctx: {
     request: Request; url: URL; method: string; pathname: string; state: Record<string, unknown>;
@@ -260,7 +261,7 @@ export async function createEdgeHandler(
       const headers = new Headers({ 'cache-control': 'no-store', 'access-control-allow-origin': '*', 'content-type': 'application/json; charset=utf-8' });
       if (!mod.middleware) return new Response(null, { status: 204, headers });
       try {
-        const mw = await mod.runMiddleware(new Request(new URL(targetUrl, request.url), { method: 'GET', headers: request.headers }));
+        const mw = await mod.runMiddleware(new Request(new URL(targetUrl, request.url), { method: 'GET', headers: request.headers }), undefined, false);
         if (!mw) return new Response(null, { status: 204, headers });
         for (const c of mw.headers.getSetCookie?.() ?? []) headers.append('set-cookie', c);
         return new Response(JSON.stringify({ redirect: mw.headers.get('location') || '', status: mw.status }), { status: 200, headers });
@@ -275,7 +276,7 @@ export async function createEdgeHandler(
       try {
         // The gate is per-page: judge the target path, not the channel URL.
         if (mod.middleware) {
-          const mw = await mod.runMiddleware(new Request(new URL(target, request.url), { method: 'GET', headers: request.headers }));
+          const mw = await mod.runMiddleware(new Request(new URL(target, request.url), { method: 'GET', headers: request.headers }), undefined, false);
           if (mw) {
             const headers = new Headers(mw.headers);
             headers.set('access-control-allow-origin', '*');
