@@ -107,6 +107,16 @@ const assert = (cond: boolean, msg: string) => {
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
+// Poll a condition across macrotasks; resolves false (never throws) after `ms`.
+const waitFor = async (cond: () => boolean, ms = 2000): Promise<boolean> => {
+  const until = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() >= until) return false;
+    await tick();
+  }
+  return true;
+};
+
 const home = await renderPage('/');
 const stripMarkers = (h: string) => h.replace(/<!--\u27e6[^>]*-->/g, '');
 assert(stripMarkers(home.html).includes('Welcome to RoseTack'), 'SSR renders home page content');
@@ -1771,6 +1781,11 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   document.body.appendChild(s);
   appEl.innerHTML = staggerPage.html;
   await start(appEl, '/deftest', true);
+  // F29: wire() runs the registered transition synchronously on mount, and the
+  // pulse demo clears its opacity again after its 300ms duration - so observe
+  // it now, before the awaits below can outlast that window.
+  const pd = appEl.querySelector('.pulse-demo') as HTMLElement;
+  assert(!!pd && await waitFor(() => pd.style.opacity === '0.4'), 'F29: custom registered transition runs on mount');
   const items = appEl.querySelectorAll('.deftest-item');
   assert(items.length > 0, 'F20: stagger items present');
   const firstItem = items[0] as HTMLElement;
@@ -1838,8 +1853,6 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   sel.dispatchEvent(new (dom.window as any).Event('change', { bubbles: true }));
   await tick();
   assert((appEl.querySelector('.selm-out') as HTMLElement).textContent === 'x|y', 'F28: multiple select writes the array back');
-  const pd = appEl.querySelector('.pulse-demo') as HTMLElement;
-  assert(!!pd && pd.style.opacity === '0.4', 'F29: custom registered transition runs on mount');
   const p30 = appEl.querySelector('.p30') as HTMLElement;
   assert(!!p30 && p30.style.transition.includes('200ms'), 'F30: object params parse the trailing duration');
   const det = appEl.querySelector('.dt') as unknown as HTMLDetailsElement;
