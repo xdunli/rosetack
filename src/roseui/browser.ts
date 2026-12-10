@@ -99,9 +99,11 @@ export interface RoseBrowserEngine {
   toggle(action: string): number | null;
   /** Set a Tabs' active index by action id. */
   select(action: string, index: number): void;
-  /** Focus a text field by action id, or clear with null. Focus survives
-   *  theme swaps and breakpoint tree changes; only Input nodes paint focus.
-   *  Any actionable node can still TAKE focus - it is the keyboard cursor. */
+  /** Focus a text field by action id, or clear with null. Focus is momentary
+   *  like hover: a theme swap or breakpoint tree change clears it, because the
+   *  same action id can name a different control in the rebuilt scene. Only
+   *  Input nodes paint focus. Any actionable node can still TAKE focus - it is
+   *  the keyboard cursor. */
   setFocus(action: string | null): void;
   /** Move the keyboard cursor to the next (or previous) focusable node in
    *  preorder. Wrap is opt-in; null means "start from the current cursor".
@@ -435,10 +437,9 @@ class BrowserEngine implements RoseBrowserEngine {
       this.width = 0;
       this.height = 0;
       this.ops = 0;
-      // A theme swap rebuilds the scene but is not a navigation: preserve user data, reset
-      // the momentary press, and replay stored inputs into the fresh scene.
-      this.pressedAction = null;
-      this.pristineState = [];
+      // A theme swap rebuilds the scene but is not a navigation: preserve user data, drop
+      // the momentary highlights, and replay stored inputs into the fresh scene.
+      this.resetMomentary();
       this.inputActions = [...this.inputs.keys()];
       this.setTextDirty = this.inputActions.length > 0;
     }
@@ -455,13 +456,33 @@ class BrowserEngine implements RoseBrowserEngine {
       this.activeMinWidth = chosen.minWidth;
       this.scene = buildScene(this.tree!, this.theme!);
       this.measure = this.resolveMeasure(this.theme!);
-      // A structural swap resets the pressed mark (momentary state), but switch/tab/input
-      // VALUES survive: they are the user's data, not a gesture.
-      this.pressedAction = null;
-      this.pristineState = [];
+      // A structural swap drops the momentary highlights, but switch/tab/input VALUES
+      // survive: they are the user's data, not a gesture.
+      this.resetMomentary();
       this.inputActions = [...this.inputs.keys()];
       this.setTextDirty = this.inputActions.length > 0;
     }
+  }
+
+  /**
+   * Drop the momentary gesture state before a rebuilt scene takes over.
+   *
+   * The new tree can reuse an action id for a DIFFERENT control, so a hover,
+   * keyboard cursor, focus ring or press pinned to the old tree would paint
+   * the wrong node. The pointer position goes too: relayout resolves the
+   * pointer after the swap, and a remembered point would immediately re-hover
+   * whatever now sits under it. User data (switch/tab/slider/input values) is
+   * not momentary and is kept by the caller.
+   */
+  private resetMomentary(): void {
+    this.pressedAction = null;
+    this.hoverAction = null;
+    this.cursorAction = null;
+    this.focusAction = null;
+    this.hoverPinned = false;
+    this.pointerX = null;
+    this.pointerY = null;
+    this.pristineState = [];
   }
 
   /**

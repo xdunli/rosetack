@@ -30,7 +30,7 @@ import {
   type RoseViewport, type RoseDisplayList, type RoseShellOptions,
   type RoseAdaptiveFrame,
 } from '../src/roseui/index.js';
-import { roseButton, roseCard, roseColumn, roseInput, roseRow, roseSpacer, roseTabs, roseText } from '../src/roseui/widgets.js';
+import { roseButton, roseCard, roseColumn, roseInput, roseRow, roseSpacer, roseSwitch, roseTabs, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine } from '../src/roseui/browser.js';
 
@@ -1788,7 +1788,7 @@ ok('showcase covers all 28 widgets, 5 states and 16 palette slots', () => {
     'every breakpoint must compile to a distinct frame');
 });
 
-ok('input focus survives theme swaps and breakpoint tree changes', () => {
+ok('structural swaps clear focus instead of carrying a stale action id', () => {
   const tree = (w: number): ReturnType<typeof roseColumn> => roseColumn({}, roseInput({
     action: 'name', text: 'Avery', width: w, height: 36,
   }));
@@ -1806,22 +1806,17 @@ ok('input focus survives theme swaps and breakpoint tree changes', () => {
   const focused = frameHash(e.relayout(1000, 800));
   assert.notEqual(focused, base, 'focus did not paint a distinct Input state');
 
+  // The rebuilt scene can reuse 'name' for another control, so a theme swap
+  // must drop the focus rather than let it paint the wrong node.
   e.setTheme(JSON.parse(JSON.stringify(theme)));
-  assert.equal(frameHash(e.relayout(1000, 800)), focused,
-    'theme swap cleared the focused Input');
+  assert.equal(e.focusedAction, null, 'theme swap kept the focused action');
+  assert.equal(frameHash(e.relayout(1000, 800)), base, 'theme swap kept the focus ring');
 
+  // Same rule across a breakpoint tree swap.
+  e.setFocus('name');
+  assert.equal(e.focusedAction, 'name');
   e.relayout(600, 800);
-  const fresh = roseBrowserEngine({
-    tree: tree(200),
-    theme: JSON.parse(JSON.stringify(theme)),
-    measure: measureText,
-  });
-  fresh.init();
-  fresh.setFocus('name');
-  assert.equal(frameHash(e.relayout(600, 800)), frameHash(fresh.relayout(600, 800)),
-    'breakpoint tree change cleared the focused Input');
-
-  e.setFocus(null);
+  assert.equal(e.focusedAction, null, 'breakpoint tree change kept the focused action');
   const freshPlain = roseBrowserEngine({
     tree: tree(200),
     theme: JSON.parse(JSON.stringify(theme)),
@@ -1829,7 +1824,7 @@ ok('input focus survives theme swaps and breakpoint tree changes', () => {
   });
   freshPlain.init();
   assert.equal(frameHash(e.relayout(600, 800)), frameHash(freshPlain.relayout(600, 800)),
-    'clearing focus did not restore the pristine Input');
+    'breakpoint tree change kept the focus ring');
 });
 
 ok('keyboard cursor walks the authored action order', () => {
@@ -1888,8 +1883,8 @@ ok('keyboard cursor walks the authored action order', () => {
   assert.notEqual(frameHash(clean.relayout(1280, 800)), plain,
     'a focused Button painted no visible cursor');
 
-  // The cursor survives a theme swap and a breakpoint tree swap, exactly like the Input
-  // focus ring does: the action id is the identity, not the scene index.
+  // A structural swap drops the cursor with the rest of the momentary state:
+  // the rebuilt scene can reuse the action id on a different control.
   const wide = roseColumn({}, roseButton({ action: 'kb.keep', text: 'k', width: 200, height: 40 }));
   const narrow = roseColumn({}, roseButton({ action: 'kb.keep', text: 'k', width: 80, height: 40 }));
   const b = roseBrowserEngine({
@@ -1899,11 +1894,14 @@ ok('keyboard cursor walks the authored action order', () => {
   b.init();
   b.relayout(1000, 800);
   b.setFocus('kb.keep');
+  assert.equal(b.focusedAction, 'kb.keep');
   b.setTheme(JSON.parse(JSON.stringify(theme)));
+  assert.equal(b.focusedAction, null, 'theme swap kept the keyboard cursor');
   b.relayout(1000, 800);
-  assert.equal(b.focusedAction, 'kb.keep', 'theme swap dropped the keyboard cursor');
+  assert.equal(b.focusedAction, null, 'relayout restored the stale keyboard cursor');
+  b.setFocus('kb.keep');
   b.relayout(400, 800);
-  assert.equal(b.focusedAction, 'kb.keep', 'breakpoint swap dropped the keyboard cursor');
+  assert.equal(b.focusedAction, null, 'breakpoint swap kept the keyboard cursor');
 
   // A keyboard activation has no pointer to hit-test, so the engine has to
   // resolve the node from the action id.
@@ -2213,6 +2211,61 @@ ok('pending input survives a theme swap', () => {
   e.setTheme(JSON.parse(JSON.stringify(darkTheme())));
   e.relayout(390, 800);
   assert.equal(e.nodeText('name'), 'typed value', 'theme swap cleared pending input');
+});
+
+ok('structural swaps clear transient highlights but keep user data', () => {
+  const tree = (w: number): ReturnType<typeof roseColumn> => roseColumn({ key: 'root', dir: 'column' },
+    roseButton({ key: 'b', action: 'swap.keep', text: 'keep', width: w, height: 36 }),
+    roseInput({ key: 'i', action: 'swap.name', text: 'authored', width: w, height: 36 }),
+    roseSwitch({ key: 's', action: 'swap.sw', active: true, width: w }),
+  );
+  const e = roseBrowserEngine({
+    trees: [
+      { minWidth: 0, tree: tree(180) },
+      { minWidth: 900, tree: tree(360) },
+    ],
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: measureText,
+  });
+  e.init();
+  e.relayout(1000, 800);
+
+  // A pinned hover is momentary: the rebuilt scene may reuse the action id on
+  // another control, so a theme swap must drop it.
+  e.setHover('swap.keep');
+  assert.equal(e.hoveredAction, 'swap.keep');
+  e.setTheme(JSON.parse(JSON.stringify(darkTheme())));
+  assert.equal(e.hoveredAction, null, 'theme swap kept the hover action');
+  e.relayout(1000, 800);
+  assert.equal(e.hoveredAction, null, 'relayout restored the stale hover');
+
+  // A pointer position is dropped too: resolvePointer runs at the end of every
+  // relayout and would otherwise re-hover whatever now sits under the point.
+  const rect = e.nodeRect('swap.keep');
+  assert.ok(rect, 'probe: button not laid out');
+  e.setPointer(rect.x + 2, rect.y + 2);
+  assert.equal(e.hoveredAction, 'swap.keep', 'probe: pointer did not resolve');
+  e.setTheme(JSON.parse(JSON.stringify(theme)));
+  assert.equal(e.hoveredAction, null, 'theme swap kept the resolved hover');
+  e.relayout(1000, 800);
+  assert.equal(e.hoveredAction, null, 'relayout re-resolved a stale pointer');
+
+  // Focus and hover on the wide tree are dropped when the breakpoint swaps the
+  // tree, while the user's input and switch values are replayed.
+  e.setFocus('swap.keep');
+  e.setHover('swap.keep');
+  e.setText('swap.name', 'typed');
+  e.relayout(1000, 800);
+  assert.equal(e.toggle('swap.sw'), 0, 'probe: the authored switch was not on');
+  e.relayout(1000, 800);
+  assert.equal(e.focusedAction, 'swap.keep');
+  assert.equal(e.hoveredAction, 'swap.keep');
+
+  e.relayout(400, 800);
+  assert.equal(e.focusedAction, null, 'breakpoint swap kept the focus action');
+  assert.equal(e.hoveredAction, null, 'breakpoint swap kept the hover action');
+  assert.equal(e.nodeText('swap.name'), 'typed', 'breakpoint swap lost typed input');
+  assert.equal(e.toggle('swap.sw'), 1, 'breakpoint swap lost the switch value');
 });
 
 ok('theme swap re-resolves the canvas text measurer', () => {
