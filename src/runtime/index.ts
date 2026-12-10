@@ -2076,7 +2076,10 @@ function encodeStateNode(value: unknown, ids: Map<object, number>): StateGraphNo
   if (known !== undefined) return { t: 'r', v: known };
   const id = ids.size;
   ids.set(object, id);
-  if (object instanceof Date) return { t: 'd', v: Number.isNaN(object.getTime()) ? null : object.getTime() };
+  if (object instanceof Date) {
+    const time = object.getTime();
+    return Number.isNaN(time) ? null : { t: 'd', v: time };
+  }
   if (object instanceof Map) {
     const entries: Array<[StateGraphNode, StateGraphNode]> = [];
     object.forEach((v, k) => entries.push([encodeStateNode(k, ids), encodeStateNode(v, ids)]));

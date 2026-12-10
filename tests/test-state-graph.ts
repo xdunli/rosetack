@@ -142,7 +142,26 @@ const installDom = (): void => {
     'malformed object entry leaves no pseudo-signal keys');
 }
 
-// 4. Pure logic check: a bare `if` condition that is false on its first run
+// 4. An Invalid Date is opaque (null) rather than a `d` node with a null value,
+//    and a valid Date round-trips through encode and decode.
+{
+  clearRequestState();
+  const good = new Date('2024-01-02T03:04:05.678Z');
+  setState('dates', { bad: new Date(NaN), good });
+  const json = serializeState(undefined, { graph: true });
+  clearRequestState();
+  const decoded = decodeStateGraph(json) as any;
+  assert(decoded.dates.bad === null, 'invalid Date serializes as null');
+  assert(decoded.dates.good instanceof Date && decoded.dates.good.getTime() === good.getTime(),
+    'valid Date decodes to the same time');
+  resumeState(json);
+  const restored = signalState<any>('dates', null)[0]();
+  assert(restored.bad === null, 'invalid Date restores as null');
+  assert(restored.good instanceof Date && restored.good.getTime() === good.getTime(),
+    'valid Date round-trips through resumeState');
+}
+
+// 5. Pure logic check: a bare `if` condition that is false on its first run
 //    still clears stale marked content (no jsdom).
 {
   installDom();
