@@ -72,6 +72,7 @@ function resolveStyle(
     state: 0, variant: 0,
     gradientTo: 0, gradientAngle: 0,
     srcIdx: -1, textIdx: -1, actionIdx: -1,
+    itemExtent: 0, overscan: 2,
   };
 
   const STATE: Readonly<Record<string, number>> = {
@@ -191,6 +192,10 @@ function resolveStyle(
   st.max = Math.max(0, finite(props.max, 1));
   st.active = bool01(props.active);
   st.columns = Math.max(0, Math.trunc(finite(props.columns, st.columns)));
+
+  // Windowed lists: fixed row height + overscan. Only meaningful on W.List.
+  st.itemExtent = Math.max(0, finite(props.itemExtent, 0));
+  st.overscan = Math.max(0, Math.trunc(finite(props.overscan, st.overscan)));
 
   // String table: text, src, action and key, interned in preorder so indices
   // are stable for a given tree and identical across platforms.

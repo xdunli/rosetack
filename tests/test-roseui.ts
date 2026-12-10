@@ -30,7 +30,7 @@ import {
   type RoseViewport, type RoseDisplayList, type RoseShellOptions,
   type RoseAdaptiveFrame,
 } from '../src/roseui/index.js';
-import { roseButton, roseCard, roseColumn, roseInput, roseRow, roseSpacer, roseSwitch, roseTabs, roseText } from '../src/roseui/widgets.js';
+import { roseButton, roseCard, roseColumn, roseInput, roseList, roseListItem, roseRow, roseScaffold, roseSpacer, roseSwitch, roseTabs, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine, roseCanvasMeasurer } from '../src/roseui/browser.js';
 
@@ -2646,6 +2646,94 @@ ok('benchmark measures a real pipeline and reports a repaint saving', () => {
   assert.ok(b.fullRepaintNodes >= b.repaintNodes);
   assert.ok(b.savedPercent >= 0 && b.savedPercent <= 100);
   console.log(`    ${b.framesPerSecond} frames/s, ${b.msPerFrame} ms/frame, ${b.nodes} nodes, ${b.ops} ops, ${b.bytes} bytes, ${b.savedPercent}% repaint saved`);
+});
+
+// ---------------------------------------------------------- list windowing
+ok('windowed long lists emit one screen of ops and keep index semantics', () => {
+  const itemExtent = 50;
+  const rowsOf = (n: number) => Array.from({ length: n }, (_, i) => roseListItem(
+    { key: `row${i}`, action: `row${i}` },
+    roseText({ text: `Row ${i}`, font: 'body' }),
+  ));
+  const longList = (n: number) => roseScaffold({}, roseList(
+    { key: 'list', height: 800, width: 400, itemExtent, overscan: 2 }, ...rowsOf(n),
+  ) as never);
+  const vp: RoseViewport = { width: 400, height: 800, density: 1 };
+
+  const scene = buildScene(longList(10000), theme);
+  const listIdx = 1;
+  assert.equal(scene.style[listIdx]!.itemExtent, itemExtent);
+
+  // Ten thousand rows produce layout+ops for roughly one screen (+overscan),
+  // not ten thousand rows. The total content height still spans every row.
+  const top = layoutScene(scene, vp, measureText);
+  assert.equal(top.contentH[listIdx], 10000 * itemExtent);
+  const paintedTop = paintScene(scene, top, theme);
+  assert.ok(paintedTop.count < 120, `top frame emitted ${paintedTop.count} ops`);
+
+  // A mid-list scroll shows the correct rows and the same op budget.
+  const scrollY = 400;
+  const mid = layoutScene(scene, { ...vp, scrollY }, measureText);
+  assert.equal(mid.contentH[listIdx], 10000 * itemExtent);
+  const firstNode = scene.firstChild[listIdx]!;
+  // Find the first row fully inside the viewport after the scroll. The window
+  // starts one row earlier (overscan), so assert the visible row is the one
+  // whose fixed-offset box actually landed on screen.
+  let row = firstNode;
+  let ordinal = 0;
+  let firstVisible = -1;
+  let visibleRow = -1;
+  while (row !== -1 && ordinal < 200) {
+    if (mid.visible[row] !== 0 && mid.box[row * 4 + 1]! >= 0) {
+      firstVisible = ordinal;
+      visibleRow = row;
+      break;
+    }
+    ordinal++;
+    row = scene.nextSibling[row];
+  }
+  assert.ok(firstVisible > 0 && visibleRow > 0, `no rows visible after scroll (scrollY=${scrollY})`);
+  assert.ok(mid.box[visibleRow * 4 + 1]! >= 0, 'first visible row starts above the viewport');
+  const paintedMid = paintScene(scene, mid, theme);
+  assert.ok(paintedMid.count < 120, `mid frame emitted ${paintedMid.count} ops`);
+
+  // The painted text for the visible row is that row's label, and a pointer
+  // hit at its box maps back to exactly that index and action id.
+  const target = `Row ${firstVisible}`;
+  assert.ok(paintedMid.strings.includes(target), 'scrolled row text missing from the frame');
+  const hit = hitTest(mid, scene, 20, mid.box[visibleRow * 4 + 1]! + 5);
+  assert.ok(hit > 0, 'hitTest missed the scrolled row');
+  assert.equal(scene.strings[scene.style[hit]!.actionIdx] ?? '', `row${firstVisible}`);
+
+  // Small lists (fewer rows than the viewport) keep the previous behaviour.
+  const smallScene = buildScene(roseScaffold({}, roseList(
+    { key: 'list', height: 800 }, ...rowsOf(10),
+  ) as never), theme);
+  const smallLayout = layoutScene(smallScene, vp, measureText);
+  let smallVisible = 0;
+  for (let i = 0; i < smallScene.count; i++) if (smallLayout.visible[i]) smallVisible++;
+  assert.equal(smallVisible, smallScene.count, 'small list lost rows');
+  const smallDl = paintScene(smallScene, smallLayout, theme);
+  assert.ok(smallDl.count > 10, 'small list lost its ops');
+
+  // Malicious or truncated frames are still refused by the decoder.
+  const bad = encodeDisplayList(paintedMid).slice();
+  new DataView(bad.buffer, bad.byteOffset, bad.byteLength).setUint32(16, 0xffffffff, true);
+  assert.throws(() => decodeDisplayList(bad), /ops overrun/i);
+  const bad2 = encodeDisplayList(paintedMid).slice();
+  new DataView(bad2.buffer, bad2.byteOffset, bad2.byteLength).setUint32(8, 0x7f800000, true);
+  assert.throws(() => decodeDisplayList(bad2), /invalid viewport/i);
+
+  // Read-only benchmark: ops are decoupled from total row count.
+  const sizes = [1000, 10000];
+  const counts = sizes.map((count) => {
+    const s = buildScene(longList(count), theme);
+    const l = layoutScene(s, vp, measureText);
+    return paintScene(s, l, theme).count;
+  });
+  assert.ok(Math.abs(counts[0]! - counts[1]!) <= 4,
+    `ops grew from ${counts[0]} to ${counts[1]} when N grew 10x`);
+  console.log(`    N=1000 ops=${counts[0]}, N=10000 ops=${counts[1]} (scrollY=${scrollY} ops=${paintedMid.count})`);
 });
 
 console.log(`\nAll roseui checks passed - ${checks} assertions.`);

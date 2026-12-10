@@ -176,6 +176,12 @@ export interface RoseStyle {
   /** 0 = no gradient; otherwise end ARGB, with gradientAngle in degrees. */
   gradientTo: number; gradientAngle: number;
   srcIdx: number; textIdx: number; actionIdx: number;
+  /** Windowing hints (List only). itemExtent <= 0 disables windowing; each
+   *  direct child of the List then occupies itemExtent logical pixels on the
+   *  main axis and only the rows inside the viewport plus `overscan` on each
+   *  side are laid out and painted. A list whose rows all fit is laid out
+   *  exactly as before, so windowing never changes small-list geometry. */
+  itemExtent: number; overscan: number;
 }
 
 /** Flat structure-of-arrays tree. Index i is a node; parent/children are

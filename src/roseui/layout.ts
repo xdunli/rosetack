@@ -19,6 +19,53 @@ import type {
 const f = (v: number): number => (Number.isFinite(v) ? v : 0);
 const nonNeg = (v: number): number => (v > 0 ? v : 0);
 
+/**
+ * Per-call scratch, reused across frames. Only temporaries live here; the
+ * returned layout (box/visible/content/textW) is always freshly allocated, so
+ * a caller may keep a result while later frames reuse the pool.
+ */
+interface LayoutScratch {
+  capacity: number;
+  kids: Int32Array; sizes: Float64Array; positions: Float64Array;
+  crosses: Float64Array; crossPos: Float64Array; autoCross: Uint8Array;
+  intrinsicW: Float64Array; intrinsicH: Float64Array; lineOf: Int32Array;
+  shrunk: Uint8Array; lineStart: Int32Array; lineFrom: Int32Array;
+  lineTo: Int32Array; lineHeights: Float64Array; crossBase: Float64Array;
+  skipped: Uint8Array;
+  listHint: Uint8Array; listSpan: Float64Array; listEnd: Int32Array;
+  listStride: Float64Array;
+}
+let pooled: LayoutScratch | null = null;
+
+function scratchFor(n: number): LayoutScratch {
+  if (pooled !== null && pooled.capacity >= n) return pooled;
+  const capacity = Math.max(n, 64);
+  pooled = {
+    capacity,
+    kids: new Int32Array(capacity),
+    sizes: new Float64Array(capacity),
+    positions: new Float64Array(capacity),
+    crosses: new Float64Array(capacity),
+    crossPos: new Float64Array(capacity),
+    autoCross: new Uint8Array(capacity),
+    intrinsicW: new Float64Array(capacity),
+    intrinsicH: new Float64Array(capacity),
+    lineOf: new Int32Array(capacity),
+    shrunk: new Uint8Array(capacity),
+    lineStart: new Int32Array(capacity + 1),
+    lineFrom: new Int32Array(capacity),
+    lineTo: new Int32Array(capacity),
+    lineHeights: new Float64Array(capacity),
+    crossBase: new Float64Array(capacity),
+    skipped: new Uint8Array(capacity),
+    listHint: new Uint8Array(capacity),
+    listSpan: new Float64Array(capacity),
+    listEnd: new Int32Array(capacity),
+    listStride: new Float64Array(capacity),
+  };
+  return pooled;
+}
+
 export function layoutScene(
   scene: RoseScene,
   viewport: RoseViewport,
@@ -41,29 +88,64 @@ export function layoutScene(
   // then shifted into VIEWPORT space; nodes outside the window are culled.
   const scrollY = Math.max(0, f(viewport.scrollY ?? 0));
 
-  // Scratch buffers reused for every node - nothing is allocated per node.
-  const kids = new Int32Array(n);
-  const sizes = new Float64Array(n);
-  const positions = new Float64Array(n);
-  const crosses = new Float64Array(n);
-  const crossPos = new Float64Array(n);
-  const autoCross = new Uint8Array(n);
-  const intrinsicW = new Float64Array(n);
-  const intrinsicH = new Float64Array(n);
-  const lineOf = new Int32Array(n);
-  // Per-line shrink bookkeeping: a child that reached its min size stops absorbing the
-  // deficit, and the leftover moves to the children still able to give.
-  const shrunk = new Uint8Array(n);
-  // Per-line wrap scratch, sized once for the whole tree (lines <= k <= n).
-  const lineStart = new Int32Array(n + 1);
-  const lineFrom = new Int32Array(n);
-  const lineTo = new Int32Array(n);
-  const lineHeights = new Float64Array(n);
-  const crossBase = new Float64Array(n);
+  // Scratch buffers reused for every node - nothing is allocated per node, and
+  // the pool survives across frames (a 10k-row list does not re-allocate 15
+  // typed arrays per repaint).
+  const {
+    kids, sizes, positions, crosses, crossPos, autoCross,
+    intrinsicW, intrinsicH, lineOf,
+    // Per-line shrink bookkeeping: a child that reached its min size stops absorbing the
+    // deficit, and the leftover moves to the children still able to give.
+    shrunk,
+    // Per-line wrap scratch, sized once for the whole tree (lines <= k <= n).
+    lineStart, lineFrom, lineTo, lineHeights, crossBase,
+    skipped, listHint, listSpan, listEnd, listStride,
+  } = scratchFor(n);
+
+  // ---- windowing pre-pass ------------------------------------------------
+  // A List with itemExtent > 0 is a fixed-row-height virtual list: row N sits
+  // at N * itemExtent, so only the rows overlapping the viewport (plus
+  // `overscan` each side) can ever be painted. Mark every other row (and its
+  // subtree) so both passes skip it; the List's own extent is then analytic.
+  // The FIRST row is kept measured so the List still reports a real cross
+  // extent. A list whose rows all fit the viewport is not windowed at all,
+  // which keeps small lists byte-identical to before.
+  skipped.fill(0, 0, n);
+  listHint.fill(0, 0, n);
+  for (let i = 0; i < n; i++) {
+    const st = styles[i];
+    if (kinds[i] !== W.List || !(st.itemExtent > 0)) continue;
+    let rows = 0, first = -1;
+    for (let c = scene.firstChild[i]; c !== -1 && c < n; c = scene.nextSibling[c]) {
+      if (rows === 0) first = c;
+      rows++;
+    }
+    if (rows === 0 || rows * st.itemExtent <= vh) continue;
+    listHint[i] = 1;
+    listSpan[i] = rows * st.itemExtent;
+    listStride[i] = st.itemExtent;
+    let e = scene.nextSibling[i], a = scene.parent[i];
+    while (e === -1 && a >= 0) { e = scene.nextSibling[a]; a = scene.parent[a]; }
+    listEnd[i] = e === -1 ? n : e;
+    // Keep the first row (and its subtree) measurable; hide the rest.
+    let c = first;
+    let seen = 0;
+    while (c !== -1 && c < n) {
+      if (seen > 0) skipped[c] = 1;
+      seen++;
+      c = scene.nextSibling[c];
+    }
+  }
+  // A hidden row hides its subtree: preorder means the parent is earlier.
+  for (let i = 0; i < n; i++) {
+    const p = scene.parent[i];
+    if (p >= 0 && skipped[p] !== 0) skipped[i] = 1;
+  }
 
   // ---- pass 1: bottom-up intrinsic measurement ------------------------- Reverse preorder
   // visits children before their parent, so one linear scan is enough - no stack …
   for (let i = n - 1; i >= 0; i--) {
+    if (skipped[i] !== 0) continue;
     const st = styles[i];
     const text = st.textIdx >= 0 ? strings[st.textIdx] : undefined;
     const leaf = scene.firstChild[i] === -1;
@@ -98,6 +180,11 @@ export function layoutScene(
     }
     if (k > 1) childMain += nonNeg(f(st.gap)) * (k - 1);
 
+    // A windowed List knows its full extent analytically (N rows of
+    // itemExtent); its hidden rows were never measured, so only the first
+    // measured row contributes the cross extent.
+    if (listHint[i] === 1) childMain = listSpan[i];
+
     // A container with children measures to its content on both axes; an
     // explicit size still wins. A leaf measures to its own text or fixed size.
     const measuredW = k === 0 ? ownW : Math.max(ownW, (st.dir === 0 ? childMain : childCross) + padX);
@@ -114,7 +201,10 @@ export function layoutScene(
   box[3] = nonNeg(vh - f(root.marT) - f(root.marB));
   visible[0] = box[2] > 0 && box[3] > 0 ? 1 : 0;
 
-  for (let i = 0; i < n; i++) {
+  // One node's placement: computes its children's boxes from its own. Called
+  // for the ordinary preorder walk, and directly for each rendered row of a
+  // windowed List (whose rows the walk skips).
+  const placeNode = (i: number): void => {
     const st = styles[i];
     const o = i * 4;
     const x = box[o], y = box[o + 1], w = box[o + 2], h = box[o + 3];
@@ -124,6 +214,133 @@ export function layoutScene(
     const innerY = y + f(st.padT);
     const innerW = nonNeg(w - f(st.padL) - f(st.padR));
     const innerH = nonNeg(h - f(st.padT) - f(st.padB));
+
+    // ---- windowed List: only rows inside the viewport (+overscan) ----------
+    // A List with itemExtent > 0 declares a FIXED row pitch: row N starts at
+    // N * itemExtent. Only rows overlapping this list's viewport (plus
+    // `overscan` rows each side) are measured, laid out and painted; rows
+    // outside get no box and no op. Total content height is derived
+    // analytically (N * itemExtent), so scrollbars see the full list. A list
+    // whose rows all fit the viewport (or itemExtent <= 0) takes the ordinary
+    // path.
+    if (kinds[i] === W.List && st.itemExtent > 0) {
+      const stride = st.itemExtent;
+      let rowCount = 0;
+      for (let c = scene.firstChild[i]; c !== -1 && c < n; c = scene.nextSibling[c]) {
+        if (styles[c].absolute === 1) continue;
+        rowCount++;
+      }
+      const fullSpan = rowCount * stride;
+      if (rowCount > 0 && fullSpan > innerH) {
+        // One node's intrinsic size, identical to pass-1's measurement, run on
+        // demand for the window rows only. Reverse sweep over the row's own
+        // contiguous preorder span, children before parents.
+        const measureNode = (ii: number): void => {
+          const s2 = styles[ii];
+          const text = s2.textIdx >= 0 ? strings[s2.textIdx] : undefined;
+          const leaf = scene.firstChild[ii] === -1;
+          let advance = 0, textBoxW = 0, textH = 0;
+          if (text !== undefined && text.length > 0 && (leaf || s2.textAlign !== 0)) {
+            const m = measure(text, s2.fontSize, s2.fontWeight);
+            advance = nonNeg(m.width);
+            if (leaf) { textBoxW = advance + 4; textH = nonNeg(m.height); }
+          }
+          textW[ii] = advance;
+          const padX = f(s2.padL) + f(s2.padR);
+          const padY = f(s2.padT) + f(s2.padB);
+          const ownW = s2.w >= 0 ? s2.w : Math.max(textBoxW, s2.minW);
+          const ownH = s2.h >= 0 ? s2.h : Math.max(textH, s2.minH);
+          let childMain = 0, childCross = 0;
+          let kk = 0;
+          for (let c = scene.firstChild[ii]; c !== -1 && c < n; c = scene.nextSibling[c]) {
+            if (styles[c].absolute === 1) continue;
+            kk++;
+            if (s2.dir === 0) {
+              childMain += intrinsicW[c];
+              childCross = Math.max(childCross, intrinsicH[c]);
+            } else {
+              childMain += intrinsicH[c];
+              childCross = Math.max(childCross, intrinsicW[c]);
+            }
+          }
+          if (kk > 1) childMain += nonNeg(f(s2.gap)) * (kk - 1);
+          const measuredW = kk === 0 ? ownW : Math.max(ownW, (s2.dir === 0 ? childMain : childCross) + padX);
+          const measuredH = kk === 0 ? ownH : Math.max(ownH, (s2.dir === 0 ? childCross : childMain) + padY);
+          intrinsicW[ii] = Math.max(s2.minW, measuredW);
+          intrinsicH[ii] = Math.max(s2.minH, measuredH);
+        };
+
+        // The List itself is shifted into viewport space by the root's
+        // scrollShift, so its rows are laid out in LIST-LOCAL coordinates: row
+        // N starts at N * stride. Window by the viewport intersecting that
+        // local space; overscan adds rows at each edge.
+        const localStart = 0;
+        const localEnd = vh;
+        const overscan = Math.max(0, st.overscan | 0);
+        let first = Math.floor(localStart / stride) - overscan;
+        let last = Math.floor(localEnd / stride) + overscan;
+        if (first < 0) first = 0;
+        if (last > rowCount - 1) last = rowCount - 1;
+
+        let ordinal = 0;
+        let maxRight = 0;
+        let c = scene.firstChild[i];
+        // Skip hidden sibling runs (cheap scan, no per-row layout or paint).
+        while (c !== -1 && c < n && ordinal < first) {
+          if (styles[c].absolute !== 1) ordinal++;
+          c = scene.nextSibling[c];
+        }
+        while (c !== -1 && c < n && ordinal <= last) {
+          if (styles[c].absolute === 1) { c = scene.nextSibling[c]; continue; }
+          const co = c * 4;
+          // Locate end of this row's subtree for an on-demand bottom-up
+          // measurement of exactly this row.
+          let end = scene.nextSibling[c], a = scene.parent[c];
+          while (end === -1 && a >= 0 && a !== i) { end = scene.nextSibling[a]; a = scene.parent[a]; }
+          let toExclusive: number;
+          if (end !== -1) toExclusive = end;
+          else {
+            let e = scene.nextSibling[i], p = scene.parent[i];
+            while (e === -1 && p >= 0) { e = scene.nextSibling[p]; p = scene.parent[p]; }
+            toExclusive = e === -1 ? n : e;
+          }
+          // Fit the row into its slot: inject h = itemExtent - 4 when no height
+          // was authored, cap an explicit h at itemExtent - 4, then measure.
+          // The caller's style object is restored byte-identically afterwards.
+          const FIT = Math.max(0, st.itemExtent - 4);
+          const authoredH = styles[c].h;
+          const needsInject = authoredH < 0;
+          const needsCap = authoredH >= 0 && authoredH > FIT;
+          if (needsInject || needsCap) {
+            styles[c].h = FIT;
+            for (let j = toExclusive - 1; j >= c; j--) measureNode(j);
+            styles[c].h = authoredH;
+            intrinsicH[c] = Math.min(intrinsicH[c], FIT);
+          } else {
+            for (let j = toExclusive - 1; j >= c; j--) measureNode(j);
+          }
+
+          const rowTop = innerY + ordinal * stride;   // viewport space (no double scroll)
+          const rowH = st.itemExtent;
+          const rowW = Math.max(0, innerW);
+          box[co] = innerX; box[co + 1] = rowTop;
+          box[co + 2] = rowW; box[co + 3] = rowH;
+          const insideClip = st.clip === 0 ||
+            (innerX < x + w && innerX + rowW > x && rowTop < y + h && rowTop + rowH > y);
+          const insideViewport = innerX + rowW > 0 && rowTop + rowH > 0 && innerX < vw && rowTop < vh;
+          visible[c] = selfVisible && insideClip && insideViewport && rowW > 0 && rowH > 0 ? 1 : 0;
+          // Place the row's inner subtree now, in preorder: the ordinary walk
+          // skips these rows, and placeNode(j) only lays out j's children.
+          for (let j = c; j < toExclusive; j++) placeNode(j);
+          maxRight = Math.max(maxRight, rowW);
+          ordinal++;
+          c = scene.nextSibling[c];
+        }
+        contentW[i] = Math.max(innerW, maxRight);
+        contentH[i] = Math.max(innerH, fullSpan);
+        return;
+      }
+    }
 
     let k = 0;
     for (let c = scene.firstChild[i]; c !== -1 && c < n; c = scene.nextSibling[c]) {
@@ -185,7 +402,7 @@ export function layoutScene(
       }
       contentW[i] = Math.max(innerW, maxRight);
       contentH[i] = Math.max(innerH, maxBottom);
-      continue;
+      return;
     }
 
     // Wrapping: when a row cannot fit all children, flow them onto further
@@ -385,6 +602,11 @@ export function layoutScene(
     // consumes on the native side.
     contentW[i] = Math.max(innerW, maxRight);
     contentH[i] = Math.max(innerH, maxBottom);
+  };
+
+  for (let i = 0; i < n; i++) {
+    if (skipped[i] !== 0) continue;
+    placeNode(i);
   }
 
   return { count: n, box, visible, contentW, contentH, textW };
