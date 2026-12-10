@@ -75,6 +75,11 @@ writeFileSync(dotFile, dotBytes);
 // A content-hashed name is a different caching contract: the URL changes when
 // the bytes change, so the binary may call it immutable.
 const hashedProbe = join('dist', 'public', 'probe-9f3a1c2d.js');
+// The resilience suite runs this file from an empty temp cwd on purpose: the
+// go build must fail, but both probes must still be planted first. dist/public
+// normally exists after a build; in the sabotaged cwd it does not, so create it
+// here instead of letting writeFileSync throw before the probe plant.
+mkdirSync(join('dist', 'public'), { recursive: true });
 writeFileSync(hashedProbe, '/* hashed asset probe */\n');
 // The try/finally cleanup is unreachable for an assert failure BEFORE the server starts
 // (assert calls process.exit).
