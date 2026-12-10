@@ -1872,6 +1872,8 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     const pyPage = readFileSync(join(scratch, 'for-of-python', 'python', 'pages', 'index.py'), 'utf8');
     assert(pyPage.includes('except Exception as e:') && !/catch\s*\(/.test(pyPage), 'python: try/catch becomes try/except');
     assert(!/switch\s*\(/.test(pyPage) && pyPage.includes("if len(st.get('items')) == 0:"), 'python: a switch becomes an if/else chain (3.9 has no match)');
+    assert(pyPage.includes("st['s'] = out") && !pyPage.includes("st.get('s') ="), 'python: a state assignment target is written as a subscript');
+    assert(pyPage.includes("for x in st.get('items'):") && !/def walk\(\):\s*\n\s+# rosetack: TS body not translatable/.test(pyPage), 'python: the for-of handler with a state write is translated, not stubbed');
   }
   // ROUND python-state-reads: a page with an optional-param helper and a nested function
   // that READS a $state bare (no accessor call) must export both correctly.

@@ -6613,6 +6613,10 @@ function translateBody(body: string, file: string, warnings: string[], indentSpa
     // `name !== 'st'` guards the page's own state *container*: the accessor transform above
     // already rewrote `st()` to `st.get('st')` …
     out = callifyBareReads(out, (name) => stateNames.includes(name) && name !== 'st', (name) => `st.get('${name}')`);
+    // callifyBareReads spells every bare name it sees, including a write TARGET:
+    // `s = out` became `st.get('s') = out`, which is not valid Python and got the
+    // whole handler stubbed by the safety net. A target is a subscript, never a read.
+    out = replaceOutsideStrings(out, /st\.get\('([A-Za-z_$][\w$]*)'\)[ \t]*(=(?!=)|[+\-*/%]=)[ \t]*/g, (m) => `st['${m[1]}'] ${m[2]} `);
   }
   // `.length` is a real Python len() now that the state reads above are dicts.
   out = rewriteLength(out, (e) => `len(${e})`);
