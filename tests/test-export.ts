@@ -3821,6 +3821,23 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   assert(nFiles.length >= 30 && nBad.length === 0, `every emitted .cs file is brace-balanced (${nFiles.length} files)`);
   assert(nread('Pages/DeftestPage.cs').includes('hello'), 'the shared snippet expansion reaches WPF too');
 
+  // 12b. WPF hybrid: --webview keeps the exact web build and hosts it in
+  // WebView2 over a virtual https origin, so the SPA router keeps its meaning.
+  const dnWeb = await exportProject('dotnet', example, { apiBase: 'https://api.example.com', outRoot: join(scratch, 'dotnet-webview'), webview: true });
+  const wdir = dnWeb.outDir;
+  const wread = (rel: string) => readFileSync(join(wdir, rel), 'utf8');
+  assert(existsSync(join(wdir, 'Assets', 'web', 'index.html')), 'dotnet --webview: the built site lands in Assets/web');
+  assert(wread('Assets/web/index.html').includes('rosetack-shell.js'), 'dotnet --webview: the shell bridge is tagged into the document');
+  assert(!existsSync(join(wdir, 'Assets', 'web', 'server.js')) && !existsSync(join(wdir, 'Assets', 'web', 'prod.mjs')), 'dotnet --webview: the Node bundle does not ship in the desktop app');
+  assert(wread('MainWindow.xaml').includes('wv2:WebView2') && wread('MainWindow.xaml').includes('x:Name="RoseWeb"'), 'dotnet --webview: the window is a WebView2 surface');
+  assert(wread('MainWindow.xaml.cs').includes('RoseWebHost.AttachAsync(RoseWeb, this)') && !wread('MainWindow.xaml.cs').includes('new RoseApp(Host)'), 'dotnet --webview: the window starts the web host, not the WPF tree');
+  assert(wread('rosetackApp.csproj').includes('Microsoft.Web.WebView2'), 'dotnet --webview: the project references the WebView2 package');
+  const whost = wread('RoseWebHost.cs');
+  assert(whost.includes('SetVirtualHostNameToFolderMapping') && whost.includes('https://app.rosetack.local'), 'dotnet --webview: the site is served from a virtual https origin');
+  assert(whost.includes('WebResourceRequested') && whost.includes('Path.HasExtension') && whost.includes('index.html'), 'dotnet --webview: extensionless SPA routes resolve to their documents');
+  assert(whost.includes('ExecuteScriptAsync') && whost.includes('--route=') && whost.includes('window.__rosetack'), 'dotnet --webview: a deep route moves the web router');
+  assert(wread('README.md').includes('Hybrid WebView2 shell'), 'dotnet --webview: the README explains the hybrid shell');
+
   // 13. the last desktop family: C++ with Qt 6 Widgets + CMake.
   const cpp = await exportProject('cpp', example, { apiBase: 'https://api.example.com', outRoot: scratch });
   const cdir = cpp.outDir;

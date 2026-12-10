@@ -34,6 +34,7 @@ import { bakeRouteStates, rewritePromiseExprs, rewriteAutoSetterWrites, rewriteA
 import { translateExpr, rewriteToFixedCalls, type ExprDialect, matchArrow } from './expr-ir.js';
 import { rewriteLoweredLogicalAssign, rewriteMapperSets, rewriteDirectSetValue, rewriteTernaryTruth, callifyBareReads, rewriteJoinCalls, effectBodies, rewriteOptionalIndex, rewriteRegexReplace, rewriteObjectAssign, rewriteSetDedupe, rewriteInCheck, rewriteCollectionChain, rewriteLocalArrow, spellArrowParams } from './state-ops.js';
 import { rewriteNativeCalls, literalOptions, nativeUsage, type NativeCapability } from './native-api.js';
+import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
 
 export interface EmitDotnetOptions {
   projectRoot: string;
@@ -41,6 +42,9 @@ export interface EmitDotnetOptions {
   apiBase?: string;
   /** The site's own stylesheet - its theme and design tokens, merged under each page's own `<style>`. */
   globalCss?: string;
+  /** Ship the built site in a WebView2 window instead of re-drawing it with WPF
+   *  controls. The window then renders the exact DOM/CSS the browser does. */
+  webview?: boolean;
   warnings: string[];
 }
 
@@ -193,6 +197,20 @@ export async function emitDotnet(opts: EmitDotnetOptions): Promise<{ pages: stri
   await fs.promises.mkdir(path.join(out, 'Components'), { recursive: true });
 
   assetMap = await copyPublicAssets(root, path.join(out, 'Assets'), warnings);
+  // The hybrid route: the exact built site, not a WPF re-drawing of it. The
+  // files live under Assets/web, which the csproj already copies next to the
+  // executable; RoseWebHost serves them from a virtual https origin so the SPA
+  // router, history.pushState and every relative URL keep their web meaning.
+  let webviewRoot: string | null = null;
+  if (opts.webview) {
+    webviewRoot = path.join(out, 'Assets', 'web');
+    await stageBuiltSite(root, webviewRoot, 'dotnet-webview', warnings);
+    await bakeShellDocuments(pageFiles, webviewRoot, 'dotnet-webview', warnings);
+    for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
+      await fs.promises.rm(path.join(webviewRoot, name), { force: true });
+    }
+    warnings.push('dotnet: --webview ships the built site in Assets/web - WebView2 renders it from a virtual https origin, pixel for pixel');
+  }
   // CF: the site's own stylesheet, sanitized once for this target and merged UNDER each
   // page's and component's own <style> - the order a browser uses, so the page wins.
   const globalCss = sanitizeFor('dotnet', opts.globalCss ?? '');
@@ -224,14 +242,25 @@ export async function emitDotnet(opts: EmitDotnetOptions): Promise<{ pages: stri
   // The capabilities this project's pages ask for through useNative(...): the kit's
   // dispatch appears only when some page asked …
   const native = nativeUsage([...pages.map((p) => p.script), ...components.map((c) => c.script)]);
+  if (webviewRoot) {
+    await writeShellBridge(webviewRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: appBuildNumber(app.version),
+    });
+  }
   await fs.promises.writeFile(path.join(out, 'RoseTheme.cs'), renderTheme([...pageStyles].map(([scope, styles]) => ({ scope, styles })), shell, theme), 'utf8');
   await fs.promises.writeFile(path.join(out, 'RoseKit.cs'), renderKit(opts.apiBase ?? '', content, native, bakeRouteStates(root), { id: app.id, version: app.version, build: String(appBuildNumber(app.version)) }), 'utf8');
   await fs.promises.writeFile(path.join(out, 'RoseApp.cs'), renderApp(pages, [...new Set(pages.flatMap((p) => persistKeys(p.script ?? '')))]), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'rosetackApp.csproj'), renderCsproj(app), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'rosetackApp.csproj'), renderCsproj(app, opts.webview === true), 'utf8');
   await fs.promises.writeFile(path.join(out, 'App.xaml'), renderAppXaml(), 'utf8');
   await fs.promises.writeFile(path.join(out, 'App.xaml.cs'), renderAppXamlCs(), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'MainWindow.xaml'), renderMainXaml(app, win), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'MainWindow.xaml.cs'), renderMainXamlCs(win), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'MainWindow.xaml'), renderMainXaml(app, win, opts.webview === true), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'MainWindow.xaml.cs'), renderMainXamlCs(win, opts.webview === true), 'utf8');
+  if (opts.webview) {
+    await fs.promises.writeFile(path.join(out, 'RoseWebHost.cs'), renderRoseWebHost(app), 'utf8');
+  }
   await fs.promises.writeFile(path.join(out, 'WindowsMaterial.cs'), renderWindowsMaterial(), 'utf8');
   await fs.promises.writeFile(path.join(out, 'app.manifest'), renderWindowsManifest(), 'utf8');
   for (const comp of allViews) {
@@ -242,7 +271,7 @@ export async function emitDotnet(opts: EmitDotnetOptions): Promise<{ pages: stri
   for (const page of pages) {
     await fs.promises.writeFile(path.join(out, 'Pages', page.cls + 'Page.cs'), finishGeneratedCSharp(renderPage(page, components, pageStyles.get(page.cls)!, warnings, content)), 'utf8');
   }
-  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings), 'utf8');
+  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, opts.webview === true), 'utf8');
   return {
     pages: pages.map((p) => `Pages/${p.cls}Page.cs`),
     components: allViews.map((c) => `Components/${c.cls}View.cs`),
@@ -3262,7 +3291,7 @@ public static class WindowsMaterial
 }`;
 }
 
-function renderCsproj(app: AppIdentity): string {
+function renderCsproj(app: AppIdentity, webview = false): string {
   return `<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
@@ -3290,7 +3319,14 @@ function renderCsproj(app: AppIdentity): string {
 
   <ItemGroup>
     <None Update="Assets/**" CopyToOutputDirectory="PreserveNewest" />
-  </ItemGroup>
+  </ItemGroup>${webview ? `
+
+  <ItemGroup>
+    <!-- The hybrid shell: WebView2 is the Edge engine Windows already ships.
+         The app falls back to a clear message when the Evergreen Runtime is
+         absent; no Chromium is bundled into the publish output. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.2903.40" />
+  </ItemGroup>` : ''}
 
 </Project>
 `;
@@ -3380,8 +3416,24 @@ public partial class App : Application
 `;
 }
 
-function renderMainXaml(app: AppIdentity, win: WindowsConfig): string {
+function renderMainXaml(app: AppIdentity, win: WindowsConfig, webview = false): string {
   const appName = xmlEscape(app.name);
+  if (webview) {
+    return `<Window x:Class="${NS}.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="${appName}" Height="${win.height}" Width="${win.width}"
+        MinHeight="${win.minHeight}" MinWidth="${win.minWidth}"
+        Background="#FFFFFFFF" WindowStartupLocation="CenterScreen"
+        ResizeMode="CanResize" SnapsToDevicePixels="True"
+        UseLayoutRounding="True">
+    <!-- The hybrid shell fills the window: WebView2 draws the same DOM/CSS the
+         browser does, instead of a WPF control-tree approximation. -->
+    <wv2:WebView2 x:Name="RoseWeb" />
+</Window>
+`;
+  }
   return `<Window x:Class="${NS}.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
@@ -3406,7 +3458,22 @@ function renderMainXaml(app: AppIdentity, win: WindowsConfig): string {
 `;
 }
 
-function renderMainXamlCs(win: WindowsConfig): string {
+function renderMainXamlCs(win: WindowsConfig, webview = false): string {
+  if (webview) {
+    return `namespace ${NS};
+
+using System.Windows;
+
+public partial class MainWindow : Window
+{
+    public MainWindow()
+    {
+        InitializeComponent();
+        Loaded += async (_, _) => await RoseWebHost.AttachAsync(RoseWeb, this);
+    }
+}
+`;
+  }
   return `namespace ${NS};
 
 using System.Windows;
@@ -3661,7 +3728,196 @@ ${branches.join('\n')}
 `;
 }
 
-function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[]): string {
+function renderRoseWebHost(app: AppIdentity): string {
+  const slug = JSON.stringify(app.slug);
+  return `namespace ${NS};
+
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text.Json;
+using System.Threading.Tasks;
+using System.Windows;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.Wpf;
+
+/// <summary>
+/// The hybrid shell: serves Assets/web from a virtual https origin, exactly the
+/// way a browser would. Routing, history.pushState, relative URLs and the
+/// bundle's own asset paths all keep working - no file:// navigation dead end.
+/// </summary>
+public static class RoseWebHost
+{
+    private const string VirtualHost = "app.rosetack.local";
+    private const string Origin = "https://app.rosetack.local";
+
+    public static async Task AttachAsync(WebView2 view, Window window)
+    {
+        var root = Path.Combine(AppContext.BaseDirectory, "Assets", "web");
+        if (!Directory.Exists(root))
+        {
+            MessageBox.Show(window, "The exported site is missing: Assets/web was not copied next to the executable.", "rosetack");
+            window.Close();
+            return;
+        }
+
+        try
+        {
+            var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "rosetack", ${slug});
+            Directory.CreateDirectory(data);
+            var env = await CoreWebView2Environment.CreateAsync(null, data);
+            await view.EnsureCoreWebView2Async(env);
+            var core = view.CoreWebView2;
+
+            core.Settings.AreDevToolsEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
+            core.Settings.AreDefaultContextMenusEnabled = true;
+            core.SetVirtualHostNameToFolderMapping(VirtualHost, root, CoreWebView2HostResourceAccessKind.Allow);
+            core.AddWebResourceRequestedFilter(Origin + "/*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += (_, e) => Serve(e, env, root);
+            core.NavigationStarting += (_, e) => LeaveForBrowser(e);
+            core.NewWindowRequested += (_, e) => { e.Handled = true; OpenExternally(e.Uri); };
+
+            var route = InitialRoute();
+            var applied = false;
+            core.NavigationCompleted += async (_, e) =>
+            {
+                if (!e.IsSuccess || applied) return;
+                applied = true;
+                if (route.Length > 1)
+                {
+                    await core.ExecuteScriptAsync("window.__rosetack && window.__rosetack.navigate(" + JsonSerializer.Serialize(route) + ")");
+                }
+            };
+            core.Navigate(Origin + "/index.html");
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(window, "WebView2 could not start. Install the Microsoft Edge WebView2 Runtime, then run the app again.\\n\\n" + ex.Message, "rosetack");
+            window.Close();
+        }
+    }
+
+    private static void Serve(CoreWebView2WebResourceRequestedEventArgs e, CoreWebView2Environment env, string root)
+    {
+        try
+        {
+            var uri = new Uri(e.Request.Uri);
+            if (!string.Equals(uri.Host, VirtualHost, StringComparison.OrdinalIgnoreCase)) return;
+            var rel = Uri.UnescapeDataString(uri.AbsolutePath).TrimStart('/');
+            if (rel.Equals("api", StringComparison.OrdinalIgnoreCase) || rel.StartsWith("api/", StringComparison.OrdinalIgnoreCase))
+            {
+                Missing(e, env);
+                return;
+            }
+
+            var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+            var candidate = Path.GetFullPath(Path.Combine(rootFull, rel.Replace('/', Path.DirectorySeparatorChar)));
+            if (!candidate.Equals(rootFull, StringComparison.OrdinalIgnoreCase) &&
+                !candidate.StartsWith(rootFull + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            {
+                Missing(e, env);
+                return;
+            }
+            if (Directory.Exists(candidate)) candidate = Path.Combine(candidate, "index.html");
+            // An extensionless path is a client route: /about has about/index.html,
+            // and a dynamic /blog/7 falls back to the shell's own index.html.
+            if (!File.Exists(candidate) && !Path.HasExtension(candidate)) candidate = Path.Combine(rootFull, "index.html");
+            if (!File.Exists(candidate))
+            {
+                Missing(e, env);
+                return;
+            }
+
+            var bytes = File.ReadAllBytes(candidate);
+            var headers = "Content-Type: " + Mime(candidate) + "\\r\\nCache-Control: no-cache\\r\\n";
+            e.Response = env.CreateWebResourceResponse(new MemoryStream(bytes), 200, "OK", headers);
+        }
+        catch
+        {
+            try { e.Response = env.CreateWebResourceResponse(new MemoryStream(), 500, "Internal Server Error", "Content-Type: text/plain"); } catch { }
+        }
+    }
+
+    private static void Missing(CoreWebView2WebResourceRequestedEventArgs e, CoreWebView2Environment env)
+    {
+        e.Response = env.CreateWebResourceResponse(new MemoryStream(), 404, "Not Found", "Content-Type: text/plain\\r\\nCache-Control: no-cache\\r\\n");
+    }
+
+    private static void LeaveForBrowser(CoreWebView2NavigationStartingEventArgs e)
+    {
+        if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)) return;
+        if (uri.Scheme == "https" && string.Equals(uri.Host, VirtualHost, StringComparison.OrdinalIgnoreCase)) return;
+        if (uri.Scheme == "about" || uri.Scheme == "data" || uri.Scheme == "blob") return;
+        e.Cancel = true;
+        OpenExternally(uri.AbsoluteUri);
+    }
+
+    private static void OpenExternally(string uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri)) return;
+        if (uri.StartsWith(Origin, StringComparison.OrdinalIgnoreCase)) return;
+        try { Process.Start(new ProcessStartInfo(uri) { UseShellExecute = true }); } catch { }
+    }
+
+    private static string InitialRoute()
+    {
+        var env = Environment.GetEnvironmentVariable("ROSETACK_ROUTE");
+        if (!string.IsNullOrWhiteSpace(env)) return NormalizeRoute(env);
+        var args = Environment.GetCommandLineArgs();
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i].StartsWith("--route=", StringComparison.OrdinalIgnoreCase)) return NormalizeRoute(args[i].Substring(8));
+            if (string.Equals(args[i], "--route", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) return NormalizeRoute(args[i + 1]);
+        }
+        return "/";
+    }
+
+    private static string NormalizeRoute(string route)
+    {
+        if (string.IsNullOrWhiteSpace(route)) return "/";
+        route = route.Trim();
+        if (Uri.TryCreate(route, UriKind.Absolute, out var uri) && !uri.IsFile && uri.Scheme != "https" && uri.Scheme != "http")
+        {
+            route = uri.AbsolutePath;
+        }
+        if (!route.StartsWith("/", StringComparison.Ordinal)) route = "/" + route;
+        return route;
+    }
+
+    private static string Mime(string file)
+    {
+        return Path.GetExtension(file).ToLowerInvariant() switch
+        {
+            ".html" or ".htm" => "text/html; charset=utf-8",
+            ".js" or ".mjs" => "text/javascript; charset=utf-8",
+            ".css" => "text/css; charset=utf-8",
+            ".json" or ".map" or ".webmanifest" => "application/json; charset=utf-8",
+            ".svg" => "image/svg+xml",
+            ".png" => "image/png",
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".webp" => "image/webp",
+            ".avif" => "image/avif",
+            ".gif" => "image/gif",
+            ".ico" => "image/x-icon",
+            ".woff2" => "font/woff2",
+            ".woff" => "font/woff",
+            ".ttf" => "font/ttf",
+            ".otf" => "font/otf",
+            ".wasm" => "application/wasm",
+            ".txt" or ".xml" => "text/plain; charset=utf-8",
+            ".mp4" => "video/mp4",
+            ".webm" => "video/webm",
+            ".mp3" => "audio/mpeg",
+            ".wav" => "audio/wav",
+            _ => "application/octet-stream",
+        };
+    }
+}
+`;
+}
+
+function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[], webview = false): string {
   return `# rosetack -> .NET desktop (WPF, net8.0-windows)
 
 Generated by \`rosetack export dotnet\` from the project's \`.rose\` pages.
@@ -3671,7 +3927,23 @@ Generated by \`rosetack export dotnet\` from the project's \`.rose\` pages.
 - Server: \`rosetack export dotnet --api <base>\` writes the base URL into \`RoseKit.cs\`.
   Current: \`${apiBase || '(unset)'}\`. The \`ROSETACK_API\` environment variable
   overrides it at run time.
+${webview ? `
+## Hybrid WebView2 shell
 
+This export was built with \`--webview\`: the window is a WebView2 control over
+\`Assets/web\`, the exact site the browser builds. The DOM, CSS, fonts, shadows,
+animations and responsive layout are the web output, not a WPF re-drawing.
+
+- The site is served from \`https://app.rosetack.local\` through WebView2's
+  virtual host mapping, so the SPA router and \`history.pushState\` work.
+- Extensionless routes resolve to their \`index.html\`; a dynamic route falls
+  back to the shell's own document.
+- Deep start: \`rosetackApp.exe --route=/blog/7\` or \`ROSETACK_ROUTE=/blog/7\`.
+- The WPF control-tree pages are still generated for reference, but are not
+  instantiated in this mode.
+- Requires the Microsoft Edge WebView2 Evergreen Runtime (Windows 10/11 ships
+  it; the app shows a clear message if it is missing).
+` : ''}
 State lives in the app's dictionary, a handler mutates it and re-renders, and the
 data channel / action protocol are the same ones the web build uses.
 ${renderWarningSection(warnings)}`;

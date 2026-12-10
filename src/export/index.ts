@@ -717,7 +717,7 @@ async function exportInner(target: TargetName, projectRoot: string, opts: Export
     return { target, outDir: dir, pages: result.pages, components: result.components, warnings };
   }
   if (target === 'dotnet') {
-    const result = await emitDotnet({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, warnings });
+    const result = await emitDotnet({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, webview: opts.webview === true, warnings });
     const dir = path.join(outRoot, 'dotnet');
     const size = await treeSize(dir);
     await fs.promises.writeFile(path.join(dir, 'rosetack-export.json'), JSON.stringify({ framework: 'rosetack', target, generatedBy: 'rosetack export', pages: result.pages, components: result.components, apiBase: opts.apiBase ?? '', warnings: warnings.length, bytes: size.bytes, files: size.files }, null, 2) + '\n', 'utf8');
