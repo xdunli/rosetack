@@ -44,6 +44,8 @@ function runIsolated<T>(fn: () => T): T {
       /* client gone: the render still finishes */
 }
 
+// Static roots hold public bytes only. The project root is deliberately NOT one:
+// package.json, tsconfig.json, rosetack.config.js and src/ sit beside dist/.
 let extraRoots: string[] | null = null;
 function resolveStaticRoots(): string[] {
   if (extraRoots) return extraRoots;
@@ -53,19 +55,44 @@ function resolveStaticRoots(): string[] {
   };
   
   if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
-    add(path.join(dist, '..'));
-    add(path.join(dist, '..', '..'));
-    add(path.resolve(dist, '..', 'public'));
+    add(path.resolve(dist, '..', '..', 'public'));
   }
   
-  // The framework never names an app: a static root is the project root
-  // beside dist, or a public/ directory in any of the usual places.
-  add(path.join(dist, '..'));
   add(path.join(dist, 'public'));
   add(path.resolve(dist, '..', 'public'));
   add(path.resolve(process.cwd(), 'public'));
   extraRoots = [...seen];
   return extraRoots;
+}
+
+// The project root stays readable for the handful of files a site publishes
+// there - and for nothing else: an arbitrary .js/.json beside dist/ is build
+// config, not an asset.
+const ROOT_FILES = new Set(['/robots.txt', '/sitemap.xml', '/favicon.ico']);
+let rootFileRoots: string[] | null = null;
+function resolveRootFileRoots(): string[] {
+  if (rootFileRoots) return rootFileRoots;
+  const seen = new Set<string>([path.join(dist, '..')]);
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) seen.add(path.join(dist, '..', '..'));
+  rootFileRoots = [...seen];
+  return rootFileRoots;
+}
+
+// Never a static asset, whatever root it sits under: VCS and dependency trees,
+// the app's own source, dotfiles (.env, .git, .htaccess) and the metadata names
+// a build output may carry (dist/package.json is {"type":"module"}, not a page).
+const PRIVATE_SEGMENTS = new Set(['.git', 'node_modules', 'src']);
+const PRIVATE_NAMES = new Set([
+  'package.json', 'package-lock.json', 'npm-shrinkwrap.json',
+  'tsconfig.json', 'rosetack.config.js', 'rosetack.config.mjs', 'rosetack.config.ts',
+]);
+function isPublicStaticPath(pathname: string): boolean {
+  for (const segment of pathname.split(/[\\/]+/)) {
+    if (!segment) continue;
+    const name = segment.toLowerCase();
+    if (name.startsWith('.') || PRIVATE_SEGMENTS.has(name) || PRIVATE_NAMES.has(name)) return false;
+  }
+  return true;
 }
 
 // A request path that must never reach the dynamic render.
@@ -589,8 +616,12 @@ function parseByteRange(header: string, size: number): { start: number; end: num
 function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string | null, rawUrl: string): boolean {
   if (pathname === null) return false;
   if (pathname.includes('\0') || pathname.includes('..')) return false;
+  if (!isPublicStaticPath(pathname)) return false;
   const ext = path.extname(pathname).toLowerCase();
   if (!TYPES[ext]) return false;
+  // A root-level robots.txt/sitemap.xml/favicon.ico may live beside dist/; every
+  // other file is answered from the public roots only.
+  const roots = ROOT_FILES.has(pathname) ? [...resolveStaticRoots(), ...resolveRootFileRoots()] : resolveStaticRoots();
   let entry = fileCache.get(pathname);
   const hadEntry = entry;
   const hadEtag = entry?.etag;
@@ -611,7 +642,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   }
   if (!valid) {
     let filePath = '';
-    for (const root of resolveStaticRoots()) {
+    for (const root of roots) {
       const candidate = path.join(root, pathname);
       if (!candidate.startsWith(root)) continue;
       try {
@@ -632,7 +663,7 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
     // A --br-only tree carries each document once, as .br: decompress it into
     // the cache entry so every later step (etag, negotiate, 304) is unchanged.
     if (!st && pathname.endsWith('.html')) {
-      for (const root of resolveStaticRoots()) {
+      for (const root of roots) {
         const candidate = path.join(root, pathname + '.br');
         if (!candidate.startsWith(root)) continue;
         try {

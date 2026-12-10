@@ -1263,6 +1263,22 @@ fs.writeFileSync(path.join(hotDir, 'src', 'pages', 'index.rose'), `<script>\n  c
 const hotBuilt = await run(['build'], hotDir);
 assert(hotBuilt.code === 0, `the hot-cache fixture builds (stderr: ${hotBuilt.err.slice(0, 200)})`);
 assert(!fs.existsSync(path.join(hotDir, 'dist', 'index.html')), 'the fixture route is dynamic (nothing baked, every request renders)');
+// Static roots are public directories only: the project beside dist/ carries
+// build config and source, and none of it may answer 200. dist/package.json is
+// {"type":"module"} metadata, not a public asset either.
+fs.writeFileSync(path.join(hotDir, 'package.json'), JSON.stringify({ name: 'hotserve-secret', version: '9.9.9' }));
+fs.writeFileSync(path.join(hotDir, 'rosetack.config.js'), 'export default [];\n');
+fs.writeFileSync(path.join(hotDir, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}\n');
+fs.writeFileSync(path.join(hotDir, 'robots.txt'), 'User-agent: *\nDisallow: /private\n');
+fs.mkdirSync(path.join(hotDir, '.git'), { recursive: true });
+fs.writeFileSync(path.join(hotDir, '.git', 'config.json'), '{"token":"git-secret"}\n');
+fs.mkdirSync(path.join(hotDir, 'node_modules', 'leak'), { recursive: true });
+fs.writeFileSync(path.join(hotDir, 'node_modules', 'leak', 'index.js'), 'module.exports = "leak";\n');
+fs.writeFileSync(path.join(hotDir, 'src', 'secret.json'), '{"token":"src-secret"}\n');
+fs.mkdirSync(path.join(hotDir, 'public'), { recursive: true });
+fs.writeFileSync(path.join(hotDir, 'public', 'after-build.txt'), 'public file written after the build\n');
+fs.writeFileSync(path.join(hotDir, 'public', '.hidden.json'), '{"token":"dot-secret"}\n');
+fs.writeFileSync(path.join(hotDir, 'dist', 'probe.txt'), 'dist asset\n');
 const hotPort = await takePort(0);
 const hot = spawn(process.execPath, [path.join(hotDir, 'dist', 'prod.mjs')], {
   cwd: hotDir,
@@ -1273,6 +1289,27 @@ try {
   for (let i = 0; i < 100; i++) {
     try { await fetch(hotBase + '/'); break; } catch { await new Promise((r) => setTimeout(r, 150)); }
   }
+  for (const [p, why] of [
+    ['/package.json', 'the project package.json'],
+    ['/rosetack.config.js', 'the project config'],
+    ['/tsconfig.json', 'the project tsconfig'],
+    ['/.git/config.json', 'the git metadata'],
+    ['/node_modules/leak/index.js', 'a dependency file'],
+    ['/src/secret.json', 'the app source'],
+    ['/.hidden.json', 'a dotfile under public/'],
+  ]) {
+    const s = (await fetch(hotBase + p)).status;
+    assert(s !== 200, `${why} is not a static asset (${p} -> ${s})`);
+  }
+  const hotRobots = await fetch(hotBase + '/robots.txt');
+  assert(hotRobots.status === 200 && (await hotRobots.text()).includes('User-agent:'), 'a root-level robots.txt is still served');
+  const hotPub = await fetch(hotBase + '/after-build.txt');
+  assert(hotPub.status === 200 && (await hotPub.text()).includes('public file'), 'public/ stays a static root');
+  const probe = await fetch(hotBase + '/probe.txt');
+  const probeEtag = probe.headers.get('etag');
+  assert(probe.status === 200 && Boolean(probeEtag), 'a normal dist asset still serves with its ETag');
+  const notModified = await fetch(hotBase + '/probe.txt', { headers: { 'if-none-match': probeEtag } });
+  assert(notModified.status === 304, 'the ETag still revalidates to 304');
   const http3 = await import('node:http');
   const gzHead = (url) => new Promise((resolve, reject) => {
     http3.get(url, { agent: new http3.Agent({ keepAlive: false }), headers: { 'accept-encoding': 'gzip' } }, (res) => {
