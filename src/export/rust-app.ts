@@ -459,6 +459,7 @@ function cloneOutsideStrings(line: string, name: string): string {
  * pattern): cloning a Value / Rc cell preserves the JS semantics exactly,
  * while replacing the function body with a stub would not. */
 function repairMovedValues(kernelDir: string, diagnostics: string): number {
+  diagnostics = normalizeRustDiagnostics(diagnostics);
   const byFile = new Map<string, Set<string>>();
   for (const m of diagnostics.matchAll(/src\/([A-Za-z0-9_]+)\.rs:\d+:\d+: error\[E0382\]: (?:use|borrow) of moved value: `([a-z_][a-z0-9_]*)`/g)) {
     const file = `${m[1]}.rs`;
@@ -499,6 +500,7 @@ function repairMovedValues(kernelDir: string, diagnostics: string): number {
  * immutable reads on that line, leaving the mutable receiver alone; JS read
  * the old array and then appended, so the clone is the same value. */
 function repairBorrowConflicts(kernelDir: string, diagnostics: string): number {
+  diagnostics = normalizeRustDiagnostics(diagnostics);
   const byFile = new Map<string, Array<{ line: number; name: string }>>();
   for (const m of diagnostics.matchAll(/src\/([A-Za-z0-9_]+)\.rs:(\d+):\d+: error\[E0502\]: cannot borrow `([a-z_][a-z0-9_]*)`/g)) {
     const file = `${m[1]}.rs`;
@@ -597,6 +599,30 @@ export function dedupRustDefs(text: string): string {
  *  dependency is genuinely missing. */
 function gateEnv(): NodeJS.ProcessEnv {
   return { ...process.env, CARGO_NET_OFFLINE: process.env.CARGO_NET_OFFLINE ?? 'true' };
+}
+
+/** cargo prints paths with the host separator (`src\api__fail.rs` on Windows);
+ *  every gate matcher speaks `src/...`, so normalize the separator once, at
+ *  the diagnostic source, before any filter or regex sees it. */
+export function normalizeRustDiagnostics(text: string): string {
+  return text.replace(/src\\/g, 'src/');
+}
+
+/** Resolve the cargo executable: an explicit CARGO first, then PATH, then the
+ *  rustup default under $HOME / $USERPROFILE. null means no toolchain: the
+ *  gate must say it could not run - a missing cargo is never a silent pass. */
+export function cargoCommand(): string | null {
+  const exe = process.platform === 'win32' ? 'cargo.exe' : 'cargo';
+  const candidates: string[] = [];
+  if (process.env.CARGO) candidates.push(process.env.CARGO);
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    const clean = dir.trim().replace(/^"(.*)"$/, '$1');
+    if (clean) candidates.push(path.join(clean, exe));
+  }
+  for (const home of [process.env.HOME, process.env.USERPROFILE]) {
+    if (home) candidates.push(path.join(home, '.cargo', 'bin', exe));
+  }
+  return candidates.find((c) => fs.existsSync(c)) ?? null;
 }
 
 /**
@@ -788,7 +814,11 @@ function writeKernelGateRecord(kernelDir: string, checks: number, emittedFp: str
  *  injection path (which writes into the shared crate after emitKernel ran).
  */
 function finalKernelGate(kernelDir: string, opts: EmitRustAppOptions): void {
-  const cargo = process.env.CARGO || path.join(process.env.HOME ?? '', '.cargo/bin/cargo');
+  const cargo = cargoCommand();
+  if (!cargo) {
+    opts.warnings.push('rust-kernel: cargo not found (set CARGO or add cargo to PATH); the compile gate was skipped - run cargo check yourself');
+    return;
+  }
   const modNames = fs.readdirSync(path.join(kernelDir, 'src'))
     .filter((f) => f.endsWith('.rs') && f !== 'lib.rs' && f !== 'rustz.rs')
     .map((f) => f.replace(/\.rs$/, ''));
@@ -799,7 +829,7 @@ function finalKernelGate(kernelDir: string, opts: EmitRustAppOptions): void {
     if (check.status === 0) break;
     // Keep both the diagnostic line ("...error[E...]") and its location line
     // ("--> src/x.rs:L:C"), which does NOT contain the word "error".
-    const errorLines = (check.stdout + check.stderr).split('\n').filter((l) => /\berror\b/.test(l) || /-->\s*src\//.test(l)).join('\n');
+    const errorLines = normalizeRustDiagnostics(check.stdout + check.stderr).split('\n').filter((l) => /\berror\b/.test(l) || /-->\s*src\//.test(l)).join('\n');
     const failed = new Set<string>();
     for (const m of errorLines.matchAll(/src\/([a-z0-9_]+)\.rs:\d+:\d+:/g)) {
       const name = m[1];
@@ -1122,15 +1152,20 @@ export function emitKernel(opts: EmitRustAppOptions, kernelDir: string): { files
   }
   // The snapshot dir is the gate's scratch space; a throw inside the loop
   // (cargo failure, disk full) must not leak it into os.tmpdir() forever.
+  // Resolve cargo ONCE: a host without a toolchain must hear that the gate did
+  // not run - a silent pass would read as a green crate.
+  const cargo = process.env.ROSETACK_NO_KERNEL_GATE ? null : cargoCommand();
+  if (!process.env.ROSETACK_NO_KERNEL_GATE && !snapshotGreen && !cargo) {
+    warnings.push('rust-kernel: cargo not found (set CARGO or add cargo to PATH); the compile gate was skipped - run cargo check yourself');
+  }
   try {
-  for (let pass = 0; pass < (process.env.ROSETACK_NO_KERNEL_GATE || snapshotGreen ? 0 : 3); pass++) {
-    const cargo = process.env.CARGO || path.join(process.env.HOME ?? '', '.cargo/bin/cargo');
+  for (let pass = 0; pass < (process.env.ROSETACK_NO_KERNEL_GATE || snapshotGreen || !cargo ? 0 : 3); pass++) {
     // A FRESH target dir for the gate: cargo's incremental cache can answer the previous
     // export's stale diagnostics …
     fs.cpSync(path.join(kernelDir, 'src'), path.join(gateDir, 'src'), { recursive: true });
     fs.copyFileSync(path.join(kernelDir, 'Cargo.toml'), path.join(gateDir, 'Cargo.toml'));
     // The snapshot has the SAME Cargo.toml and the same .rs bytes as the live crate …
-    const check = spawnSync(cargo, ['check', '--manifest-path', path.join(gateDir, 'Cargo.toml'), '--target-dir', kernelTargetDir(kernelDir), '--message-format=short'], { encoding: 'utf8', timeout: 600_000, maxBuffer: 64 * 1024 * 1024 , env: gateEnv() });
+    const check = spawnSync(cargo!, ['check', '--manifest-path', path.join(gateDir, 'Cargo.toml'), '--target-dir', kernelTargetDir(kernelDir), '--message-format=short'], { encoding: 'utf8', timeout: 600_000, maxBuffer: 64 * 1024 * 1024 , env: gateEnv() });
     if (check.error || check.status === null) {
       opts.warnings.push(`rust-kernel: compile gate could not run cargo (${String(check.error)}); the export keeps the raw translation - run cargo check yourself`);
       break;
@@ -1139,7 +1174,7 @@ export function emitKernel(opts: EmitRustAppOptions, kernelDir: string): { files
     const failed = new Set<string>();
     // cargo --message-format=short prints either "src/x.rs:L:C: error[..]" or bare
     // "src/x.rs:L:C: <diagnostic>" (E0432 unresolved import) …
-    const errorLines = (check.stdout + check.stderr).split('\n').filter((l) => /\berror\b/.test(l) || /-->\s*src\//.test(l)).join('\n');
+    const errorLines = normalizeRustDiagnostics(check.stdout + check.stderr).split('\n').filter((l) => /\berror\b/.test(l) || /-->\s*src\//.test(l)).join('\n');
     for (const m of errorLines.matchAll(/src\/([a-z0-9_]+)\.rs:\d+:\d+:/g)) {
       const name = m[1];
       if (name === 'lib' || name === 'rustz') continue;
@@ -1182,8 +1217,7 @@ export function emitKernel(opts: EmitRustAppOptions, kernelDir: string): { files
   }
   // FINAL, DETERMINISTIC CHECK: rustc stops at the first syntax error, so a single `cargo
   // check` cannot see every broken module.
-  const cargo = process.env.CARGO || path.join(process.env.HOME ?? '', '.cargo/bin/cargo');
-  if (!process.env.ROSETACK_NO_KERNEL_GATE && !snapshotGreen) {
+  if (!process.env.ROSETACK_NO_KERNEL_GATE && !snapshotGreen && cargo) {
     // The snapshot gate's last check already verified this exact src/ (it is re-copied
     // before every pass), so the live crate is green by construction …
     for (let pass = 0; pass < 12; pass++) {
@@ -1193,7 +1227,7 @@ export function emitKernel(opts: EmitRustAppOptions, kernelDir: string): { files
         break;
       }
       if (check.status === 0) { gateChecks++; cargoRuns++; break; }
-      const output = check.stdout + check.stderr;
+      const output = normalizeRustDiagnostics(check.stdout + check.stderr);
       // cargo --message-format=short prints warnings too. Only error diagnostics may be
       // pinned to (and degrade) functions …
       const errorLines = output.split('\n').filter((l) => /\berror\[E\d+\]/.test(l) || /:\s*error:/.test(l) || /^error:/.test(l) || /-->\s*src\//.test(l)).join('\n');
@@ -1663,7 +1697,10 @@ export async function emitRustWebApp(opts: EmitRustAppOptions): Promise<RustAppR
       // The injected api-route modules landed AFTER emitKernel's gate. ONE gate loop
       // handles both failure kinds: an untypable API route stubs itself with an explicit
       // error …
-      const cargo = process.env.CARGO || path.join(process.env.HOME ?? '', '.cargo/bin/cargo');
+      const cargo = cargoCommand();
+      if (!process.env.ROSETACK_NO_KERNEL_GATE && !cargo) {
+        opts.warnings.push('rust-web: cargo not found (set CARGO or add cargo to PATH); the api-route compile gate was skipped - run cargo check yourself');
+      }
       const modNames = fs.readdirSync(path.join(opts.kernelPath, 'src'))
         .filter((f) => f.endsWith('.rs') && f !== 'lib.rs' && f !== 'rustz.rs')
         .map((f) => f.replace(/\.rs$/, ''));
@@ -1671,11 +1708,11 @@ export async function emitRustWebApp(opts: EmitRustAppOptions): Promise<RustAppR
       // shared crate is not re-emitted between exports …
       const injectedFp = process.env.ROSETACK_NO_KERNEL_GATE ? '' : kernelGateFingerprint(opts.kernelPath);
       const injectedRec = process.env.ROSETACK_NO_KERNEL_GATE ? null : readKernelGateRecord(opts.kernelPath);
-      if (!(injectedRec && injectedRec.fingerprint === injectedFp)) {
-      for (let pass = 0; pass < (process.env.ROSETACK_NO_KERNEL_GATE ? 0 : 12); pass++) {
+      if (!process.env.ROSETACK_NO_KERNEL_GATE && cargo && !(injectedRec && injectedRec.fingerprint === injectedFp)) {
+      for (let pass = 0; pass < 12; pass++) {
         const check = spawnSync(cargo, ['check', '--manifest-path', path.join(opts.kernelPath, 'Cargo.toml'), '--target-dir', kernelTargetDir(opts.kernelPath), '--message-format=short'], { encoding: 'utf8', timeout: 600_000, maxBuffer: 64 * 1024 * 1024 , env: gateEnv() });
         if (check.status === 0) { writeKernelGateRecord(opts.kernelPath, pass + 1, injectedFp); break; }
-        const errorLines = (check.stdout + check.stderr).split('\n').filter((l) => /\berror\b/.test(l) || /-->\s*src\//.test(l)).join('\n');
+        const errorLines = normalizeRustDiagnostics(check.stdout + check.stderr).split('\n').filter((l) => /\berror\b/.test(l) || /-->\s*src\//.test(l)).join('\n');
         const failed = new Set<string>();
         // Only an ERROR diagnostic names a broken module. A `note: function defined here`
         // also prints `src/module.rs:L:C:` and used to make the gate stub perfectly good …

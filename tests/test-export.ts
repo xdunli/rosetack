@@ -27,6 +27,7 @@ import { join, relative, basename } from 'path';
 import { exportedInterfaces, exportedModuleInfo, transpileModule, parseCacheStats } from '../src/export/rust-ts.js';
 import { createContext, runInContext, Script } from 'vm';
 import { exportProject, TARGETS } from '../src/export/index.js';
+import { normalizeRustDiagnostics } from '../src/export/rust-app.js';
 import { validatePythonModule, pyCompileGate } from '../src/export/python-safety.js';
 import { pythonCommand } from '../src/export/python-safety.js';
 import { NATIVE_TARGETS, NATIVE_CAPABILITIES } from '../src/export/native-api.js';
@@ -14786,6 +14787,39 @@ mod rosetack_verify {
 `);
       const tested = spawnSync(cargoBin, ['test', '--release'], { cwd: kernelDir, encoding: 'utf8', timeout: 600_000, env: { ...process.env, CARGO_NET_OFFLINE: 'true' } });
       assert(tested.status === 0 && tested.stdout.includes('kept_answers ... ok'), `the surviving kernel fn RUNS (${(tested.stderr || tested.stdout).slice(-400)})`);
+    }
+  }
+
+  // The kernel gate parses cargo's short diagnostics, whose paths use the HOST
+  // separator: on Windows every module is `src\module.rs`. Pin the normalization
+  // (a backslash line must still name its module) and the no-toolchain fallback
+  // (a skipped gate must SAY so instead of reading as a green crate).
+  {
+    const win = 'src\\api__fail.rs:9:12: error[E0425]: cannot find function `missing_fn` in this scope';
+    assert(normalizeRustDiagnostics(win).startsWith('src/api__fail.rs:9:12:'), 'a Windows backslash diagnostic normalizes to the gate matcher form');
+    assert(normalizeRustDiagnostics('--> src\\lib.rs:3:1').includes('src/lib.rs'), 'a Windows location line normalizes too');
+    const named = normalizeRustDiagnostics(win).match(/src\/([a-z0-9_]+)\.rs:\d+:\d+:/);
+    assert(named?.[1] === 'api__fail', 'the normalized diagnostic names the failing api module');
+
+    const saved = { PATH: process.env.PATH, HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CARGO: process.env.CARGO };
+    const emptyPath = join(scratch, 'empty-path');
+    mkdirSync(emptyPath, { recursive: true });
+    process.env.PATH = emptyPath;
+    delete process.env.CARGO;
+    delete process.env.HOME;
+    delete process.env.USERPROFILE;
+    try {
+      const ncProj = join(scratch, 'rust-no-cargo');
+      mkdirSync(join(ncProj, 'src', 'pages'), { recursive: true });
+      writeFileSync(join(ncProj, 'src', 'pages', 'index.rose'), '<p>no cargo</p>\n');
+      const ncEx = await exportProject('rust-web', ncProj, { apiBase: 'x', outRoot: join(scratch, 'nc') });
+      const ncWarnings = (ncEx.warnings ?? []).join('\n');
+      assert(/rust-kernel: cargo not found/.test(ncWarnings), 'a missing cargo is reported by the kernel gate, not silently skipped');
+    } finally {
+      process.env.PATH = saved.PATH;
+      if (saved.HOME === undefined) delete process.env.HOME; else process.env.HOME = saved.HOME;
+      if (saved.USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = saved.USERPROFILE;
+      if (saved.CARGO === undefined) delete process.env.CARGO; else process.env.CARGO = saved.CARGO;
     }
   }
 
