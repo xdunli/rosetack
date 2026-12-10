@@ -1759,18 +1759,27 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const lis0 = appEl.querySelectorAll('.keyed-item');
   assert(lis0.length === 3 && lis0[0].textContent === 'A', 'F26: keyed list renders');
   const liA = lis0[0];
-  (appEl.querySelector('.keyed-shuffle') as HTMLElement).click();
+  const liB = lis0[1];
+  const liC = lis0[2];
+  const keyedShuffle = appEl.querySelector('.keyed-shuffle') as HTMLElement;
+  keyedShuffle.click();
   await tick();
   const lis1 = appEl.querySelectorAll('.keyed-item');
   assert(lis1[0].textContent === 'C' && lis1[1].textContent === 'A' && lis1[2].textContent === 'B', 'F26: keyed order matches the new data');
   assert(lis1[1] === liA, 'F26: keyed reorder preserves the DOM node');
+  assert(lis1[0] === liC && lis1[2] === liB, 'F26: every retained key keeps its own DOM node');
+  keyedShuffle.click();
+  await tick();
+  const lis2 = appEl.querySelectorAll('.keyed-item');
+  assert(lis2[0].textContent === 'B' && lis2[1].textContent === 'C' && lis2[2].textContent === 'A', 'F26: repeated rotation keeps the expected order');
+  assert(lis2[0] === liB && lis2[1] === liC && lis2[2] === liA, 'F26: repeated rotation reuses the same DOM nodes');
   (appEl.querySelector('.keyed-prefix') as HTMLElement).click();
   await tick();
   assert(
     Array.from(appEl.querySelectorAll('.keyed-item')).every((li) => li.getAttribute('data-prefix') === 'Y'),
     'F26: a reused row keeps its reactive bindings after a reorder',
   );
-  assert(appEl.querySelectorAll('.keyed-item')[1] === liA, 'F26: changing a signal inside a row does not rebuild the list');
+  assert(appEl.querySelectorAll('.keyed-item')[2] === liA, 'F26: changing a signal inside a row does not rebuild the list');
   (appEl.querySelector('.bubble-child') as HTMLElement).click();
   await tick();
   assert(

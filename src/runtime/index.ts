@@ -480,6 +480,29 @@ const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-transition|data
 const EACH_HTML_NORM = (h: string): string => h.replace(/\u27e6\/?[a-z]+:\d+\u27e7/g, '').replace(/data-b\d+/g, 'data-b');
 const normHtml = (row: EachRow): string => (row.norm ??= EACH_HTML_NORM(row.html));
 
+// Longest increasing subsequence over the old positions of retained rows. Rows in the
+// returned order keep their DOM nodes in place; every other retained row is moved.
+function lisOf(indices: number[]): number[] {
+  const tails: number[] = [];
+  const tailIndex: number[] = [];
+  const previous: number[] = new Array(indices.length);
+  for (let i = 0; i < indices.length; i++) {
+    const value = indices[i];
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (tails[mid] < value) lo = mid + 1; else hi = mid;
+    }
+    previous[i] = lo > 0 ? tailIndex[lo - 1] : -1;
+    tails[lo] = value;
+    tailIndex[lo] = i;
+  }
+  const result: number[] = [];
+  for (let i = tailIndex[tails.length - 1]; i >= 0; i = previous[i]) result.push(i);
+  return result.reverse();
+}
+
 export function eachMark(closes: Close[], items: Close, fn: (s: unknown, c: Close[], vi: number) => unknown, key?: (s: unknown, vi: number) => unknown): string {
   const i = closes.push(() => {
     const list = items() as unknown[];
@@ -953,14 +976,27 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
             if (!keep.has(n)) n.remove();
             n = nx;
           }
+          const oldPos = new Map<Node, number>();
+          let pos = 0;
+          for (const row of st.__rows ?? []) {
+            for (const nd of row.nodes ?? []) oldPos.set(nd, pos++);
+          }
+          const retained: number[] = [];
+          const retainedAt: number[] = [];
+          for (let i = 0; i < decisions.length; i++) {
+            if (!decisions[i].keepRow) continue;
+            retainedAt.push(i);
+            retained.push(oldPos.get(decisions[i].keepRow!.nodes?.[0]!) ?? -1);
+          }
+          const stable = new Set(lisOf(retained).map((i) => retainedAt[i]));
           const disps: Cleanup[] = [];
           const rows: EachRow[] = [];
-          for (const d of decisions) {
+          for (let i = 0; i < decisions.length; i++) {
+            const d = decisions[i];
             if (d.keepRow) {
               disps.push(d.keepRow.disp!);
               rows.push(d.keepRow);
               nextMap.set(d.row.key!, d.keepRow);
-              for (const nd of d.keepRow.nodes ?? []) parent.insertBefore(nd, end);
             } else {
               const frag = tplFor(parent, d.row.html);
               const disp = wire(frag, d.row.closes, d.row.scope);
@@ -968,9 +1004,22 @@ export function wire(root: Node, closes: Array<unknown>, scope?: unknown): Clean
               const nodes = Array.from(frag.childNodes);
               const row = { ...d.row, nodes, disp };
               rows.push(row);
-              for (const nd of nodes) parent.insertBefore(nd, end);
               if (counts.get(d.row.key!) === 1) nextMap.set(d.row.key!, row);
             }
+          }
+          // Walk right to left so every moved row is inserted before the node that
+          // follows it in the new order; LIS rows are never touched.
+          let anchor: Node | null = end;
+          for (let i = rows.length - 1; i >= 0; i--) {
+            const row = rows[i];
+            const first = row.nodes?.[0];
+            if (!first) continue;
+            if (stable.has(i)) {
+              anchor = first;
+              continue;
+            }
+            for (const nd of row.nodes ?? []) parent.insertBefore(nd, anchor);
+            anchor = first;
           }
           st.__kmap = nextMap;
           st.__rows = rows;
