@@ -3390,7 +3390,7 @@ final class RoseWebServer {
     }
 
     static RoseWebServer start() throws IOException {
-        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
         RoseWebServer rose = new RoseWebServer(server, server.getAddress().getPort());
         server.createContext("/", rose::handle);
         server.setExecutor(Executors.newCachedThreadPool(runnable -> {
