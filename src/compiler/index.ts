@@ -2366,9 +2366,15 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       const mTtl = /^(.*)\s*,\s*(\d+)\s*$/s.exec(d.expr);
       const fnExpr = callify(mTtl ? mTtl[1] : d.expr);
       const ttl = mTtl ? mTtl[2] : '300';
+      // The memo store outlives one request, so a COMPILED key carries the
+      // request dimensions the compute body can read - cookie, query, language
+      // (see __kvRequestDimensions). The hash is concatenated inside the literal
+      // because the callifier would read a bare __rn as a state signal.
+      const base = '__kvh:' + scopeKey + ':' + d.name + ':';
+      const memoKey = isComponent ? `__ik(${JSON.stringify(base)} + __rn())` : `(${JSON.stringify(base)} + __rn())`;
       return `const __seeded_${d.name} = isSeeded(${kExpr});
 const [${d.name}, set${capitalize(d.name)}] = state(${kExpr}, null);
-if (!__seeded_${d.name}) { const __v_${d.name} = await globalThis.__rosetackKvApi.kvMemo(${isComponent ? `__ik(${JSON.stringify('__kvh:' + scopeKey + ':' + d.name)})` : JSON.stringify('__kvh:' + scopeKey + ':' + d.name)}, ${fnExpr}, ${ttl}); set${capitalize(d.name)}(__v_${d.name}); markSeeded(${kExpr}); }`;
+if (!__seeded_${d.name}) { const __v_${d.name} = await globalThis.__rosetackKvApi.kvMemo(${memoKey}, ${fnExpr}, ${ttl}); set${capitalize(d.name)}(__v_${d.name}); markSeeded(${kExpr}); }`;
     }
     return `const __seeded_${d.name} = isSeeded(${kExpr});
 const [${d.name}, set${capitalize(d.name)}] = state(${kExpr}, null);
@@ -5708,6 +5714,12 @@ const __rvraw = (e) => {
 };
 `;
 
+// The request fingerprint a compiled $kv memo key appends. The API is a
+// server-entry global, so a bundle without it (the client) degrades to empty.
+const KV_HELPER_CODE = `
+const __rn = () => (globalThis.__rosetackKvApi ? globalThis.__rosetackKvApi.requestDimensions() : '');
+`;
+
 const RH_REG_CODE = `
 // An inline handler inside {#each} registers HERE, inside the render
 // closure - the arrow captures the row's \`__s\` (the item), which module
@@ -5748,6 +5760,7 @@ ${imports}
 
 ${exports}
 ${guard}
+${KV_HELPER_CODE}
 ${actionState}
 
 ${namedSlots ? SLOT_HELPER : ''}
@@ -6825,7 +6838,7 @@ export const kv = {
     return !!e && e.exp >= Date.now();
   },
 };
-globalThis.__rosetackKvApi = { kv, kvMemo: $kv };
+globalThis.__rosetackKvApi = { kv, kvMemo: $kv, requestDimensions: () => __kvRequestDimensions() };
 globalThis.__rosetackContent = {
   list: (coll: string, filter?: { tag: string }) => {
     let items = contentCollections[coll] ?? [];
@@ -6978,6 +6991,32 @@ export async function $kv(key: string, compute: () => unknown | Promise<unknown>
   }
   return p;
 }
+// Compiler-generated $kv declaration keys are memoized ACROSS requests, so the
+// key has to name the request dimensions the compute body can read: cookie,
+// query and accept-language. runMiddleware records them on the render context;
+// a request without them (prerender, the client) folds in empty strings and
+// the key stays stable. FNV-1a/32 - short, synchronous and dependency-free.
+function __kvSearchOf(s) {
+  s = String(s || '');
+  return s.charAt(0) === '?' ? s.slice(1) : s;
+}
+function __kvFnv1a(s) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16);
+}
+/** The fingerprint a compiled $kv key appends to its scope/name. */
+function __kvRequestDimensions() {
+  const ctx = getContext();
+  return __kvFnv1a(
+    String(ctx.__rosetackCookie || '') + '\\u0000'
+    + String(ctx.__rosetackSearch || '') + '\\u0000'
+    + String(ctx.__rosetackLang || ''),
+  );
+}
 export function isCachedRoute(pathname: string): boolean {
   return routeClass(pathname).cache !== null;
 }
@@ -7075,7 +7114,11 @@ export async function renderPageCached(pathname: string, cookieHeader: string, s
 }
 
 // Pages/_middleware.rose: a Web-standard request handler that runs before every render on the server (pages, POSTs, api calls alike).
-export const middleware = ${middlewareIdx >= 0 ? 'middlewareMod.handle ?? null' : 'null'};
+// Always a function, even when no _middleware exists: the hosts only call
+// runMiddleware when this export is truthy, and runMiddleware records the
+// request dimensions the compiler-generated $kv memo keys fold in.
+const __appMiddleware = ${middlewareIdx >= 0 ? 'middlewareMod.handle ?? null' : 'null'};
+export const middleware = __appMiddleware ?? (() => null);
 
 // Routes whose DOCUMENTS ship without the client bundle ( decided by the compiler since #29): HTML + CSS only - no runtime, no state script.
 export const noJsRoutes = [
@@ -7126,11 +7169,33 @@ function toWebRequest(raw, form) {
 // platform header an edge runtime leaves (see clientAddress in the runtime).
 export { clientAddress, getContext };
 
+// Record the request dimensions a compiler-generated $kv memo key folds in.
+// The hosts call runMiddleware for every request (the middleware export is
+// always a function), so a page's $kv never serves one visitor's
+// cookie/query/language-scoped value to another.
+function __captureRequestDims(rawReq) {
+  if (!rawReq) return;
+  const h = rawReq.headers;
+  const header = (name) => {
+    if (!h) return '';
+    if (typeof h.get === 'function') return h.get(name) || '';
+    return String(h[name] ?? h[name.toLowerCase()] ?? '');
+  };
+  let search = '';
+  try { search = __kvSearchOf(new URL(String(rawReq.url || '/'), 'http://localhost').search); } catch { /* a malformed url names no query */ }
+  const ctx = getContext();
+  ctx.__rosetackCookie = header('cookie');
+  ctx.__rosetackSearch = search;
+  ctx.__rosetackLang = header('accept-language').trim().toLowerCase();
+}
+
 export async function runMiddleware(rawReq, form, fresh = true) {
   // fresh=false: a second call for the same request (the edge gate/data branches after
   // the initial middleware) must NOT wipe the query/context the first call set up.
   if (fresh) resetRequestContext();
-  if (!middleware || !rawReq) return null;
+  if (!rawReq) return null;
+  __captureRequestDims(rawReq);
+  if (!middleware) return null;
   const remote = clientAddress(rawReq);
   if (remote) getContext().remoteAddress = remote;
   const res = await middleware(toWebRequest(rawReq, form));
