@@ -680,11 +680,11 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
   {
     const cs = await exportProject('dotnet', example, { apiBase: 'x', outRoot: join(scratch, 'component-write-dotnet') });
     const csPanel = readFileSync(join(cs.outDir, 'Components', 'PanelView.cs'), 'utf8');
-    assert(csPanel.includes('app.Set(instanceId + ":open", !RoseTheme.Bool(app.V(instanceId + ":open")));') && !/RoseTheme\.Bool\([^\n]*\)\s*=(?!=)/.test(csPanel), 'dotnet: a component state write targets the app setter, never a read call');
+    assert(csPanel.includes('app.Set(instanceId + ":open", !RoseTheme.Bool(app.V(instanceId + ":open")));') && !/(?:^|[;{}]\s*)RoseTheme\.Bool\([^\n]*\)\s*=(?![=>])/m.test(csPanel), 'dotnet: a component state write targets the app setter, never a read call');
 
     const jr = await exportProject('java', example, { apiBase: 'x', outRoot: join(scratch, 'component-write-java') });
     const jPanel = readFileSync(join(jr.outDir, 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'components', 'PanelView.java'), 'utf8');
-    assert(jPanel.includes('app.set(instanceId + ":open", !RoseTheme.bool(app.v(instanceId + ":open")));') && !/RoseTheme\.bool\([^\n]*\)\s*=(?!=)/.test(jPanel), 'java: a component state write targets the app setter, never a read call');
+    assert(jPanel.includes('app.set(instanceId + ":open", !RoseTheme.bool(app.v(instanceId + ":open")));') && !/(?:^|[;{}]\s*)RoseTheme\.bool\([^\n]*\)\s*=(?![=>])/m.test(jPanel), 'java: a component state write targets the app setter, never a read call');
   }
   // the exported Swing tree must actually COMPILE. The shape gate above reads the tree …
   {

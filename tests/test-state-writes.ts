@@ -39,7 +39,16 @@ assert.ok(stateOut.includes("$setState('count', 1)"), 'plain state assignment is
 assert.ok(stateOut.includes("$setState('count', count() + 1)"), 'state increment is rewritten');
 assert.ok(stateOut.includes("$setState('count', count() + (2))"), 'compound state assignment is rewritten');
 
-// e) A real write to a $derived is still refused.
+// e) Both arms of a ternary are writes: the `?` arm stops at its `:` so the
+//    `:` arm is rewritten too, and each keeps the outer expression intact.
+const armSpell = (name: string, expr: string): string => `set${name[0].toUpperCase()}${name.slice(1)}(${expr})`;
+const ternaryOut = rewriteStateWrites('flag ? flag = false : flag = true;', (n) => n === 'flag', armSpell);
+assert.equal(ternaryOut, 'flag ? setFlag(false) : setFlag(true);', 'both ternary arms are rewritten');
+const armParen = rewriteStateWrites('flag ? (count += 1) : (count -= 1);', isState, armSpell);
+assert.equal(armParen, 'flag ? (setCount(count() + (1))) : (setCount(count() - (1)));', 'parenthesized arms keep their closing parens');
+assert.equal(rewriteStateWrites('f(count = 1);', isState, armSpell), 'f(count = 1);', 'a call argument is not a ternary arm');
+
+// f) A real write to a $derived is still refused.
 assert.equal(
   derivedWrite('let d = $derived(1); d = 2;'),
   'd',

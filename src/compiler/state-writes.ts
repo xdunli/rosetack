@@ -369,19 +369,52 @@ export function rewriteStateWrites(
     let opLen = 1;
     for (const a of COMPOUND) if (after.startsWith(a)) { op = a.slice(0, -1); opLen = 2; break; }
     const isAssign = op !== null || /^=(?!=)/.test(after);
-    // A `(` predecessor is a write in a ternary arm (`flag ? (flag = false) : ...`),
-    // and `?`/`:` are the arms themselves. `)` is an unbraced if/while body.
-    const statementPos = ['', ';', '{', '}', ')', '(', '?', ':', '=>'].includes(p) || LABEL.test(src);
+    // A `)` predecessor is an `if (test) count += 1` body without braces. A
+    // parenthesized TERNARY arm (`flag ? (x = a) : (x = b)`) is a statement
+    // position too - but a call argument (`f(x = 1)`) is not.
+    const head = code.slice(0, i).replace(/\s+$/, '');
+    const armAt = p === '(' && /[?:]\s*\($/.test(head);
+    const statementPos = ['', ';', '{', '}', ')', '=>'].includes(p) || p === '?' || armAt || LABEL.test(src);
     if (isAssign && statementPos) {
       const valueStart = end + gap + opLen;
+      // An unparenthesized ternary arm: rewrite BOTH arms at once so the outer
+      // `? :` expression keeps its shape (`flag ? flag = false : flag = true`
+      // -> `flag ? setFlag(false) : setFlag(true)`). Rewriting the `?` arm alone
+      // swallowed the `:` arm, and treating every `:` as a statement position
+      // would misread a destructuring default (`const { a: x = 1 } = o`).
+      if (p === '?') {
+        let depth = 0;
+        let pairs = 0;
+        let colon = -1;
+        for (let j = valueStart; j < code.length; j++) {
+          const c = code[j] as string;
+          if (c === "'" || c === '"' || c === '`') { j = skipStr(j) - 1; continue; }
+          if (c === '(' || c === '[' || c === '{') { depth++; continue; }
+          if (c === ')' || c === ']' || c === '}') { if (depth === 0) break; depth--; continue; }
+          if (depth) continue;
+          if (c === '?') pairs++;
+          else if (c === ':') { if (pairs === 0) { colon = j; break; } pairs--; }
+        }
+        if (colon > 0) {
+          const elseEnd = rhsEnd(colon + 1);
+          const armA = rewriteStateWrites(code.slice(i, colon), isState, spell);
+          const armB = rewriteStateWrites(code.slice(colon + 1, elseEnd), isState, spell);
+          take(`${armA.trimEnd()} : ${armB.trim()}`, true);
+          i = elseEnd;
+          continue;
+        }
+      }
       let stop = rhsEnd(valueStart);
-      // In a parenthesized arm the RHS stops at that arm's `)`; the outer
-      // expression keeps its `? :` shape and both arms get their own setter.
-      if (p === '(' || p === '?' || p === ':') {
-        const paren = code.indexOf(')', valueStart);
-        const newline = code.indexOf('\n', valueStart);
-        const armEnd = paren < 0 ? (newline < 0 ? code.length : newline) : paren;
-        stop = Math.min(stop, armEnd);
+      // A parenthesized arm stops at its own `)`; the outer expression keeps
+      // the closing paren.
+      if (armAt) {
+        const open = head.length - 1;
+        let depth = 0;
+        for (let j = open; j < code.length; j++) {
+          if (code[j] === "'" || code[j] === '"' || code[j] === '`') { j = skipStr(j) - 1; continue; }
+          if (code[j] === '(') depth++;
+          else if (code[j] === ')' && --depth === 0) { stop = Math.min(stop, j); break; }
+        }
       }
       const rhs = code.slice(valueStart, stop).trim();
       if (rhs) {
@@ -400,7 +433,7 @@ export function rewriteStateWrites(
         // Keep the arm's closing `)` when the value stopped there: the outer
         // expression still needs it, or the next arm's setter swallows it.
         i = stop;
-        if (code[i] === ')') { take(')', true); i++; }
+        if (armAt && code[i] === ')') { take(')', true); i++; }
         continue;
       }
     }
