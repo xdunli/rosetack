@@ -88,37 +88,100 @@ function codeOnly(src: string): string {
   return out;
 }
 
-/** Mask the positions where a name is bound by a parameter, not written. */
-function maskBindings(code: string, name: string): string {
-  const chars = code.split('');
+/** The half-open span where `name` is shadowed by a parameter or a block declaration.
+ *
+ *  A local binding hides the signal of the same name for the whole function body or
+ *  the rest of its block. Both the derived-write guard and the sugar rewriter read
+ *  this list before looking at an assignment, so a write to the local stays local.
+ *  A `$state/$derived/...` declaration itself is deliberately not a shadow: `name`
+ *  is the signal being declared there, not a local hiding it.
+ */
+function shadowSpans(code: string, name: string): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const blank = (from: number, to: number): void => {
-    for (let i = from; i < to; i++) if (chars[i] !== '\n') chars[i] = ' ';
+  const bound = (text: string): boolean =>
+    new RegExp(`\\b${esc}\\b`).test(text) &&
+    !new RegExp(`\\b(?:let|const|var)\\s+(?:[\\w$]+\\s*,\\s*)*${esc}\\s*(?::[^=;\\n]*)?=\\s*\\$(?:state|derived|data|persist|kv)\\b`).test(text);
+  const matchingClose = (open: number, openCh: string, closeCh: string): number => {
+    let depth = 0;
+    for (let j = open; j < code.length; j++) {
+      if (code[j] === openCh) depth++;
+      else if (code[j] === closeCh && --depth === 0) return j;
+    }
+    return -1;
   };
   // `xs.map(total => total + 1)` - a single arrow parameter has no parentheses.
   for (const m of code.matchAll(new RegExp(`\\b${esc}(?=\\s*=>)`, 'g'))) {
-    blank(m.index, m.index + m[0].length);
+    const at = m.index;
+    let body = at + m[0].length;
+    while (body < code.length && /\s/.test(code[body] as string)) body++;
+    if (code.slice(body, body + 2) !== '=>') continue;
+    let end = code.length;
+    let j = body + 2;
+    if (code[j] === '{') {
+      const close = matchingClose(j, '{', '}');
+      if (close > 0) end = close + 1;
+    } else {
+      // An expression arrow ends at the first top-level comma/semicolon/newline
+      // or at a closing brace that belongs to an enclosing block/array/object.
+      while (j < code.length && !',;\n}'.includes(code[j] as string)) j++;
+      end = j;
+    }
+    spans.push([at, end]);
   }
-  // `(total) => ...`, `(xs, total) => ...`, `function f(total = 1)` - a parameter
-  // list shadows the signal of the same name for the whole function body.
+  // `(total) => {...}`, `(xs, total) => ...`, `function f(total = 1) {...}`.
   for (let i = 0; i < code.length; i++) {
     if (code[i] !== '(') continue;
-    let depth = 0;
-    let close = -1;
-    for (let j = i; j < code.length; j++) {
-      if (code[j] === '(') depth++;
-      else if (code[j] === ')') { depth--; if (depth === 0) { close = j; break; } }
-    }
+    const close = matchingClose(i, '(', ')');
     if (close < 0) continue;
-    const after = /^\s*=>/.test(code.slice(close + 1));
+    const after = code.slice(close + 1).match(/^\s*=>/);
     const before = code.slice(0, i);
-    const params = after || /\bfunction\s*[\w$]*\s*$/.test(before);
-    if (params) {
-      for (const m of code.slice(i + 1, close).matchAll(new RegExp(`\\b${esc}\\b`, 'g'))) {
-        blank(i + 1 + m.index, i + 1 + m.index + m[0].length);
+    const params = !!after || /\bfunction\s*[\w$]*\s*$/.test(before);
+    if (params && bound(code.slice(i + 1, close))) {
+      let end = code.length;
+      let j = close + 1;
+      if (after) {
+        j = close + 1 + after[0].length;
+        if (code[j] === '{') {
+          const bodyClose = matchingClose(j, '{', '}');
+          if (bodyClose > 0) end = bodyClose + 1;
+        }
+      } else {
+        while (j < code.length && code[j] !== '{') j++;
+        if (j < code.length) {
+          const bodyClose = matchingClose(j, '{', '}');
+          if (bodyClose > 0) end = bodyClose + 1;
+        }
       }
+      spans.push([i, end]);
     }
     i = close;
+  }
+  // A block-level `let/const/var name` (with or without an initializer) shadows
+  // from its declaration to the end of the enclosing block.
+  const declRe = new RegExp(`\\b(?:let|const|var)\\s+[^;\\n{}]*\\b${esc}\\b[^;\\n{}]*[;\\n]`, 'g');
+  for (const m of code.matchAll(declRe)) {
+    if (new RegExp(`=\\s*\\$(?:state|derived|data|persist|kv)\\b`).test(m[0])) continue;
+    const at = m.index;
+    let depth = 0;
+    let end = code.length;
+    for (let j = at; j < code.length; j++) {
+      if (code[j] === '{') depth++;
+      else if (code[j] === '}') {
+        if (depth === 0) { end = j + 1; break; }
+        depth--;
+      }
+    }
+    spans.push([at, end]);
+  }
+  return spans;
+}
+
+/** Mask the positions where a name is bound locally, not written. */
+function maskBindings(code: string, name: string): string {
+  const chars = code.split('');
+  for (const [from, to] of shadowSpans(code, name)) {
+    for (let i = from; i < to; i++) if (chars[i] !== '\n') chars[i] = ' ';
   }
   return chars.join('');
 }
@@ -197,6 +260,13 @@ export function rewriteStateWrites(
   const LABEL = /(?:^|[^\w$])case[^:;{}]*:\s*$|(?:^|[^\w$])default\s*:\s*$/;
   const atStatement = (text: string): boolean => DECL.test(text) || LABEL.test(text);
   const identStart = (c: string | undefined): boolean => !!c && /[A-Za-z_$]/.test(c);
+  // Precompute local shadows so a parameter or a block declaration inside a callback
+  // is treated as a plain local, never as a write to the state signal of that name.
+  const localSpans: Array<[number, number]> = [];
+  const declared = new Set<string>();
+  for (const m of code.matchAll(/\b(?:let|const|var)\s+([A-Za-z_$][\w$]*)\b/g)) declared.add(m[1]);
+  for (const n of declared) localSpans.push(...shadowSpans(codeOnly(code), n));
+  const shadowed = (at: number): boolean => localSpans.some(([from, to]) => at >= from && at < to);
   let out = '';
   // Only CODE (never a comment) decides what came before, so a trailing comment
   // cannot masquerade as an operator and a `//` line cannot invent a boundary.
@@ -269,7 +339,7 @@ export function rewriteStateWrites(
         let e = k;
         while (e < code.length && /[\w$]/.test(code[e] as string)) e++;
         const name = code.slice(k, e);
-        if (isState(name) && !DECL.test(src)) {
+        if (isState(name) && !shadowed(k) && !DECL.test(src)) {
           take(spell(name, `${name}() ${ch === '-' ? '-' : '+'} 1`), true);
           i = e;
           continue;
@@ -283,7 +353,7 @@ export function rewriteStateWrites(
     let end = i;
     while (end < code.length && /[\w$]/.test(code[end] as string)) end++;
     const name = code.slice(i, end);
-    if (!isState(name) || DECL.test(src)) { take(name, true); i = end; continue; }
+    if (!isState(name) || shadowed(i) || DECL.test(src)) { take(name, true); i = end; continue; }
     // The operator may be spaced (`count ++`, `n += 2`), but never line-broken.
     const gap = code.slice(end).match(/^[ \t]*/)![0].length;
     const after = code.slice(end + gap);
