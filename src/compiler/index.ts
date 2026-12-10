@@ -79,7 +79,74 @@ const stripStyleBlocks = (src: string): string =>
 // (ASI) made the NEXT top-level decl match from `t` and misreport it as nested …
 const DECL_RE = /(?<=^|[;}{\n])[ \t]*(?:let|const|var)\s+(\w+)[^\n;{}=]*=\s*\$(state|data|kv|persist|derived)\b/g;
 const DECL_CAST_RE = /^\s+as\s+[^;\n]+/;
-const SETSTATE_RE = /\$setState\(([^,]+),\s*([^)]+)\)/g;
+/**
+ * Scan the argument list of a call whose `(` sits at `open`, returning the
+ * index of the top-level comma and of the matching `)`, or null when the call
+ * never closes or has no comma.
+ *
+ * The `$setState('n', ...)` rewrite used a regex - `\$setState\(([^,]+),\s*([^)]+)\)`
+ * - which knows nothing about nesting or quoting: `$setState('n', 'a)b')` ended
+ * the match inside the string and the rewrite dropped the rest of the
+ * expression. This walks the source instead, skipping strings (single, double,
+ * template with ${} holes), comments and regex literals, and counting
+ * ( [ { so only the call's own closing paren ends the scan.
+ */
+function scanCallArgs(src: string, open: number): { comma: number; close: number } | null {
+  let depth = 0;
+  let comma = -1;
+  let i = open + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "'" || ch === '"') { i = skipQuoted(src, i); continue; }
+    if (ch === '`') { i = skipTemplate(src, i); continue; }
+    if (ch === '/' && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i);
+      i = nl === -1 ? src.length : nl;
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end === -1 ? src.length : end + 2;
+      continue;
+    }
+    if (ch === '/') {
+      const lit = skipLiteral(src, i);
+      if (lit !== null) { i = lit; continue; }
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' && depth-- === 0) return comma < 0 ? null : { comma, close: i };
+    else if ((ch === ']' || ch === '}') && depth > 0) depth--;
+    else if (ch === ',' && depth === 0 && comma < 0) comma = i;
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Rewrite every `$setState(key, value)` call in `src` through `rewrite`,
+ * keeping all text between calls untouched. A call the scanner cannot read
+ * (unbalanced, or missing one of the two arguments) is left exactly as written.
+ */
+function rewriteSetStateCalls(src: string, rewrite: (key: string, value: string) => string): string {
+  const CALL = '$setState(';
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    const at = src.indexOf(CALL, pos);
+    if (at < 0) return out + src.slice(pos);
+    const args = scanCallArgs(src, at + CALL.length - 1);
+    if (!args) return out + src.slice(pos);
+    const key = src.slice(at + CALL.length, args.comma);
+    const value = src.slice(args.comma + 1, args.close).replace(/^\s+/, '');
+    if (!key.trim() || !value.trim()) {
+      out += src.slice(pos, args.close + 1);
+      pos = args.close + 1;
+      continue;
+    }
+    out += src.slice(pos, at) + rewrite(key, value);
+    pos = args.close + 1;
+  }
+}
 const SLOT_RE = /<slot\s*\/>|<slot>([\s\S]*?)<\/slot>/g;
 const SLOT_NAMED_RE = /<slot\s+((?=[^>]*\bname\s*=)[^>]*?)(?:\/>|>([\s\S]*?)<\/slot>)/g;
 
@@ -2340,7 +2407,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   }
   const sugared = rewriteStateWrites(spliced, isWritable);
 
-  let cleanScript = sugared.replace(SETSTATE_RE, (_, key, val) => {
+  let cleanScript = rewriteSetStateCalls(sugared, (key, val) => {
     const trimmedKey = key.trim().replace(/^['"`]|['"`]$/g, '');
     if (derivedNames.includes(trimmedKey)) {
       throw new Error(
@@ -2369,19 +2436,18 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // The same sugar inside the template: an inline handler is source text here
   // (`on:click={() => count++}`), and it is callified below, so it has to be normalized
   // first …
-  const templateExplicit = rewriteTemplateStateWrites(template, isWritable)
-    .replace(SETSTATE_RE, (_, key, val) => {
-      const trimmedKey = key.trim().replace(/^['"`]|['"`]$/g, '');
-      if (derivedNames.includes(trimmedKey)) {
-        throw new RoseError(
-          'E-STATE',
-          `${filePath}: $setState('${trimmedKey}', ...) in a template handler - a $derived value is read-only`,
-          { hint: `make ${trimmedKey} a $state, or derive a different name from it` },
-        );
-      }
-      const setter = setterNames.get(trimmedKey) || `set${capitalize(trimmedKey)}`;
-      return `${setter}(${val})`;
-    });
+  const templateExplicit = rewriteSetStateCalls(rewriteTemplateStateWrites(template, isWritable), (key, val) => {
+    const trimmedKey = key.trim().replace(/^['"`]|['"`]$/g, '');
+    if (derivedNames.includes(trimmedKey)) {
+      throw new RoseError(
+        'E-STATE',
+        `${filePath}: $setState('${trimmedKey}', ...) in a template handler - a $derived value is read-only`,
+        { hint: `make ${trimmedKey} a $state, or derive a different name from it` },
+      );
+    }
+    const setter = setterNames.get(trimmedKey) || `set${capitalize(trimmedKey)}`;
+    return `${setter}(${val})`;
+  });
   // A $derived is read-only in the template too: `on:click={() => total = 2}` is the
   // same write as the script form checked above, and it used to slip through because
   // only the script text was scanned. Only the {expression} spans are code - a
