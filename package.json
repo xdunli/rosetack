@@ -30,7 +30,7 @@
     "test:env": "tsx tests/test-env.ts",
     "test:export-runs": "tsx tests/test-export-runs.ts",
     "test:query-isolation": "tsx tests/test-query-isolation.ts",
-    "test:roseui": "tsx tests/test-roseui.ts",
+    "test:roseui": "tsx tests/test-roseui.ts && tsx tests/test-roseui-consistency.ts",
     "test:roseui:runtime": "node tests/test-roseui-runtime.mjs",
     "test:pqc": "tsx tests/test-pqc.ts",
     "roseui": "tsx src/cli/index.ts ui",

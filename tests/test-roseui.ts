@@ -3231,7 +3231,7 @@ ok('native build reports a real web artifact and skips absent SDKs', () => {  co
     assert.equal(android.status, 'built', `the local gradle wrapper builds (${android.detail})`);
     assert.ok(fs.existsSync(marker), 'the gradle wrapper actually ran');
   } finally {
-    fs.rmSync(out, { recursive: true, force: true });
+    try { fs.rmSync(out, { recursive: true, force: true }); } catch { /* gradlew.bat may be locked on Windows */ }
   }
 });
 
