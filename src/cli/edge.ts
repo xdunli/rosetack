@@ -2,7 +2,7 @@
 // rosetack Edge adapter - Web-standard fetch handler.
 import { pathToFileURL } from 'url';
 import { join } from 'path';
-import { buildShell, shellOpen, clientScriptTag, securityHeaders, mintNonce, getClientSource, setBundleMode } from './shell.js';
+import { buildShell, shellOpen, clientScriptTag, securityHeaders, mintNonce, getClientSource, setBundleMode, streamErrorDocument } from './shell.js';
 import { hotVaryValues } from './hot-vary.js';
 import { checkLimit, clientIp } from './limit.js';
 
@@ -330,33 +330,42 @@ export async function createEdgeHandler(
           // reported in-band: renderPageStream returns >= 500 there and has written the error notice itself.
           let wrote = false;
           const enqueue = (chunk: string) => {
-            wrote = true;
             controller.enqueue(encoder.encode(chunk));
+            // Only a successful enqueue means bytes are out: a client that disconnected makes this throw,
+            // and the catch below must not think the stream is still writable.
+            wrote = true;
           };
           const errorMark = '<script>document.documentElement.dataset.renderError=\'1\';</script>';
           let status = 200;
           let threw = false;
           try {
-            status = await mod.renderPageStream(
-              pathname,
-              enqueue,
-              shellOpen(styles, doc.lang, doc.dir, !mod.shellOff?.(pathname)),
-              clientScriptTag(clientFor(pathname), nonce)
-            );
+            try {
+              status = await mod.renderPageStream(
+                pathname,
+                enqueue,
+                shellOpen(styles, doc.lang, doc.dir, !mod.shellOff?.(pathname)),
+                clientScriptTag(clientFor(pathname), nonce)
+              );
+            } catch (err) {
+              // An unexpected throw (not the reported failure): mark it in the stream ourselves.
+              console.error(`rosetack(edge): streaming render failed for ${pathname}`, err);
+              threw = true;
+              enqueue(errorMark);
+            }
+            if (!threw && status >= 500) {
+              console.error(`rosetack(edge): streaming render returned ${status} for ${pathname} (the Response status is already sent)`);
+              // A fast failure holds the shell back (so the Node server can still send a real 500) - but this
+              // Response's status is fixed already, and an empty 200 body would say nothing. Fill the stream
+              // with a complete minimal error page instead. A late failure already wrote its own notice.
+              if (!wrote) enqueue(streamErrorDocument(doc.lang, doc.dir));
+            }
+            // Close exactly once, and only after everything above settled.
+            controller.close();
           } catch (err) {
-            // An unexpected throw (not the reported failure): mark it in the stream ourselves.
-            console.error(`rosetack(edge): streaming render failed for ${pathname}`, err);
-            threw = true;
-            enqueue(errorMark);
+            // The controller is unwritable (client gone) or a render throw escaped: error the stream once.
+            console.error(`rosetack(edge): stream for ${pathname} aborted`, err);
+            try { controller.error(err); } catch { /* already closed or errored */ }
           }
-          if (!threw && status >= 500) {
-            console.error(`rosetack(edge): streaming render returned ${status} for ${pathname} (the Response status is already sent)`);
-            // A fast failure holds the shell back (so the Node server can still send a real 500) - but this
-            // Response's status is fixed already, and an empty 200 body would say nothing. Fill the stream
-            // with a minimal error page instead. A late failure already wrote its own notice.
-            if (!wrote) enqueue('<!DOCTYPE html><html><body><h1>500</h1><p>Something went wrong rendering this page.</p>' + errorMark + '</body></html>');
-          }
-          controller.close();
         }
       });
       return new Response(stream, { status: head.status, headers: head.headers });

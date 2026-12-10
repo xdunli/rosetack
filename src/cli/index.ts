@@ -13,7 +13,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { Worker } from 'worker_threads';
 import { assertEmittedJsParseable, buildProject, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, type RouteInfo } from '../compiler/index.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
-import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp } from './shell.js';
+import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
 import { generatePWA, injectPwaHead, type PwaOptions } from '../pwa.js';
 import { beginStageBatch, endStageBatch } from '../export/desktop-shell.js';
 import { AI_PROMPT } from './prompt.js';
@@ -1834,16 +1834,19 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           done = () => res.end();
         }
         const doc = ssrModule.docAttrs(safe2);
-        const streamStatus = await ssrModule.renderPageStream(safe2, write, shellOpen(getStyles(), doc.lang, doc.dir, !ssrModule.shellOff(safe2)), clientScriptTag(getClientSource(ssrModule.sliceKeyFor?.(safe2) ?? null), nonce));
+        let streamError: unknown;
+        const streamStatus = await ssrModule.renderPageStream(safe2, write, shellOpen(getStyles(), doc.lang, doc.dir, !ssrModule.shellOff(safe2)), clientScriptTag(getClientSource(ssrModule.sliceKeyFor?.(safe2) ?? null), nonce), (err: unknown) => { streamError = err; });
         if (streamStatus >= 500) {
           if (res.headersSent) {
             // The shell (or a chunk of it) is already on the wire: the status line is gone, and the
             // stream itself carries the in-band error notice. Nothing left to do but log.
             console.error(`rosetack: streaming render failed for ${safe2} (status ${streamStatus}, response already started)`);
           } else {
-            // Nothing was written yet - the stream held its shell - so this is still a real 500.
+            // Nothing was written yet - the stream held its shell - so this is still a real 500. Answer
+            // with the same complete error document the edge adapter fills its stream with.
+            console.error(`rosetack: streaming render failed for ${safe2} (status ${streamStatus})`);
             res.statusCode = 500;
-            write('<h1>500</h1><p>Something went wrong rendering this page.</p>');
+            write(streamErrorDocument(doc.lang, doc.dir, devErrorDetail(streamError, safe2)));
           }
         }
         done();
@@ -1863,22 +1866,23 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
       }
       res.statusCode = 500;
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      const devErr = err as { file?: string; line?: number | string; hint?: string };
-      let devDetail = '';
-      if (process.env.rosetack_DEV === '1' && err) {
-        const stack = err instanceof Error ? (err.stack || '').split('\n').slice(1, 7).join('\n') : '';
-        devDetail =
-          '<div style="margin:24px auto;max-width:860px;font:13px/1.6 ui-monospace,monospace;background:#1b1b1f;color:#e6e6ea;border:1px solid #3a3a42;border-radius:10px;padding:20px 24px;text-align:left;white-space:pre-wrap;word-break:break-word">' +
-          '<div style="font:600 15px/1.4 system-ui,sans-serif;color:#ff8b8b">Render failed: ' + escapeHtml(req.url || '') + '</div>' +
-          '<div style="margin:10px 0 0;color:#ffd479">' + escapeHtml(err instanceof Error ? err.message : err) + '</div>' +
-          (devErr.file ? '<div style="margin:6px 0 0;color:#9ad1ff">' + escapeHtml(devErr.file) + (devErr.line != null ? ':' + devErr.line : '') + '</div>' : '') +
-          (devErr.hint ? '<div style="margin:10px 0 0;color:#9fe8b0">Fix: ' + escapeHtml(devErr.hint) + '</div>' : '') +
-          (stack ? '<pre style="margin:12px 0 0;color:#8f8f9a">' + escapeHtml(stack) + '</pre>' : '') +
-          '</div>';
-      }
-      res.end('<h1>500</h1><p>Something went wrong rendering this page.</p>' + devDetail);
+      res.end('<h1>500</h1><p>Something went wrong rendering this page.</p>' + devErrorDetail(err, req.url || ''));
     });
   };
+}
+
+/** The dev-mode error overlay for a 500 body (empty outside dev). */
+function devErrorDetail(err: unknown, pathname: string): string {
+  if (process.env.rosetack_DEV !== '1' || !err) return '';
+  const devErr = err as { file?: string; line?: number | string; hint?: string };
+  const stack = err instanceof Error ? (err.stack || '').split('\n').slice(1, 7).join('\n') : '';
+  return '<div style="margin:24px auto;max-width:860px;font:13px/1.6 ui-monospace,monospace;background:#1b1b1f;color:#e6e6ea;border:1px solid #3a3a42;border-radius:10px;padding:20px 24px;text-align:left;white-space:pre-wrap;word-break:break-word">' +
+    '<div style="font:600 15px/1.4 system-ui,sans-serif;color:#ff8b8b">Render failed: ' + escapeHtml(pathname) + '</div>' +
+    '<div style="margin:10px 0 0;color:#ffd479">' + escapeHtml(err instanceof Error ? err.message : err) + '</div>' +
+    (devErr.file ? '<div style="margin:6px 0 0;color:#9ad1ff">' + escapeHtml(devErr.file) + (devErr.line != null ? ':' + devErr.line : '') + '</div>' : '') +
+    (devErr.hint ? '<div style="margin:10px 0 0;color:#9fe8b0">Fix: ' + escapeHtml(devErr.hint) + '</div>' : '') +
+    (stack ? '<pre style="margin:12px 0 0;color:#8f8f9a">' + escapeHtml(stack) + '</pre>' : '') +
+    '</div>';
 }
 
 /** HTML-escape for the dev error overlay (F10). */

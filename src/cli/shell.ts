@@ -690,6 +690,28 @@ export function shellOpen(styles: string = getStyles(), lang = 'en', dir = '', s
 <body>${appOpen}`;
 }
 
+/**
+ * The complete minimal error document for a streaming response whose status
+ * line is already gone: a full document (so the error page is not a bare
+ * fragment), the renderError mark the client boot checks, and an optional dev
+ * overlay.
+ */
+export function streamErrorDocument(lang = 'en', dir = '', detail = ''): string {
+  return `<!DOCTYPE html>
+<html lang="${lang}"${dir ? ` dir="${dir}"` : ''}>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>500 - RoseTack</title>
+</head>
+<body>
+  <h1>500</h1>
+  <p>Something went wrong rendering this page.</p>${detail}
+  <script>document.documentElement.dataset.renderError='1';</script>
+</body>
+</html>`;
+}
+
 /** Build the document from an explicit client source (edge runtimes have no fs). */
 export function buildShell(ssrHtml: string, stateJson: string, client: string | null, head: string[] = [], styles: string = getStyles(), js = true, lang = 'en', dir = '', nonce = '', shell = true, viewport = ''): string {
   const mergedHead = mergeHeadBlocks(head);

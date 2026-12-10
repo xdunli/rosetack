@@ -1380,6 +1380,12 @@ export interface rosetackConfig {
    * page the way the design intends.
    */
   viewport?: string;
+  /**
+   * Streaming SSR tuning. `shellDelayMs` is how long the server may hold the
+   * shell back so a fast render failure can still answer a real 500 status;
+   * the default is 60ms, and 0 streams the shell immediately.
+   */
+  stream?: { shellDelayMs?: number };
 }
 
 /**
@@ -1406,6 +1412,7 @@ export async function loadConfig(root: string): Promise<rosetackConfig> {
     brotli: (mod.brotli as BrotliConfig | undefined) ?? undefined,
     csp: (mod.csp as CspConfig | undefined) ?? undefined,
     watch: (mod.watch as string[] | undefined) ?? undefined,
+    stream: (mod.stream as { shellDelayMs?: number } | undefined) ?? undefined,
   };
 }
 
@@ -6155,6 +6162,9 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
     files.push(...kept);
   }
   const config = await loadConfig(root);
+  // The streaming shell hold: an app-level default, overridable per process at render time.
+  const configShellDelay = Number(config.stream?.shellDelayMs);
+  const streamShellDelayDefault = Number.isFinite(configShellDelay) && configShellDelay >= 0 ? configShellDelay : 60;
   __watchList = (config.watch ?? []).map((w) => path.isAbsolute(w) ? w : path.join(root, w));
   const plugins = config.plugins;
   const scopeKeys = files.map((f, i) => {
@@ -7740,15 +7750,24 @@ export default async function rosetackNodeEntry(req, res) {
 // === Streaming SSR === The static shell (doctype, <head>, body + container open) flushes BEFORE the - possibly slow - render completes: the first byte.
 // Trade-off: waiting the whole render before the shell would turn streaming into buffered rendering (no first byte until $data returns); writing the shell
 // up front would commit a 200 before a fast-failing render can report 500. So the shell is held for at most this long: a render that finishes (or fails)
-// inside the window decides the status first, a slower one flushes the shell and gets its failure reported in-band.
-const STREAM_SHELL_DELAY_MS = 60;
-
-export async function renderPageStream(pathname, write, shellOpen, clientTag) {
-  // Isolated for the same reason as renderPage: a streaming render awaits inside route.render()
-  return isolateRender(() => renderPageStreamIsolated(pathname, write, shellOpen, clientTag));
+// inside the window decides the status first, a slower one flushes the shell and gets its failure reported in-band. An app tunes the window with
+// rosetack.config.js stream.shellDelayMs (the baked default), ROSETACK_STREAM_SHELL_DELAY_MS or globalThis.__rosetackStreamShellDelayMs at runtime;
+// 0 flushes the shell immediately - a render that fails synchronously still reports 500 first, because its rejection beats the 0ms timer.
+const STREAM_SHELL_DELAY_DEFAULT_MS = ${streamShellDelayDefault};
+function streamShellDelayMs() {
+  const globalOverride = typeof globalThis !== 'undefined' ? globalThis.__rosetackStreamShellDelayMs : undefined;
+  const envOverride = typeof process !== 'undefined' && process.env ? process.env.ROSETACK_STREAM_SHELL_DELAY_MS : undefined;
+  const raw = globalOverride != null ? globalOverride : envOverride;
+  const n = Number(raw);
+  return raw != null && raw !== '' && Number.isFinite(n) && n >= 0 ? n : STREAM_SHELL_DELAY_DEFAULT_MS;
 }
 
-async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag) {
+export async function renderPageStream(pathname, write, shellOpen, clientTag, onError) {
+  // Isolated for the same reason as renderPage: a streaming render awaits inside route.render()
+  return isolateRender(() => renderPageStreamIsolated(pathname, write, shellOpen, clientTag, onError));
+}
+
+async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag, onError) {
   clearRequestState();
   // Cold-start readiness gate (Oboext #8): same contract as renderPage —await the app's published DB-ready promise before streaming the shell.
   const appReady = globalThis.__rosetackAppReady;
@@ -7793,7 +7812,7 @@ async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag) {
       let holdTimer;
       const timedOut = await Promise.race([
         renderP.then(() => false, () => false),
-        new Promise((r) => { holdTimer = setTimeout(() => r(true), STREAM_SHELL_DELAY_MS); }),
+        new Promise((r) => { holdTimer = setTimeout(() => r(true), streamShellDelayMs()); }),
       ]);
       clearTimeout(holdTimer);
       if (timedOut) {
@@ -7807,15 +7826,18 @@ async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag) {
         console.error('rosetack: render failed for', pathname, err instanceof Error ? err.message : err);
         devDetail = detail(err);
         if (!shellWritten) {
-          // Nothing has been written: the caller can still answer a real 500.
+          // Nothing has been written: the caller can still answer a real 500 - hand it the error so
+          // its document can carry the dev detail.
+          if (onError) { try { onError(err); } catch { /* a reporting callback must not mask the failure */ } }
           return 500;
         }
-        // The shell is out (status already 200): render the error in-band - the error page plus
-        // a script that replaces the body and flags the failure on the document element.
+        // The shell is out (status already 200): render the error in-band. The error page and the
+        // dev detail stay in the document - a script that replaced the body would erase both (and
+        // move the closing tags out of body). The script only flags the failure; the bar shows it.
         const errHtml = errorPage ? finish(await errorPage([], '')) : '<h1>500</h1><p>Something went wrong rendering this page.</p>';
-        const notice = 'Render failed';
-        const script = '<script>document.body.innerHTML=' + JSON.stringify('<div style="margin:24px auto;max-width:860px;font:14px/1.6 system-ui,sans-serif;text-align:center"><h1>500</h1><p>' + notice + '</p></div>').replace(/</g, '\\\\u003c') + ';document.documentElement.dataset.renderError=\\'1\\';</script>';
-        write(errHtml + devDetail + script + '</div>\\n</body>\\n</html>');
+        const bar = '<div style="margin:0;padding:8px 14px;background:#7f1d1d;color:#fff;font:13px/1.5 system-ui,sans-serif">500 - Render failed</div>';
+        const script = '<script>document.documentElement.dataset.renderError=\\'1\\';</script>';
+        write(bar + errHtml + devDetail + script + '</div>\\n</body>\\n</html>');
         return 500;
       }
       if (!shellWritten) write(shellOpen);

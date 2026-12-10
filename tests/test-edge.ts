@@ -342,4 +342,58 @@ export const csp = { connectSrc: 'http: https://models.local', imgSrc: 'https://
   assert(baseCsp.includes("connect-src 'self'") && !baseCsp.includes('models.local'), 'a project without config csp keeps the baseline policy');
 }
 
+// --- B4: a stream whose controller is no longer writable must not enqueue again ---
+{
+  const fakeServer = (render: (write: (c: string) => void) => Promise<number>) => ({
+    renderPageStream: (_p: string, write: (c: string) => void) => render(write),
+    canStream: () => true,
+    isNoJs: () => false,
+    isBuffered: () => false,
+    shellOff: () => false,
+    isApi: () => false,
+    docAttrs: () => ({ lang: 'en', dir: '' }),
+    cspNonce: () => false,
+    headersFor: () => null,
+    hasRequestHooks: false,
+    hasResponseHooks: false,
+    middleware: null,
+    runMiddleware: async () => null,
+    runRequestHooks: async () => null,
+    runResponseHooks: async (_c: unknown, res: Response) => res,
+    setQuery: () => {},
+  });
+  const lateHandle = await createEdgeHandler('', {
+    server: fakeServer(async (write) => {
+      write('<!DOCTYPE html><html><body><div id="app">');
+      await new Promise((r) => setTimeout(r, 10));
+      throw new Error('fake late failure');
+    }) as any,
+    client: null, styles: '', broken: [], cspTail: '',
+  });
+  const lateRes = await lateHandle(new Request('http://localhost/fake-late'));
+  const lateBody = await lateRes.text();
+  assert(lateBody.includes("document.documentElement.dataset.renderError"), 'a thrown edge stream still flags the failure in-band');
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  const cancelHandle = await createEdgeHandler('', {
+    server: fakeServer(async (write) => {
+      write('<!DOCTYPE html><html><body><div id="app">');
+      await new Promise((r) => setTimeout(r, 20));
+      write('<p>after cancel</p>');
+      await new Promise((r) => setTimeout(r, 20));
+      throw new Error('fake late failure');
+    }) as any,
+    client: null, styles: '', broken: [], cspTail: '',
+  });
+  const cancelRes = await cancelHandle(new Request('http://localhost/fake-cancel'));
+  const cancelReader = cancelRes.body!.getReader();
+  await cancelReader.read();
+  await cancelReader.cancel();
+  await new Promise((r) => setTimeout(r, 150));
+  process.off('unhandledRejection', onUnhandled);
+  assert(unhandled.length === 0, `a disconnected edge stream reports no unhandled rejection (${unhandled.length})`);
+}
+
 console.log(`\nAll edge adapter checks passed - Web-standard handler, one request, zero hydration - ${checks} assertions.`);
