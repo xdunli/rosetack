@@ -6598,7 +6598,7 @@ if (typeof window !== 'undefined') {
   let mwGatedPrefixes: string[] = [];
   if (middlewareIdx >= 0) {
     const mwRaw = await fs.promises.readFile(files[middlewareIdx], 'utf8');
-    const script = /<script>([\s\S]*?)<\/script>/.exec(mwRaw)?.[1] ?? '';
+    const script = splitScriptBlocks(mwRaw).script;
     const masked = maskCommentsAndStrings(script);
     const at = masked.search(/\bexport\s+const\s+gated\s*=\s*\[/);
     if (at >= 0) {
@@ -6629,7 +6629,7 @@ if (typeof window !== 'undefined') {
   let appClientBlock = '';
   if (fs.existsSync(appRosePath)) {
     const appRaw = await fs.promises.readFile(appRosePath, 'utf8');
-    const script = /<script>([\s\S]*?)<\/script>/.exec(appRaw)?.[1] ?? '';
+    const script = splitScriptBlocks(appRaw).script;
     if (!script.trim()) {
       throw new RoseError('E-EXPORT', `${appRosePath}: an app.rose needs a <script> block with its lifecycle exports`, {
         file: appRosePath,

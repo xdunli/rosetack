@@ -2108,7 +2108,8 @@ function flip(): void { known = true; v = '84'; }
   const root = join(tmpdir(), 'rosetack-appfix');
   rmSync(root, { recursive: true, force: true });
   mkdirSync(join(root, 'src', 'pages'), { recursive: true });
-  writeFileSync(join(root, 'src', 'app.rose'), `<script>
+  // lang="ts" is page code too: the lifecycle exports must be found in a typed block.
+  writeFileSync(join(root, 'src', 'app.rose'), `<script lang="ts">
   export const globalData = { theme: 'dark', visits: 0 };
   export function onLaunch(opts: { path: string }) {
     window.__launched = opts.path;
@@ -2117,6 +2118,15 @@ function flip(): void { known = true; v = '84'; }
   export function onShow() { window.__shown = (window.__shown ?? 0) + 1; }
   export function onHide() { window.__hidden = true; }
   export function onError(err: Error) { window.__errMsg = err.message; }
+</script>
+`);
+  // Two typed blocks: the merged script keeps document order, so the wall
+  // declared in the second block is still the middleware's gated list.
+  writeFileSync(join(root, 'src', 'pages', '_middleware.rose'), `<script lang="ts">
+  export async function handle() {}
+</script>
+<script lang="ts">
+  export const gated = ['/typed-wall'];
 </script>
 `);
   writeFileSync(join(root, 'src', 'pages', 'index.rose'), `<script>
@@ -2162,6 +2172,24 @@ function flip(): void { known = true; v = '84'; }
   rejEvt.reason = new Error('boom-async');
   w.dispatchEvent(rejEvt);
   assert(w.__errMsg === 'boom-async', 'onError rides unhandledrejection too');
+  // The typed middleware script declares its wall: /typed-wall asks the gate,
+  // a route outside the list is the zero-request navigation again.
+  const realFetch = (globalThis as any).fetch;
+  const gateCalls: string[] = [];
+  (globalThis as any).fetch = async (url: string) => {
+    const u = String(url);
+    if (u.startsWith('/__rosetack/gate')) {
+      gateCalls.push(u);
+      return { ok: true, status: 204, json: async () => { throw new Error('no body'); } };
+    }
+    return realFetch(url);
+  };
+  await appClient.start(appEl, '/typed-wall', false);
+  assert(gateCalls.length === 1 && gateCalls[0]!.includes('path=%2Ftyped-wall'), 'a lang="ts" middleware script declares its gated wall');
+  gateCalls.length = 0;
+  await appClient.start(appEl, '/free', false);
+  assert(gateCalls.length === 0, 'a route outside the typed gated wall skips the gate');
+  (globalThis as any).fetch = realFetch;
   // The exported app.js bundle carries no TypeScript residue.
   const bundleSrc = (await import('fs')).readFileSync(join(out, 'client.js'), 'utf8');
   assert(!bundleSrc.includes(': { path: string }'), 'the embedded lifecycle carries no TypeScript annotations');
