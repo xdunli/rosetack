@@ -538,7 +538,7 @@ def __rose_re(pattern, value):
  *   3. A final bounded AST line-repair (max 60 rounds) fixes leftovers in the
  *      widget tree. Only then, if truly unrecoverable, emit a minimal page.
  */
-export function validatePythonModule(src: string, file: string, warnings: string[]): SafetyReport & { code: string } {
+export function validatePythonModule(src: string, file: string, warnings: string[], nativeBridge = false): SafetyReport & { code: string } {
   const report: SafetyReport = { file, ok: false, repaired: [], degraded: [] };
   const fixed = repairPythonSource(src);
   let code = fixed.code;
@@ -571,13 +571,20 @@ export function validatePythonModule(src: string, file: string, warnings: string
     // nested handler/helper: emit its signature then a valid body
     const ind = dm[1];
     out.push(line);
-    out.push(`${ind}    # rosetack: TS body not translatable; dispatch to the project's`);
-    out.push(`${ind}    # full-interaction native bridge (real /api/call, see native.py).`);
-    out.push(`${ind}    try:`);
-    out.push(`${ind}        import native as __rose_native`);
-    out.push(`${ind}        return __rose_native.stub_bridge('${dm[2]}')`);
-    out.push(`${ind}    except Exception:`);
-    out.push(`${ind}        return 0`);
+    if (nativeBridge) {
+      out.push(`${ind}    # rosetack: TS body not translatable; dispatch to the project's`);
+      out.push(`${ind}    # full-interaction native bridge (real /api/call, see native.py).`);
+      out.push(`${ind}    try:`);
+      out.push(`${ind}        import native as __rose_native`);
+      out.push(`${ind}        return __rose_native.stub_bridge('${dm[2]}')`);
+      out.push(`${ind}    except Exception:`);
+      out.push(`${ind}        return None`);
+    } else {
+      out.push(`${ind}    # rosetack: TS body not translatable; return a safe empty value.`);
+      out.push(`${ind}    # A project that needs this helper's real behavior can move it`);
+      out.push(`${ind}    # into src/python-native.py (mounted as native.py) and re-export.`);
+      out.push(`${ind}    return None`);
+    }
     neutralized++;
     report.degraded.push(dm[2]);
     // skip its original body (everything more indented than the def)

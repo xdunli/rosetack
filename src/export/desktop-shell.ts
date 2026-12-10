@@ -63,6 +63,12 @@ export async function stageBuiltSite(
   try {
     if (!inBatch) await buildProject(projectRoot, staging!, { quiet: true });
     await copyTree(staging!, dest);
+    // A static server mounts public/ beside dist/, so the build may leave
+    // /rose.png and /logo.svg out of dist/. A bundled WebView has no such
+    // mount: copy the public tree into the site root, keeping a generated
+    // index.html authoritative.
+    const publicRoot = path.join(projectRoot, 'public');
+    if (fs.existsSync(publicRoot)) await copyPublicTree(publicRoot, dest);
     // Cold-start instrumentation: every staged site gets the first-frame collector, and the
     // export report carries the baseline budget.
     await injectPerfBridge(dest);
@@ -107,6 +113,18 @@ async function copyTree(from: string, to: string): Promise<void> {
     const src = path.join(from, entry.name);
     const dest = path.join(to, entry.name);
     if (entry.isDirectory()) await copyTree(src, dest);
+    else await fs.promises.copyFile(src, dest);
+  }
+}
+
+async function copyPublicTree(from: string, to: string, root = true): Promise<void> {
+  await fs.promises.mkdir(to, { recursive: true });
+  for (const entry of await fs.promises.readdir(from, { withFileTypes: true })) {
+    if (entry.name === '.DS_Store') continue;
+    if (root && entry.name === 'index.html') continue;
+    const src = path.join(from, entry.name);
+    const dest = path.join(to, entry.name);
+    if (entry.isDirectory()) await copyPublicTree(src, dest, false);
     else await fs.promises.copyFile(src, dest);
   }
 }

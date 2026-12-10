@@ -29,6 +29,7 @@ import { extractAppLifecycle } from './miniprogram.js';
 import { keepOnlyExcept, SIGNING_KEEP } from './fs-util.js';
 import { SHELL_STYLES } from '../cli/shell.js';
 import { appIdentity, gradleString, nativeBuildNumber, xmlEscape } from './app-identity.js';
+import { stageBuiltSite, bakeShellDocuments, writeShellBridge } from './desktop-shell.js';
 import { appIcon } from './app-icon.js';
 import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { parseRose, collectSlots, splitSlotChildren, slotFallback, substituteSlotProps, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteParams, substituteIdents, propChangeHandler, callSiteBinds, inputBoundProps, type Node as IrNode, type SlotUsage } from './ir.js';
@@ -61,6 +62,13 @@ export interface EmitAndroidOptions {
   warnings: string[];
   /** The site's own stylesheet - its theme, tokens and chrome - merged under each page's own <style>. */
   globalCss?: string;
+  /**
+   * Ship the built web site in `assets/web` and open it in a WebView instead of
+   * the Compose screens: the hybrid mode for DOM/CSS-heavy surfaces the native
+   * widget mapping can only approximate. The native project scaffold (icons,
+   * manifest, signing, permissions) stays the same.
+   */
+  webview?: boolean;
 }
 
 const PKG = 'dev.rosetack.app';
@@ -252,6 +260,25 @@ export async function emitAndroid(opts: EmitAndroidOptions): Promise<{ pages: st
   await fs.promises.mkdir(path.join(out, 'app', 'src', 'main', 'res', 'values'), { recursive: true });
   const drawable = path.join(out, 'app', 'src', 'main', 'res', 'drawable');
   await fs.promises.mkdir(drawable, { recursive: true });
+  let webviewRoot: string | null = null;
+  if (opts.webview) {
+    // The hybrid mode: the exact built site, not a native re-drawing of it.
+    // WebViewAssetLoader serves assets over an https origin (not file://), so
+    // the SPA router, history.pushState and the bundle's relative URLs all keep
+    // working; a file:// page would throw on the first navigation.
+    const webRoot = path.join(out, 'app', 'src', 'main', 'assets', 'web');
+    await stageBuiltSite(opts.projectRoot, webRoot, 'android-web', warnings);
+    webviewRoot = webRoot;
+    // buildProject writes bundles, not documents: bake every route the server
+    // bundle can render so the WebView opens a real index.html, exactly the
+    // desktop-shell baking. The Node half and build metadata then come out of
+    // the APK - a device runs the client bundle, never prod.mjs.
+    await bakeShellDocuments(await scanRoseFiles(opts.projectRoot), webRoot, 'android-web', warnings);
+    for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
+      await fs.promises.rm(path.join(webRoot, name), { force: true });
+    }
+    warnings.push('android: --webview ships the built site in app/src/main/assets/web - WebHome hosts it at the asset origin, so the UI is the web output pixel for pixel');
+  }
 
   const media = await copyMedia(root, drawable, pages.map((p) => p.nodes), warnings);
   androidMedia = media;
@@ -307,6 +334,18 @@ export async function emitAndroid(opts: EmitAndroidOptions): Promise<{ pages: st
   // useNative(...): the capabilities this project's pages asked for. Empty when
   // none did, so a plain app keeps a kit with no native block at all.
   const native = nativeUsage([...pages.map((p) => p.script), ...components.map((c) => c.script)]);
+  if (webviewRoot) {
+    // The hybrid build still needs the two things a browser page cannot know:
+    // where the Rose server lives (fetch/actions get absolute URLs) and what
+    // useNative() may answer. The shell bridge is the same one the desktop and
+    // store WebView shells use.
+    await writeShellBridge(webviewRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: versionCode,
+    });
+  }
 
   await fs.promises.writeFile(path.join(javaRoot, 'kit', 'RoseKit.kt'), renderKit(opts.apiBase ?? '', content, native, pages.map((p) => p.route), appKotlin.global, native.includes('scan-code'), baked, components.some((c) => componentHasOwnState(c.script))), 'utf8');
   // The style table for the dynamic half: a class bound to state has to be resolved while
@@ -319,7 +358,8 @@ export async function emitAndroid(opts: EmitAndroidOptions): Promise<{ pages: st
     await fs.promises.writeFile(path.join(javaRoot, 'pages', page.cls + 'Page.kt'), renderPage(page, components, styles, media, fontMap, warnings, content, globalCss), 'utf8');
   }
   await fs.promises.writeFile(path.join(javaRoot, 'RoseApp.kt'), renderApp(pages, native.includes('scan-code')), 'utf8');
-  await fs.promises.writeFile(path.join(javaRoot, 'MainActivity.kt'), renderActivity(appKotlin, native.some((n) => CONTEXT_CAPS.includes(n)), app.keepScreenOn ?? false, app.noScreenshots ?? false, app.privateMode ?? false), 'utf8');
+  if (opts.webview) await fs.promises.writeFile(path.join(javaRoot, 'WebHome.kt'), renderWebHome(/^http:\/\//i.test(opts.apiBase ?? '')), 'utf8');
+  await fs.promises.writeFile(path.join(javaRoot, 'MainActivity.kt'), renderActivity(appKotlin, native.some((n) => CONTEXT_CAPS.includes(n)), app.keepScreenOn ?? false, app.noScreenshots ?? false, app.privateMode ?? false, opts.webview === true), 'utf8');
   // File downloads: the kit-level entry every page calls;
   // MainActivity.roseDownload queues it through the system DownloadManager.
   await fs.promises.writeFile(path.join(javaRoot, 'kit', 'Download.kt'), `package ${PKG}.kit
@@ -457,7 +497,10 @@ dependencies {
     // carries a handful. R8 keeps the used ones only.
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-${native.includes('scan-code') ? ` // The scan-code await bridge: CameraX for the viewfinder,
+${opts.webview ? `    // WebViewAssetLoader: serve the bundled site from an https origin so the
+    // SPA router and history.pushState work (a file:// page cannot navigate).
+    implementation("androidx.webkit:webkit:1.12.1")
+` : ''}${native.includes('scan-code') ? ` // The scan-code await bridge: CameraX for the viewfinder,
     // ML Kit for the decoding.
     implementation("androidx.camera:camera-camera2:1.3.4")
     implementation("androidx.camera:camera-lifecycle:1.3.4")
@@ -672,7 +715,10 @@ ${domains}
     </style>
 </resources>
 `, 'utf8');
-  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, app.scheme), 'utf8');
+  if (!opts.webview && warnings.some((w) => w.startsWith('android: these declarations have no Compose equivalent'))) {
+    warnings.push('android: the web build is the pixel-faithful route for this project - `rosetack export android --webview` keeps the DOM/CSS output verbatim');
+  }
+  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, app.scheme, opts.webview === true), 'utf8');
   await writeDeployScaffold('android', out, warnings);
 
   // BUG 81: the badging self-check. The store reads the package name and the version off
@@ -3002,7 +3048,7 @@ private fun roseHtmlOf(html: String): AnnotatedString = buildAnnotatedString {
 `;
 }
 
-function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[], scheme: string): string {
+function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[], scheme: string, webview = false): string {
   return `# rosetack -> Android (Kotlin + Jetpack Compose)
 
 Generated by \`rosetack export android\` from the project's \`.rose\` pages.
@@ -3016,11 +3062,213 @@ Generated by \`rosetack export android\` from the project's \`.rose\` pages.
 ${scheme ? `- Deep links: the manifest registers the \`${scheme}://\` scheme (from
   \`rosetack.app.json\` "scheme"), and a link like \`${scheme}://blog/7\` opens the
   app on /blog/7.
+` : ''}${webview ? `- Hybrid fidelity: \`--webview\` shipped the built site in \`app/src/main/assets/web\`
+  and \`WebHome\` opens it through WebViewAssetLoader. The UI is the web output
+  pixel for pixel (the Compose pages stay in the tree but the activity starts on
+  the web home). The asset origin is https://appassets.androidplatform.net, so
+  the SPA router and history.pushState keep working.
 ` : ''}
 State fields become \`by remember { mutableStateOf(...) }\`, a handler is a lambda
 that writes them (Compose recomposes), \`\$data\` loads through the data channel and
 a server action POSTs the framework's own protocol.
 ${renderWarningSection(warnings)}`;
+}
+
+function renderWebHome(allowInsecureApi = false): string {
+  return `package ${PKG}
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.webkit.MimeTypeMap
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewClientCompat
+
+/**
+ * Serves assets/web as the origin root, not /assets/web/.
+ *
+ * Loading /assets/web/index.html would make the first pathname that nested
+ * path; rosetack's documents and relative links assume "/". This handler maps
+ * "/" to web/index.html, "/about" to web/about/index.html (a baked route), and
+ * an unknown directory path back to the home document, while a missing file
+ * with an extension returns null (a 404, never HTML dressed as JavaScript).
+ */
+private class SiteHandler(private val context: Context) : WebViewAssetLoader.PathHandler {
+    override fun handle(path: String): WebResourceResponse? {
+        val clean = path.trimStart('/').substringBefore('?').substringBefore('#').trimEnd('/')
+        if (clean.split('/').any { it == ".." }) return null
+        val candidates = when {
+            clean.isEmpty() -> listOf("index.html")
+            clean.substringAfterLast('/').contains('.') -> listOf(clean)
+            else -> listOf("$clean/index.html", "index.html")
+        }
+        for (candidate in candidates) {
+            try {
+                val stream = context.assets.open("web/$candidate")
+                val mime = mimeOf(candidate)
+                return WebResourceResponse(mime, if (isText(mime)) "UTF-8" else null, stream)
+            } catch (_: Exception) {
+                // try the next spelling
+            }
+        }
+        return null
+    }
+
+    private fun mimeOf(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: when (ext) {
+            "js", "mjs" -> "application/javascript"
+            "json", "map" -> "application/json"
+            "webmanifest" -> "application/manifest+json"
+            "wasm" -> "application/wasm"
+            "svg" -> "image/svg+xml"
+            "woff2" -> "font/woff2"
+            "woff" -> "font/woff"
+            "ttf" -> "font/ttf"
+            else -> "application/octet-stream"
+        }
+    }
+
+    private fun isText(mime: String): Boolean =
+        mime.startsWith("text/") ||
+            mime == "application/javascript" ||
+            mime == "application/json" ||
+            mime == "image/svg+xml" ||
+            mime == "application/manifest+json"
+}
+
+/**
+ * The hybrid home: the exported web build, served from the app's own assets.
+ *
+ * WebViewAssetLoader gives it https://appassets.androidplatform.net instead of
+ * file://, which is what keeps the SPA router, history.pushState and relative
+ * URLs working. Everything visual is the web output; the native scaffold still
+ * owns the icon, manifest, permissions and signing.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun WebHome(initialRoute: String = "/") {
+    val context = LocalContext.current
+    val holder = remember { arrayOfNulls<WebView>(1) }
+    // <input type="file"> is a browser contract: the page asks, the system
+    // picker answers. A WebView without onShowFileChooser silently swallows
+    // the tap, so the hybrid build would look right and upload nothing.
+    var pendingFile by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        pendingFile?.onReceiveValue(if (uri != null) arrayOf(uri) else arrayOf())
+        pendingFile = null
+    }
+    // The system back belongs to the WebView while it has history; at the
+    // first document it closes the app, the same contract the native pages have.
+    BackHandler {
+        val view = holder[0]
+        if (view != null && view.canGoBack()) view.goBack()
+        else (context as? Activity)?.finish()
+    }
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { context ->
+            val loader = WebViewAssetLoader.Builder()
+                .addPathHandler("/", SiteHandler(context))
+                .build()
+            WebView(context).apply {
+                holder[0] = this
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                // The bundle only needs its own assets. File access would
+                // widen what a compromised page could read; content access
+                // stays on because the document picker hands back content://
+                // URIs that the page's File objects read through.
+                settings.allowFileAccess = false
+                settings.allowContentAccess = true
+                if (${allowInsecureApi}) {
+                    // The asset origin is https. A development API on http
+                    // would otherwise be blocked as mixed content before the
+                    // bridge ever runs; only the export that named http gets
+                    // this relaxation.
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                }
+                var appliedInitial = false
+                webViewClient = object : WebViewClientCompat() {
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
+                        loader.shouldInterceptRequest(request.url)
+
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                        val url = request.url
+                        if (url.host == "appassets.androidplatform.net") return false
+                        return try {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, url))
+                            true
+                        } catch (e: Exception) {
+                            false
+                        }
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String) {
+                        super.onPageFinished(view, url)
+                        // A deep link (acme://blog/7) starts the app at a route,
+                        // not at the home document: move the router there after
+                        // the first paint.
+                        if (!appliedInitial && initialRoute != "/" && initialRoute.isNotBlank()) {
+                            appliedInitial = true
+                            val route = org.json.JSONObject.quote(initialRoute)
+                            view.evaluateJavascript(
+                                "try { history.pushState(null, '', \$route); } catch (e) {} if (window.__rosetack && window.__rosetack.navigate) window.__rosetack.navigate(\$route);",
+                                null,
+                            )
+                        }
+                    }
+                }
+                webChromeClient = object : WebChromeClient() {
+                    override fun onShowFileChooser(
+                        view: WebView?,
+                        callback: ValueCallback<Array<Uri>>?,
+                        params: WebChromeClient.FileChooserParams?,
+                    ): Boolean {
+                        pendingFile?.onReceiveValue(arrayOf())
+                        pendingFile = callback
+                        // accept may be "image/*" or ".pdf"; the picker wants
+                        // a MIME type, so dotted extensions fall back to any.
+                        val types = params?.acceptTypes
+                            ?.filter { it.contains("/") }
+                            .orEmpty()
+                        filePicker.launch(if (types.isEmpty()) arrayOf("*/*") else types.toTypedArray())
+                        return true
+                    }
+                }
+                // A download link is a page contract too; queue it through the
+                // activity's DownloadManager helper instead of doing nothing.
+                setDownloadListener { url, _, contentDisposition, mimetype, _ ->
+                    val target = url ?: return@setDownloadListener
+                    val name = android.webkit.URLUtil.guessFileName(target, contentDisposition, mimetype)
+                    (context as? MainActivity)?.roseDownload(target, name)
+                }
+                loadUrl("https://appassets.androidplatform.net/")
+            }
+        },
+    )
+}
+`;
 }
 
 function renderActivity(
@@ -3029,6 +3277,7 @@ function renderActivity(
   keepScreenOn = false,
   noScreenshots = false,
   privateMode = false,
+  webview = false,
 ): string {
   const indent = (body: string | null, pad: string): string =>
     body ? body.split('\n').map((l) => pad + l).join('\n') : `${pad}// nothing declared`;
@@ -3042,6 +3291,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -3192,8 +3442,8 @@ ${appKotlin.global ? `        // App-level globalData (src/app.rose): one map, e
             MaterialTheme {
                 // targetSdk 35: the system draws edge-to-edge, so the app must
                 // keep its own content out of the status and navigation bars.
-                Surface(modifier = Modifier.safeDrawingPadding()) {
-                    RoseApp(initialRoute = deepLink)
+                Surface(modifier = Modifier.safeDrawingPadding().fillMaxSize()) {
+                    ${webview ? 'WebHome(initialRoute = deepLink)' : 'RoseApp(initialRoute = deepLink)'}
                 }
             }
         }

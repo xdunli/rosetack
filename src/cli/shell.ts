@@ -255,15 +255,19 @@ document.addEventListener('click', (e) => {
   if (u.pathname === location.pathname && u.search === location.search) {
     if (u.hash !== location.hash) {
       e.preventDefault();
-      history.pushState(null, '', u.pathname + u.search + u.hash);
+      try { history.pushState(null, '', u.pathname + u.search + u.hash); } catch (err) { location.hash = u.hash; }
       __applyHash();
     }
     return;
   }
   e.preventDefault();
   __saveScroll();
-  history.pushState(null, '', a.getAttribute('href'));
-  __navigate(window.location.pathname);
+  // A file:// WebView (the native hybrid shells) throws on pushState: the
+  // history API has no path to push there. Keep the navigation itself - paint
+  // the target route in place and leave the document URL alone.
+  const target = u.pathname + u.search;
+  try { history.pushState(null, '', a.getAttribute('href')); } catch (err) { /* file:// */ }
+  __navigate(target);
 });
 // Prefetch the target route's full render (including $data) on hover, keyboard
 // focus, or touch - the click that follows paints from cache: no await, no
@@ -333,7 +337,7 @@ document.addEventListener('submit', (e) => {
 // the state the developer had, and the devtools extension (devtools/) reads the
 // same seam - the signal graph, the routes this bundle can navigate to, and the
 // prefetch cache, which is the whole observable state of a running page.
-window.__rosetack = { state: serializeState, prefetch: prefetchStats, routes: () => routePatterns };
+window.__rosetack = { state: serializeState, prefetch: prefetchStats, routes: () => routePatterns, navigate: (path) => __navigate(path) };
 // initial=true: DOM is SSR output, resume state + wire markers (zero hydration).
 // If the document was rendered for a DIFFERENT route (a static-file server's
 // SPA fallback serves index.html for unknown paths), adopt nothing - let the

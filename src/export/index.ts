@@ -781,14 +781,14 @@ async function exportInner(target: TargetName, projectRoot: string, opts: Export
     return { target, outDir: dir, pages: result.pages, components: result.components, warnings };
   }
   if (target === 'xcode') {
-    const result = await emitSwift({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, warnings });
+    const result = await emitSwift({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, warnings, webview: opts.webview === true });
     const dir = path.join(outRoot, 'xcode');
     const size = await treeSize(dir);
     await fs.promises.writeFile(path.join(dir, 'rosetack-export.json'), JSON.stringify({ framework: 'rosetack', target, generatedBy: 'rosetack export', pages: result.pages, components: result.components, apiBase: opts.apiBase ?? '', warnings: warnings.length, bytes: size.bytes, files: size.files }, null, 2) + '\n', 'utf8');
     return { target, outDir: dir, pages: result.pages, components: result.components, warnings };
   }
   if (target === 'android') {
-    const result = await emitAndroid({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, warnings });
+    const result = await emitAndroid({ projectRoot, outDir: outRoot, apiBase: opts.apiBase, globalCss, warnings, webview: opts.webview === true });
     const dir = path.join(outRoot, 'android');
     const size = await treeSize(dir);
     await fs.promises.writeFile(path.join(dir, 'rosetack-export.json'), JSON.stringify({ framework: 'rosetack', target, generatedBy: 'rosetack export', pages: result.pages, components: result.components, apiBase: opts.apiBase ?? '', warnings: warnings.length, bytes: size.bytes, files: size.files }, null, 2) + '\n', 'utf8');

@@ -190,19 +190,20 @@ export async function emitPython(opts: EmitPythonOptions): Promise<{ pages: stri
   await fs.promises.writeFile(path.join(out, 'styles.py'), renderStyles(styles), 'utf8');
   await fs.promises.writeFile(path.join(out, 'rosetack.py'), renderKit(opts.apiBase ?? '', content, native, bakeRouteStates(root), asyncKit, { id: app.id, version: app.version, build: String(appBuildNumber(app.version)) }), 'utf8');
   await fs.promises.writeFile(path.join(out, 'pages', '__init__.py'), '', 'utf8');
+  // Optional full-fidelity native layer: a project may ship `src/python-native.py`
+  // implementing `build(app, st, parent)`. The safety net keeps the bridge only
+  // when that module will actually exist beside the page.
+  const nativeSrc = path.join(root, 'src', 'python-native.py');
+  const hasNative = fs.existsSync(nativeSrc);
   for (const page of pages) {
     const generated = renderPage(page, components, warnings, content, compCss, globalCss, hoverStyles);
     // The syntax safety net: a real app's handlers may contain shapes the line translator
     // cannot spell.
     const checked = process.env.rosetack_PY_SAFETY === 'off'
       ? ({ code: generated } as { code?: string })
-      : validatePythonModule(generated, `pages/${page.name}.py`, warnings) as ReturnType<typeof validatePythonModule> & { code?: string };
+      : validatePythonModule(generated, `pages/${page.name}.py`, warnings, hasNative) as ReturnType<typeof validatePythonModule> & { code?: string };
     await fs.promises.writeFile(path.join(out, 'pages', page.name + '.py'), checked.code ?? generated, 'utf8');
   }
-  // Optional full-fidelity native layer: a project may ship `src/python-native.py`
-  // implementing `build(app, st, parent)`.
-  const nativeSrc = path.join(root, 'src', 'python-native.py');
-  const hasNative = fs.existsSync(nativeSrc);
   if (hasNative) {
     await fs.promises.copyFile(nativeSrc, path.join(out, 'native.py'));
     warnings.push('python: src/python-native.py mounted as a full-interaction native panel');

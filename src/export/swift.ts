@@ -55,6 +55,7 @@ import {
   filterDowngradesFor,}  from './style-engine.js';
 import { appIdentity, nativeBuildNumber, xmlEscape, type AppIdentity } from './app-identity.js';
 import { appIcon } from './app-icon.js';
+import { bakeShellDocuments, stageBuiltSite, writeShellBridge } from './desktop-shell.js';
 
 export interface EmitSwiftOptions {
   projectRoot: string;
@@ -63,6 +64,12 @@ export interface EmitSwiftOptions {
   /** The site's own stylesheet - its theme and design tokens, joined under every page's own `<style>`. */
   globalCss?: string;
   warnings: string[];
+  /**
+   * Ship the built site in the app bundle and open it in a WKWebView instead of
+   * the SwiftUI screens: the hybrid mode for DOM/CSS-heavy pages the native
+   * view mapping can only approximate.
+   */
+  webview?: boolean;
 }
 
 const APP = 'rosetackApp';
@@ -214,6 +221,20 @@ export async function emitSwift(opts: EmitSwiftOptions): Promise<{ pages: string
   await fs.promises.mkdir(path.join(appDir, 'Kit'), { recursive: true });
   await fs.promises.mkdir(path.join(appDir, 'Resources'), { recursive: true });
   await fs.promises.mkdir(path.join(out, `${APP}.xcodeproj`), { recursive: true });
+  let webviewRoot: string | null = null;
+  if (opts.webview) {
+    // The hybrid mode: the exact built site, bundled as a blue folder. WKWebView
+    // opens its index.html; the SwiftUI screens stay in the tree but the app
+    // starts on the web surface.
+    const webRoot = path.join(appDir, 'Resources', 'web');
+    await stageBuiltSite(opts.projectRoot, webRoot, 'xcode-web', warnings);
+    await bakeShellDocuments(await scanRoseFiles(opts.projectRoot), webRoot, 'xcode-web', warnings);
+    for (const name of ['server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']) {
+      await fs.promises.rm(path.join(webRoot, name), { force: true });
+    }
+    webviewRoot = webRoot;
+    warnings.push('xcode: --webview ships the built site in rosetackApp/Resources/web - RoseWebView opens it in WKWebView, so the UI is the web output');
+  }
 
   // CF: the site's own theme sheet compiles UNSCOPED, the way SHELL_STYLES does
   const globalCss = sanitizeFor('xcode', opts.globalCss ?? '');
@@ -253,6 +274,18 @@ export async function emitSwift(opts: EmitSwiftOptions): Promise<{ pages: string
   // useNative(...): the capabilities this project's pages asked for. Empty when
   // none did, so a plain app keeps a kit with no native block at all.
   const native = nativeUsage([...pages.map((p) => p.script), ...components.map((c) => c.script)]);
+  if (webviewRoot) {
+    await writeShellBridge(webviewRoot, opts.apiBase ?? '', native, {
+      id: app.id,
+      name: app.name,
+      version: app.version,
+      build: nativeBuildNumber(app.version),
+    });
+    // file:// has no origin root: "/rose.png" would resolve to the filesystem
+    // root and miss the bundle. Rewrite only URLs whose file exists in the
+    // site, so route links and /api/ URLs keep their meaning.
+    await rebaseRootAssets(webviewRoot);
+  }
 
   await fs.promises.writeFile(path.join(appDir, 'Kit', 'RoseKit.swift'), renderKit(opts.apiBase ?? '', content, native, pages.map((p) => p.route), bakeRouteStates(root)), 'utf8');
   await fs.promises.writeFile(path.join(appDir, 'Kit', 'RoseTheme.swift'), renderTheme(styles, fontMap), 'utf8');
@@ -263,12 +296,16 @@ export async function emitSwift(opts: EmitSwiftOptions): Promise<{ pages: string
     await fs.promises.writeFile(path.join(appDir, 'Pages', page.view + '.swift'), renderPage(page, components, assets, vectors, warnings, content, fontMap, globalCss), 'utf8');
   }
   await fs.promises.writeFile(path.join(appDir, 'RoseRootView.swift'), renderRoot(pages), 'utf8');
-  await fs.promises.writeFile(path.join(appDir, 'rosetackApp.swift'), renderApp(appSwift, native.includes('scan-code') || native.includes('modal')), 'utf8');
+  if (opts.webview) await fs.promises.writeFile(path.join(appDir, 'RoseWebView.swift'), renderRoseWebView(), 'utf8');
+  await fs.promises.writeFile(path.join(appDir, 'rosetackApp.swift'), renderApp(appSwift, native.includes('scan-code') || native.includes('modal'), opts.webview === true), 'utf8');
   await fs.promises.writeFile(path.join(appDir, 'Info.plist'), renderInfoPlist(app, native, [...fontMap].map(([family, file]) => ({ family, file })), bodyBg), 'utf8');
 
   const swiftFiles = walk(appDir).filter((f) => f.endsWith('.swift'));
-  await fs.promises.writeFile(path.join(out, `${APP}.xcodeproj`, 'project.pbxproj'), renderProject(app, swiftFiles, appDir, opts.apiBase ?? ''), 'utf8');
-  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, app.scheme), 'utf8');
+  await fs.promises.writeFile(path.join(out, `${APP}.xcodeproj`, 'project.pbxproj'), renderProject(app, swiftFiles, appDir, opts.apiBase ?? '', opts.webview === true), 'utf8');
+  if (!opts.webview && warnings.some((w) => w.startsWith('xcode: these declarations have no SwiftUI equivalent'))) {
+    warnings.push('xcode: the web build is the pixel-faithful route for this project - `rosetack export xcode --webview` keeps the DOM/CSS output verbatim');
+  }
+  await fs.promises.writeFile(path.join(out, 'README.md'), renderReadme(opts.apiBase ?? '', pages.length, components.length, warnings, app.scheme, opts.webview === true), 'utf8');
   await writeDeployScaffold('xcode', out, warnings);
 
   return {
@@ -2077,7 +2114,7 @@ func roseArr(_ items: Any?...) -> [Any?] {
 `;
 }
 
-function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[], scheme: string): string {
+function renderReadme(apiBase: string, pageCount: number, compCount: number, warnings: string[], scheme: string, webview = false): string {
   return `# rosetack -> Xcode (SwiftUI)
 
 Generated by \`rosetack export xcode\` from the project's \`.rose\` pages.
@@ -2092,6 +2129,11 @@ Generated by \`rosetack export xcode\` from the project's \`.rose\` pages.
 ${scheme ? `- Deep links: Info.plist registers the \`${scheme}://\` scheme (from
   \`rosetack.app.json\` "scheme"), and a link like \`${scheme}://blog/7\` opens the
   app on /blog/7.
+` : ''}${webview ? `- Hybrid fidelity: \`--webview\` bundled the built site in
+  \`rosetackApp/Resources/web\` and the app starts on \`RoseWebView\` (WKWebView).
+  The UI is the web output; the SwiftUI pages stay in the target but are not the
+  first screen. Links paint in place because a file:// WebView cannot push a path
+  into history; the shell bridge rewrites API calls to \`--api\`.
 ` : ''}
 
 \`@State\` fields, one SwiftUI \`View\` per route, a deterministic \`project.pbxproj\`
@@ -2100,9 +2142,133 @@ channel and action protocol as the web build.
 ${renderWarningSection(warnings)}`;
 }
 
+function rebaseRootAssets(siteRoot: string): Promise<void> {
+  const files = new Set(walk(siteRoot).map((file) => path.relative(siteRoot, file).split(path.sep).join('/')));
+  const prefixFor = (rel: string): string => {
+    const depth = rel.split('/').length - 1;
+    return depth === 0 ? './' : '../'.repeat(depth);
+  };
+  const isFile = (url: string): boolean => {
+    const bare = url.split(/[?#]/)[0];
+    try {
+      return files.has(decodeURIComponent(bare));
+    } catch {
+      return files.has(bare);
+    }
+  };
+  const rewriteCss = (text: string, prefix: string): string =>
+    text.replace(/url\(\s*(['"]?)\/([^'")]+)\1\s*\)/gi, (match, quote: string, url: string) =>
+      isFile(url) ? `url(${quote}${prefix}${url}${quote})` : match);
+  const rewriteHtml = (text: string, prefix: string): string => {
+    const attrs = text.replace(
+      /(\b(?:src|href|poster|data)=["'])\/([^"']+)(["'])/gi,
+      (match, open: string, url: string, close: string) => (isFile(url) ? `${open}${prefix}${url}${close}` : match),
+    );
+    const srcset = attrs.replace(/(\bsrcset=["'])([^"']+)(["'])/gi, (match, open: string, list: string, close: string) => {
+      const next = list.replace(/(^|,\s*)\/([^\s,]+)/g, (entry, sep: string, url: string) =>
+        isFile(url) ? `${sep}${prefix}${url}` : entry);
+      return `${open}${next}${close}`;
+    });
+    return rewriteCss(srcset, prefix);
+  };
+  return (async () => {
+    for (const rel of files) {
+      if (!/\.(?:html?|css)$/i.test(rel)) continue;
+      const file = path.join(siteRoot, rel);
+      const source = await fs.promises.readFile(file, 'utf8');
+      const next = rel.toLowerCase().endsWith('.css')
+        ? rewriteCss(source, prefixFor(rel))
+        : rewriteHtml(source, prefixFor(rel));
+      if (next !== source) await fs.promises.writeFile(file, next, 'utf8');
+    }
+  })();
+}
+
+function renderRoseWebView(): string {
+  return `import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+import WebKit
+
+/**
+ * The hybrid home: the exported web build, bundled as Resources/web.
+ *
+ * WKWebView opens the folder's index.html with read access to the whole site,
+ * so relative assets and fonts load exactly as the browser loads them. The
+ * SwiftUI screens stay in the target but the app starts here - the same
+ * fidelity trade the Android exporter's --webview makes.
+ */
+struct RoseWebView: UIViewRepresentable {
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.uiDelegate = context.coordinator
+        view.allowsBackForwardNavigationGestures = true
+        guard let root = Bundle.main.resourceURL?.appendingPathComponent("web") else { return view }
+        view.loadFileURL(root.appendingPathComponent("index.html"), allowingReadAccessTo: root)
+        return view
+    }
+
+    func updateUIView(_ view: WKWebView, context: Context) {}
+
+    // <input type="file"> needs a UIDelegate: without it the tap does
+    // nothing, and a form-heavy page that looks perfect cannot upload.
+    final class Coordinator: NSObject, WKUIDelegate, UIDocumentPickerDelegate {
+        private var completion: (([URL]?) -> Void)?
+
+        func webView(
+            _ webView: WKWebView,
+            runOpenPanelWith parameters: WKOpenPanelParameters,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping ([URL]?) -> Void
+        ) {
+            completion = completionHandler
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+            picker.allowsMultipleSelection = parameters.allowsMultipleSelection
+            picker.delegate = self
+            guard let host = webView.window?.rootViewController else {
+                completionHandler(nil)
+                completion = nil
+                return
+            }
+            host.present(picker, animated: true)
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            completion?(urls)
+            completion = nil
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            completion?(nil)
+            completion = nil
+        }
+
+        // target="_blank" and window.open have no second web view here; send
+        // the request to the system instead of dropping the tap.
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                UIApplication.shared.open(url)
+            }
+            return nil
+        }
+    }
+}
+`;
+}
+
 function renderApp(
   appSwift: { launch: string | null; show: string | null; hide: string | null; global: string | null },
   scanState = false,
+  webview = false,
 ): string {
   const hasApp = Boolean(appSwift.launch || appSwift.show || appSwift.hide || appSwift.global) || scanState;
   const globalDecl = (appSwift.global || scanState)
@@ -2138,7 +2304,7 @@ ${appSwift.launch ? indentBlock(appSwift.launch, '        ') : '        // nothi
 
     var body: some Scene {
         WindowGroup {
-            RoseRootView()
+            ${webview ? 'RoseWebView()' : 'RoseRootView()'}
                 .onChange(of: scenePhase) { phase in
                     if phase == .active {
 ${appSwift.show ? indentBlock(appSwift.show, '                        ') : '                        // nothing declared'}
@@ -2153,7 +2319,7 @@ ${appSwift.hide ? indentBlock(appSwift.hide, '                        ') : '    
 struct rosetackApp: App {
     var body: some Scene {
         WindowGroup {
-            RoseRootView()
+            ${webview ? 'RoseWebView()' : 'RoseRootView()'}
         }
     }
 }`;
@@ -5427,7 +5593,7 @@ ${awaitRunners}${inlineDefs}${lifecycleDefs}${compFns ? '\n' + compFns : ''}
 }
 
 /** Minimal, deterministic Xcode project: every Swift file referenced, one app target. */
-function renderProject(app: AppIdentity, swiftFiles: string[], appDir: string, apiBase: string): string {
+function renderProject(app: AppIdentity, swiftFiles: string[], appDir: string, apiBase: string, webview = false): string {
   const rel = (f: string) => path.relative(path.dirname(path.dirname(appDir)), f).replace(/\\/g, '/');
   const files = swiftFiles.map((f) => ({ path: rel(f), name: path.basename(f) }));
   const groupId = (p: string) => pbxId('group:' + p);
@@ -5473,6 +5639,8 @@ function renderProject(app: AppIdentity, swiftFiles: string[], appDir: string, a
   const mainGroup = pbxId('group:root');
   const assetsRef = pbxId('resources:assets');
   const assetsBuild = pbxId('buildfile:assets');
+  const webRef = pbxId('resources:web');
+  const webBuild = pbxId('buildfile:web');
   return `// !$*UTF8*$!
 {
 	archiveVersion = 1;
@@ -5486,7 +5654,11 @@ ${buildFileBlocks}
 \t\t${assetsBuild} /* Assets.xcassets in Resources */ = {
 \t\t\tisa = PBXBuildFile;
 \t\t\tfileRef = ${assetsRef} /* Assets.xcassets */;
-\t\t};
+\t\t};${webview ? `
+\t\t${webBuild} /* web in Resources */ = {
+\t\t\tisa = PBXBuildFile;
+\t\t\tfileRef = ${webRef} /* web */;
+\t\t};` : ''}
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -5501,9 +5673,15 @@ ${fileRefBlocks}
 \t\t${assetsRef} /* Assets.xcassets */ = {
 \t\t\tisa = PBXFileReference;
 \t\t\tlastKnownFileType = folder.assetcatalog;
-\t\t\tpath = Resources/Assets.xcassets;
+\t\t\tpath = ${APP}/Resources/Assets.xcassets;
 \t\t\tsourceTree = SOURCE_ROOT;
-\t\t};
+\t\t};${webview ? `
+\t\t${webRef} /* web */ = {
+\t\t\tisa = PBXFileReference;
+\t\t\tlastKnownFileType = folder;
+\t\t\tpath = ${APP}/Resources/web;
+\t\t\tsourceTree = SOURCE_ROOT;
+\t\t};` : ''}
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -5567,7 +5745,8 @@ ${groupBlocks.join('\n')}
 \t\t\tisa = PBXResourcesBuildPhase;
 \t\t\tbuildActionMask = 2147483647;
 \t\t\tfiles = (
-\t\t\t\t${assetsBuild} /* Assets.xcassets in Resources */,
+\t\t\t\t${assetsBuild} /* Assets.xcassets in Resources */,${webview ? `
+\t\t\t\t${webBuild} /* web in Resources */,` : ''}
 \t\t\t);
 \t\t\trunOnlyForDeploymentPostprocessing = 0;
 \t\t};
