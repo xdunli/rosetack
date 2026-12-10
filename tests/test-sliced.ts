@@ -23,7 +23,7 @@
  */
 
 import { JSDOM } from 'jsdom';
-import { readFileSync, existsSync, cpSync, mkdtempSync, writeFileSync, readdirSync, rmSync } from 'fs';
+import { readFileSync, existsSync, cpSync, mkdtempSync, writeFileSync, readdirSync } from 'fs';
 import { createHash } from 'crypto';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -31,6 +31,7 @@ import { pathToFileURL } from 'url';
 import { spawn } from 'child_process';
 import { fnv1a32 } from '../src/hash.js';
 import { createEdgeHandler } from '../src/cli/edge.js';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 const assert = (cond: boolean, msg: string) => {
@@ -266,5 +267,5 @@ assert(errs.some((e) => e.includes('bridge')),
   `without the published runtime the nav chunk refuses to boot (got: ${errs.join(' | ').slice(0, 200)})`);
 assert(appEl.textContent!.includes('Something went wrong'), 'the failed bridge load degrades to the error page, not a blank document');
 
-rmSync(tmp, { recursive: true, force: true });
+cleanupTmp(tmp, 'rosetack-sliced');
 console.log(`\n${checks} checks passed - the sliced bundle mode holds (bridge, slices, CSP, falsification)`);

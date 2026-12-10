@@ -25,13 +25,14 @@
  *
  * Run: npx tsx tests/test-env.ts   (from the repo root)
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { buildProject } from '../src/compiler/index.ts';
 import { buildShell } from '../src/cli/shell.ts';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 const assert = (cond: boolean, msg: string) => {
@@ -260,7 +261,7 @@ try {
     else process.env[k] = v;
   }
   for (const root of roots) {
-    try { rmSync(root, { recursive: true, force: true }); } catch { /* Windows AV holds the dir for a moment */ }
+    cleanupTmp(root, 'rosetack-env');
   }
 }
 

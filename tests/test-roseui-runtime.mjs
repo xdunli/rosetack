@@ -20,6 +20,7 @@ import { Buffer } from 'node:buffer';
 import * as vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { cleanupTmp } from './cleanup.mjs';
 
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const TSX = path.join(REPO, 'node_modules', 'tsx', 'dist', 'cli.mjs');
@@ -1120,8 +1121,8 @@ function enginePayload(file) {
     const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
     return parsed.bundle && parsed.bundle.length > 1000 ? parsed : null;
   } finally {
-    try { fs.rmSync(script, { force: true }); } catch { /* best effort */ }
-    try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }
+    cleanupTmp(script, 'roseui-engine-script');
+    cleanupTmp(file, 'roseui-engine-payload');
   }
 }
 
@@ -1346,7 +1347,7 @@ async function main() {
         assert.equal(saved.width, out.viewport.width, 'frame.json agrees with the report');
         assert.equal(saved.requestedWidth, 500, 'the original request is still recorded');
       } finally {
-        fs.rmSync(custom, { recursive: true, force: true });
+        cleanupTmp(custom, 'roseui-width');
       }
     });
     ok('ground truth: non-trivial frame, 4 distinct adaptive breakpoints', () => {
@@ -1385,7 +1386,7 @@ async function main() {
     console.log(`\nruntime shells verified: ${verified.join(', ')} (${checks} checks)`);
   } finally {
     if (tmp) {
-      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ }
+      cleanupTmp(tmp, 'roseui-runtime');
     }
   }
 }

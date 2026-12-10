@@ -20,11 +20,12 @@
  * Run: npx tsx tests/test-context-isolation.ts   (after npm run build)
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { execFileSync } from 'child_process';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -129,7 +130,7 @@ try {
   }
 } finally {
   mod.installContextStore(null);
-  rmSync(project, { recursive: true, force: true });
+  cleanupTmp(project, 'rosetack-context');
 }
 
 console.log(`\nAll context-isolation checks passed - ${checks} assertions.`);

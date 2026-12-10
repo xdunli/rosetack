@@ -39,6 +39,7 @@ import {
 import { roseFrameEts } from '../src/roseui/targets/harmony.js';
 import { roseNative, roseColumn, roseText, roseButton } from '../src/roseui/widgets.js';
 import { roseBrowserEngine } from '../src/roseui/browser.js';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 const ok = (label: string, fn: () => void): void => {
@@ -445,7 +446,7 @@ ok('windowed scroll frames decode identically on every shell', () => {
         const h = lines[0].match(/^H ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+) (\d+)$/)!;
         assert.equal(Number.parseInt(h[4]!), decodeWire(bytes).count, `${target} scroll #${i} count`);
       }
-    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+    } finally { cleanupTmp(tmp, 'roseui-scroll'); }
   }
 });
 
@@ -497,7 +498,7 @@ ok('animation mid-frames decode identically on every shell', () => {
         const h = lines[0].match(/^H ([0-9a-f]+) ([0-9a-f]+) ([0-9a-f]+) (\d+)$/)!;
         assert.equal(Number.parseInt(h[4]!), decodeWire(bytes).count, `${target} anim #${i} count`);
       }
-    } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+    } finally { cleanupTmp(tmp, 'roseui-anim'); }
   }
 });
 
@@ -557,5 +558,9 @@ ok('every generated shell rejects opcode 0 and out-of-range string indices', () 
     assert.ok(joined.includes(strGuard), `${target}: missing string-index guard "${strGuard}"`);
   }
 });
+
+// The Rust probe binaries live in per-target temp dirs kept for reuse across
+// decodes; remove them once, at the end, with the retrying cleanup.
+for (const [target, probe] of rustProbes) cleanupTmp(probe.tmp, `roseui-rust-${target}`);
 
 console.log(`\n${checks} cross-shell consistency checks passed`);

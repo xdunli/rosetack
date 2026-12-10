@@ -34,6 +34,7 @@ import { roseButton, roseCard, roseColumn, roseInput, roseList, roseListItem, ro
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine, roseCanvasMeasurer } from '../src/roseui/browser.js';
 import { RoseTimeline, ease } from '../src/roseui/animation.js';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 const narrowHashes = new Map<number, string>();
@@ -3231,7 +3232,7 @@ ok('native build reports a real web artifact and skips absent SDKs', () => {  co
     assert.equal(android.status, 'built', `the local gradle wrapper builds (${android.detail})`);
     assert.ok(fs.existsSync(marker), 'the gradle wrapper actually ran');
   } finally {
-    try { fs.rmSync(out, { recursive: true, force: true }); } catch { /* gradlew.bat may be locked on Windows */ }
+    cleanupTmp(out, 'roseui-build');
   }
 });
 

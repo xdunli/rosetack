@@ -19,6 +19,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { buildProject, __compileCacheStats, __clearCompileMemo } from '../src/compiler/index.ts';
+import { rmTree } from './cleanup.mjs';
 
 const scratch = process.argv[2];
 if (!scratch) {
@@ -28,8 +29,8 @@ if (!scratch) {
 const project = path.join(scratch, 'project');
 const out = path.join(scratch, 'dist');
 const cacheDir = path.join(scratch, 'cache');
-fs.rmSync(project, { recursive: true, force: true });
-fs.rmSync(cacheDir, { recursive: true, force: true });
+rmTree(project);
+rmTree(cacheDir);
 fs.mkdirSync(path.join(project, 'src', 'pages'), { recursive: true });
 fs.mkdirSync(path.join(project, 'public'), { recursive: true });
 // The config is imported as ESM; outside this repo's package.json the nearest one decides.

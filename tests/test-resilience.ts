@@ -20,11 +20,12 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { Agent, createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { withResetRetry } from './reset-retry.ts';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 const assert = (cond: boolean, msg: string): void => {
@@ -115,10 +116,10 @@ if (!hasGo) {
   const code: number | null = await new Promise((r) => child.on('close', (c) => r(c)));
   clearTimeout(killer);
 
-  // Capture the leak state BEFORE rmSync, then always clean the temp dir -
+  // Capture the leak state BEFORE the cleanup, then always clean the temp dir -
   // an assert failure below must not litter the OS temp dir.
   const leaked = existsSync(join(tmp, 'dist', '.well-known'));
-  rmSync(tmp, { recursive: true, force: true });
+  cleanupTmp(tmp, 'rosetack-resilience');
 
   assert(code !== null && code !== 0, `the sabotaged test:go run fails (exit ${code})`);
   assert(out.includes('go build'),

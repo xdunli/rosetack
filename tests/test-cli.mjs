@@ -16,6 +16,7 @@ import * as path from 'node:path';
 import * as zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { cleanupTmp, rmTree } from './cleanup.mjs';
 
 const REPO = process.cwd();
 const TSX = [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'src/cli/index.ts')];
@@ -68,17 +69,9 @@ async function stopChild(p) {
   ]);
 }
 
-async function rmTreeStable(dir) {
-  for (let i = 0; i < 30; i++) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-      return;
-    } catch (e) {
-      if (e?.code !== 'ENOTEMPTY' || i === 29) throw e;
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-  }
-}
+// The shared retrying remove (tests/cleanup.mjs) under the name this suite used;
+// it retries every Windows lock code, not only ENOTEMPTY.
+const rmTreeStable = rmTree;
 
 // Regression: child output arrives as bytes, and a pipe chunk can split a
 // multi-byte character. Appending raw Buffers decodes each chunk on its own and
@@ -471,7 +464,7 @@ const relBuilt = await run(['build', 'example'], REPO);
 assert(relBuilt.code === 0, `a relative dir argument builds the repo demo (stderr: ${relBuilt.err.slice(0, 300)})`);
 
 const tsDir = path.join(REPO, '.tmp-ts-check');
-fs.rmSync(tsDir, { recursive: true, force: true });
+rmTree(tsDir);
 const tsPage = path.join(tsDir, 'src', 'pages', 'index.rose');
 fs.mkdirSync(path.dirname(tsPage), { recursive: true });
 const writeTyped = (bad) => fs.writeFileSync(tsPage, `<script>
@@ -551,7 +544,7 @@ try {
     assert(noTs.code !== 0 && noTs.err.includes('npm i -D typescript'), 'a project without typescript gets the fix, not silence');
   }
 } finally {
-  fs.rmSync(tsDir, { recursive: true, force: true });
+  cleanupTmp(tsDir, 'rosetack-cli-ts-check');
 }
 
 const takePort = async (fixed) => {
@@ -1105,9 +1098,7 @@ try {
   }
 } finally {
   squatter.close();
-  try {
-    fs.rmSync(hopDir, { recursive: true, force: true });
-  } catch {  }
+  cleanupTmp(hopDir, 'rosetack-cli-hop-port');
 }
 
 // --strict-port: the same squatter, the opposite contract - a deploy script that checks a
@@ -1133,9 +1124,7 @@ try {
     // error - a hop would have kept it alive and listening instead.
   } finally {
     squatter2.close();
-    try {
-      fs.rmSync(strictDir, { recursive: true, force: true });
-    } catch {  }
+    cleanupTmp(strictDir, 'rosetack-cli-strict-port');
   }
 }
 
@@ -1771,7 +1760,7 @@ const errClient = fs.readFileSync(path.join(errDir, 'dist', 'client.js'), 'utf8'
 assert(errClient.includes('unhandledrejection') && errClient.includes('location.pathname+location.search'), 'a layout-level onError installs the window error hooks');
 const plainClient = fs.readFileSync(path.join(tagDir, 'dist', 'client.js'), 'utf8');
 assert(!plainClient.includes('unhandledrejection'), 'a layout without onError pays nothing for the hook');
-fs.rmSync(errDir, { recursive: true, force: true });
+cleanupTmp(errDir, 'rosetack-onerror');
 assert(tagBuilt.out.includes('largest assets:'), 'build --analyze lists the largest assets');
 const analyzeReport = JSON.parse(fs.readFileSync(path.join(tagDir, '.rosetack-build', 'analyze.json'), 'utf8'));
 assert(Array.isArray(analyzeReport.top) && analyzeReport.top.length > 0, 'the analyze report ranks the assets');
@@ -1955,7 +1944,7 @@ const homeGzip = zlib.gzipSync(fs.readFileSync(path.join(REPO, 'dist', 'index.ht
 assert(analysis.includes(`${(homeGzip / 1024).toFixed(1)} KB gzip`), 'the analysis column matches the file on disk');
 
 const apiDir = path.join(REPO, 'api');
-fs.rmSync(apiDir, { recursive: true, force: true });
+rmTree(apiDir);
 fs.mkdirSync(apiDir, { recursive: true });
 fs.copyFileSync(path.join(REPO, 'deploy/api/rosetack.ts'), path.join(apiDir, 'rosetack.ts'));
 const scratch = fs.mkdtempSync(path.join(process.env.TEMP || '/tmp', 'rosetack-vercel-'));
@@ -2012,7 +2001,7 @@ const vercelRun = await new Promise((resolve) => {
   p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
   p.on('close', (code) => resolve({ code, out, err }));
 });
-fs.rmSync(apiDir, { recursive: true, force: true });
+cleanupTmp(apiDir, 'rosetack-vercel-api');
 // The child's WORK is the contract. On Windows a process.exit over a closing keep-alive
 // handle can abort after the bytes are out …
 let calls = [];
@@ -2068,10 +2057,10 @@ assert(engineCalls[1][1] === 200, 'the engine floor renders a zero-JS route too'
   const wrapper = fs.readFileSync(path.join(vDir, 'dist', 'server.js'), 'utf8');
   assert(wrapper.includes("export * from './engine.js'") && wrapper.includes("export { default } from './prod.mjs'"), 'VERCEL: server.js is the wrapper (the engine named exports + the prod server as default)');
   assert(fs.existsSync(path.join(vDir, 'dist', 'prod.mjs')), 'VERCEL: prod.mjs still ships (the wrapper default imports it)');
-  fs.rmSync(path.join(vDir, 'dist'), { recursive: true, force: true });
+  rmTree(path.join(vDir, 'dist'));
   const plain = await run(['build', '.'], vDir);
   assert(plain.code === 0 && fs.existsSync(path.join(vDir, 'dist', 'server.js')) && !fs.existsSync(path.join(vDir, 'dist', 'engine.js')), 'without VERCEL the engine is server.js and no wrapper exists');
-  fs.rmSync(vDir, { recursive: true, force: true });
+  cleanupTmp(vDir, 'rosetack-vercel-build');
 }
 
 const devDir = path.join(tmp, 'devapp');
@@ -2615,7 +2604,7 @@ console.log(JSON.stringify({ a, b, leak: RT.hasState('route') }));
     p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
     p.on('close', (code) => resolve({ code, out, err }));
   });
-  fs.rmSync(isoScratch, { recursive: true, force: true });
+  cleanupTmp(isoScratch, 'rosetack-cli-isolation');
   assert(isoRun.code === 0, `the isolation runner loads the runtime (stderr: ${isoRun.err.slice(-300)})`);
   const iso = JSON.parse(isoRun.out.trim());
   assert(iso.a.route === 'A' && iso.a.afterAwait === 'A', `an overlapping render keeps its own state across awaits (got ${JSON.stringify(iso.a)})`);
@@ -2721,8 +2710,8 @@ console.log(JSON.stringify({ a, b, leak: RT.hasState('route') }));
 
   const cfDir = path.join(REPO, 'functions');
   const nlDir = path.join(REPO, 'netlify', 'functions');
-  fs.rmSync(cfDir, { recursive: true, force: true });
-  fs.rmSync(path.join(REPO, 'netlify'), { recursive: true, force: true });
+  rmTree(cfDir);
+  rmTree(path.join(REPO, 'netlify'));
   fs.mkdirSync(cfDir, { recursive: true });
   fs.mkdirSync(nlDir, { recursive: true });
   fs.copyFileSync(path.join(REPO, 'deploy/cloudflare/functions/[[path]].ts'), path.join(cfDir, '[[path]].ts'));
@@ -2759,8 +2748,8 @@ console.log(JSON.stringify(out));
     p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
     p.on('close', (code) => resolve({ code, out, err }));
   });
-  fs.rmSync(cfDir, { recursive: true, force: true });
-  fs.rmSync(path.join(REPO, 'netlify'), { recursive: true, force: true });
+  cleanupTmp(cfDir, 'functions');
+  cleanupTmp(path.join(REPO, 'netlify'), 'netlify');
   assetServer.close();
   assert(dualRun.code === 0, `both functions load and answer (stderr: ${dualRun.err.slice(-400)})`);
   const dual = JSON.parse(dualRun.out.trim());
@@ -3748,7 +3737,7 @@ ${bufHead.replace('buffered nonce', 'plain head')}
 {
   const prunedDir = path.join(tmp, 'pruned-app');
   fs.cpSync(path.join(REPO, 'example'), prunedDir, { recursive: true, filter: (src2) => !src2.includes('.rosetack-export') });
-  for (const junk of ['dist', '.rosetack-export']) fs.rmSync(path.join(prunedDir, junk), { recursive: true, force: true });
+  for (const junk of ['dist', '.rosetack-export']) rmTree(path.join(prunedDir, junk));
   const pruned = await run(['build', '--pages', '/,/about'], prunedDir);
   assert(pruned.code === 0, `build --pages exits 0 (stderr: ${pruned.err.slice(0, 200)})`);
   assert(fs.existsSync(path.join(prunedDir, 'dist/index.html')) && fs.existsSync(path.join(prunedDir, 'dist/about/index.html')), 'the named routes are baked');
@@ -3765,7 +3754,7 @@ ${bufHead.replace('buffered nonce', 'plain head')}
 {
   const brDir = path.join(tmp, 'br-only-app');
   fs.cpSync(path.join(REPO, 'example'), brDir, { recursive: true, filter: (src2) => !src2.includes('.rosetack-export') });
-  for (const junk of ['dist', '.rosetack-export']) fs.rmSync(path.join(brDir, junk), { recursive: true, force: true });
+  for (const junk of ['dist', '.rosetack-export']) rmTree(path.join(brDir, junk));
   const built = await run(['build', '--br-only'], brDir);
   assert(built.code === 0, `build --br-only exits 0 (stderr: ${built.err.slice(0, 200)})`);
   assert(!fs.existsSync(path.join(brDir, 'dist/index.html')) && fs.existsSync(path.join(brDir, 'dist/index.html.br')), 'a br-only tree keeps the document once, as .br');
@@ -3791,7 +3780,7 @@ ${bufHead.replace('buffered nonce', 'plain head')}
 {
   const cjsDir = path.join(tmp, 'cjs-app');
   fs.cpSync(path.join(REPO, 'example'), cjsDir, { recursive: true, filter: (src2) => !src2.includes('.rosetack-export') });
-  for (const junk of ['dist', '.rosetack-export']) fs.rmSync(path.join(cjsDir, junk), { recursive: true, force: true });
+  for (const junk of ['dist', '.rosetack-export']) rmTree(path.join(cjsDir, junk));
   const built = await run(['build', '--cjs'], cjsDir);
   assert(built.code === 0, `build --cjs exits 0 (stderr: ${built.err.slice(0, 200)})`);
   assert(fs.existsSync(path.join(cjsDir, 'dist/server.cjs')) && fs.existsSync(path.join(cjsDir, 'dist/prod.cjs')), 'the cjs build writes server.cjs and prod.cjs');
@@ -3974,7 +3963,7 @@ assert(badParsed.failed[0].error.includes('rosetack.app.json'), 'the batch names
 // lock must serialize them: every child exits 0 …
 {
   const sameOut = path.join(tmp, 'same-target');
-  fs.rmSync(sameOut, { recursive: true, force: true });
+  rmTree(sameOut);
   const lockPath = path.join(process.env.HOME ?? os.homedir(), '.rosetack-export.lock');
   fs.rmSync(lockPath, { force: true });
   let sawLock = false;
@@ -4042,7 +4031,7 @@ assert(badParsed.failed[0].error.includes('rosetack.app.json'), 'the batch names
     manifestOk: !!m && Array.isArray(m.pages) && m.pages.length > 0,
     codes,
   };
-  fs.rmSync(tmp, { recursive: true, force: true });
+  cleanupTmp(tmp, 'rosetack-lock-race');
   assert(codes.every((c) => c === 0) && r.intervals === r.writers && r.overlaps === 0, `locked intervals never overlap (${JSON.stringify(r)})`);
   assert(r.lockReleased === true && r.manifestOk === true, 'the lock is released and the surviving manifest is intact');
   checks += 4;

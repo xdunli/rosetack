@@ -13,6 +13,7 @@ import { readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { gzipSync, gunzipSync, brotliCompressSync, brotliDecompressSync } from 'zlib';
 import { withResetRetry } from './reset-retry.ts';
+import { cleanupTmp } from './cleanup.mjs';
 
 const ROOT = join(process.cwd(), 'dist');
 const START = Date.now();
@@ -70,7 +71,7 @@ import { buildProject } from '../src/compiler/index.js';
 
 const FLOOR = path.join(os.tmpdir(), 'rosetack-floor');
 try {
-  fs.rmSync(FLOOR, { recursive: true, force: true });
+  cleanupTmp(FLOOR, 'rosetack-floor');
   fs.mkdirSync(path.join(FLOOR, 'src'), { recursive: true });
   fs.mkdirSync(path.join(FLOOR, 'example', 'src', 'pages'), { recursive: true });
   fs.cpSync(path.join(process.cwd(), 'src', 'runtime'), path.join(FLOOR, 'src', 'runtime'), { recursive: true });
@@ -84,7 +85,7 @@ try {
   console.log(`\nFramework floor (1 page, 1 state, 1 event - no layouts, no $data):`);
   console.log(`  client.js: ${(floorRaw / 1024).toFixed(2)} KB raw / ${(floorGzip / 1024).toFixed(2)} KB gzip`);
 } finally {
-  fs.rmSync(FLOOR, { recursive: true, force: true });
+  cleanupTmp(FLOOR, 'rosetack-floor');
 }
 
 const staticRoutes = ['/', '/about', '/blog/1', '/blog/2', '/sign', '/fresh', '/garden', '/thorn', '/en/about', '/zh/about'];
@@ -296,12 +297,8 @@ try {
     files[`src/pages/page-${i}.rose`] = `<script>\n  import Prose from '../components/Prose.rose';\n  import Card from '../components/Card.rose';\n</script>\n<h1>Page ${i}</h1>\n<Prose><p>Content page ${i} - a document the compiler ships with zero JavaScript.</p></Prose>\n<Card title="Card ${i}" body="scoped styles, no runtime" />\n`;
   }
 
-  const rmRetry = async (dir: string) => {
-    for (let i = 0; i < 20; i++) {
-      try { fs.rmSync(dir, { recursive: true, force: true }); return; } catch { await new Promise((r) => setTimeout(r, 150)); }
-    }
-  };
-  await rmRetry(SCALE);
+  const rmRetry = (dir: string) => cleanupTmp(dir, 'rosetack-scale');
+  rmRetry(SCALE);
   for (const [rel, body] of Object.entries(files)) {
     const at = join(APP, rel);
     fs.mkdirSync(path.dirname(at), { recursive: true });
@@ -454,7 +451,7 @@ try {
     scaleAgent.destroy();
     scaleProc.kill();
     await new Promise((r) => { scaleProc.on('exit', () => r(null)); setTimeout(r, 5000); });
-    await rmRetry(SCALE);
+    rmRetry(SCALE);
   }
 
   console.log(`\nMedium-scale checks:`);

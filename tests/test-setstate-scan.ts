@@ -10,9 +10,10 @@
  * Run: npx tsx tests/test-setstate-scan.ts
  */
 import { compileComponent } from '../src/compiler/index.js';
-import { mkdtempSync, writeFileSync, rmSync } from 'fs';
+import { mkdtempSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -92,5 +93,5 @@ function both() { $setState('a', a() + 1); $setState('b', 'x)y'); }
 
   console.log(`\n${checks} checks passed`);
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  cleanupTmp(root, 'rosetack-setstate');
 }

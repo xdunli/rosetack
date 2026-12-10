@@ -8,7 +8,7 @@
  */
 
 import { JSDOM } from 'jsdom';
-import { readFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, cpSync, rmSync, writeFileSync } from 'fs';
+import { readFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, cpSync, writeFileSync } from 'fs';
 import { createHash } from 'crypto';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { spawnSync } from 'child_process';
 
 import { buildShell, getHtmlShell, shellOpen, securityHeaders } from '../src/cli/shell.js';
+import { cleanupTmp, rmTree } from './cleanup.mjs';
 
 // The suite drives the BUILT bundle in dist/ - and the cli suite builds the example
 // VARIANTS (examples/blog-pg, oauth, jwt) into the SAME dist …
@@ -1154,7 +1155,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 }
 
 {
-  const { writeFileSync, mkdirSync, rmSync, readdirSync, existsSync } = await import('fs');
+  const { writeFileSync, mkdirSync, readdirSync, existsSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
@@ -1168,7 +1169,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   });
   const writeFixture = (name: string, mode: string): string => {
     const root = join(tmpdir(), name);
-    rmSync(root, { recursive: true, force: true });
+    rmTree(root);
     mkdirSync(join(root, 'src', 'pages'), { recursive: true });
     for (const [file, src] of Object.entries(pages(mode))) writeFileSync(join(root, 'src', 'pages', file), src);
     return root;
@@ -1177,7 +1178,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const probe = async (src: string) => {
     const f = join(tmpdir(), 'rosetack-bundle.rose');
     writeFileSync(f, src);
-    try { return await compileComponent(f, '', 'test'); } finally { rmSync(f, { force: true }); }
+    try { return await compileComponent(f, '', 'test'); } finally { cleanupTmp(f, 'rosetack-bundle.rose'); }
   };
   assert((await probe('<script>\nexport const bundle = "split";\n</script>\n<p>hi</p>')).bundle === 'split', 'a component exporting bundle = "split" records the mode');
   assert((await probe('<script>\nlet p = $data(async () => "x");\n</script>\n<p>{p()}</p>')).bundle === undefined, 'a component without the export records no mode (the default builds)');
@@ -1284,14 +1285,14 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 }
 
 {
-  const { writeFileSync, mkdirSync, rmSync } = await import('fs');
+  const { writeFileSync, mkdirSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
   const { buildProject } = await import('../src/compiler/index.js');
 
   const root = join(tmpdir(), 'rosetack-compfix');
-  rmSync(root, { recursive: true, force: true });
+  rmTree(root);
   mkdirSync(join(root, 'src', 'components', 'ui'), { recursive: true });
   mkdirSync(join(root, 'src', 'pages'), { recursive: true });
   writeFileSync(join(root, 'src', 'pages', '_layout.rose'), `<header><a href="/">Comps</a> <a href="/list">List</a></header>\n<slot />`);
@@ -1356,7 +1357,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 {/each}
 `);
   const out = join(tmpdir(), 'rosetack-compfix-dist');
-  rmSync(out, { recursive: true, force: true });
+  cleanupTmp(out, 'rosetack-client-dist');
   await buildProject(root, out);
 
   location.pathname = '/';
@@ -1396,13 +1397,13 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 // `bind:checked={item.done}` inside a keyed {#each}
 // writes the field back through the items state, by row reference.
 {
-  const { writeFileSync, mkdirSync, rmSync } = await import('fs');
+  const { writeFileSync, mkdirSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
   const { buildProject } = await import('../src/compiler/index.js');
   const rbRoot = join(tmpdir(), 'rosetack-rowbind');
-  rmSync(rbRoot, { recursive: true, force: true });
+  rmTree(rbRoot);
   mkdirSync(join(rbRoot, 'src', 'pages'), { recursive: true });
   writeFileSync(join(rbRoot, 'src', 'pages', 'index.rose'), `<script>
   let items = $state([{ id: 1, text: 'a', done: false }, { id: 2, text: 'b', done: false }]);
@@ -1413,7 +1414,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 {/each}
 `);
   const rbOut = join(tmpdir(), 'rosetack-rowbind-dist');
-  rmSync(rbOut, { recursive: true, force: true });
+  cleanupTmp(rbOut, 'rosetack-rowbind-dist');
   await buildProject(rbRoot, rbOut);
   location.pathname = '/';
   document.getElementById('__rosetack_state')?.remove();
@@ -1441,13 +1442,13 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 // Two-way bindings on member paths: `bind:value={form.name}` writes the field
 // back immutably (the owner is replaced by a copy, so the signal fires).
 {
-  const { writeFileSync, mkdirSync, rmSync } = await import('fs');
+  const { writeFileSync, mkdirSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
   const { buildProject } = await import('../src/compiler/index.js');
   const bpRoot = join(tmpdir(), 'rosetack-bindpath');
-  rmSync(bpRoot, { recursive: true, force: true });
+  rmTree(bpRoot);
   mkdirSync(join(bpRoot, 'src', 'pages'), { recursive: true });
   writeFileSync(join(bpRoot, 'src', 'pages', 'index.rose'), `<script>
   let form = $state({ name: 'x', nested: { deep: 1 } });
@@ -1460,7 +1461,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 <p id="bp-out">name: {form.name} deep: {form.nested.deep} agree: {agree ? 'yes' : 'no'}</p>
 `);
   const bpOut = join(tmpdir(), 'rosetack-bindpath-dist');
-  rmSync(bpOut, { recursive: true, force: true });
+  cleanupTmp(bpOut, 'rosetack-bindpath-dist');
   await buildProject(bpRoot, bpOut);
   location.pathname = '/';
   document.getElementById('__rosetack_state')?.remove();
@@ -1495,14 +1496,14 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 
 
 {
-  const { writeFileSync, mkdirSync, rmSync } = await import('fs');
+  const { writeFileSync, mkdirSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
   const { buildProject } = await import('../src/compiler/index.js');
 
   const root = join(tmpdir(), 'rosetack-nestfix');
-  rmSync(root, { recursive: true, force: true });
+  rmTree(root);
   mkdirSync(join(root, 'src', 'pages'), { recursive: true });
   writeFileSync(join(root, 'src', 'pages', '_layout.rose'), `<header><a href="/">Nest</a></header>\n<slot />`);
   writeFileSync(join(root, 'src', 'pages', 'index.rose'), `<script>
@@ -1560,7 +1561,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 {/boundary}
 `);
   const out = join(tmpdir(), 'rosetack-nestfix-dist');
-  rmSync(out, { recursive: true, force: true });
+  cleanupTmp(out, 'rosetack-client-dist');
   await buildProject(root, out);
 
   location.pathname = '/';
@@ -1991,7 +1992,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
     modB.flushMounts();
     assert(mounted === 1, 'two runtime copies share the mount queue');
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    cleanupTmp(scratch, 'rosetack-r51-dual');
   }
 }
 
@@ -2028,7 +2029,7 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
 // list like DodoVim's layer view bakes the selected-row flag into each item …
 {
   const reuseRoot = join(tmpdir(), 'rosetack-reuse-src');
-  rmSync(reuseRoot, { recursive: true, force: true });
+  rmTree(reuseRoot);
   mkdirSync(join(reuseRoot, 'src', 'pages'), { recursive: true });
   writeFileSync(join(reuseRoot, 'src', 'pages', 'index.rose'), `<script>
 const base = [{ id: 1 }, { id: 2 }, { id: 3 }];
@@ -2044,7 +2045,7 @@ function pick2(): void { $setState('sel', 2); }
 `);
   const { buildProject } = await import('../src/compiler/index.js');
   const reuseOut = join(tmpdir(), 'rosetack-reuse-dist');
-  rmSync(reuseOut, { recursive: true, force: true });
+  rmTree(reuseOut);
   await buildProject(reuseRoot, reuseOut);
   const reuseServer = await import(pathToFileURL(join(reuseOut, 'server.js')).href);
   const reuseHome = await reuseServer.renderPage('/');
@@ -2069,15 +2070,15 @@ function pick2(): void { $setState('sel', 2); }
   assert(after[1] !== lyrEls[1], 'the row whose data-on flipped is rebuilt (its html carries the value)');
   assert(after[1].getAttribute('data-on') === '1', 'the selected row shows its new state');
   assert(after[0].getAttribute('data-on') === '0', 'the untouched row keeps its old state');
-  rmSync(reuseRoot, { recursive: true, force: true });
-  rmSync(reuseOut, { recursive: true, force: true });
+  cleanupTmp(reuseRoot, 'rosetack-reuse-src');
+  cleanupTmp(reuseOut, 'rosetack-reuse-dist');
 }
 
 // BUG.md CB: an {#if} inside an <svg> - the branch re-renders on a state flip,
 // and the re-mounted <text> must land in the SVG namespace (template.innerHTML parses in the HTML one; an HTML <text> inside an <svg> never renders).
 {
   const svgRoot = join(tmpdir(), 'rosetack-svg-src');
-  rmSync(svgRoot, { recursive: true, force: true });
+  rmTree(svgRoot);
   mkdirSync(join(svgRoot, 'src', 'pages'), { recursive: true });
   writeFileSync(join(svgRoot, 'src', 'pages', 'index.rose'), `<script>
 let known = $state(false);
@@ -2096,7 +2097,7 @@ function flip(): void { $setState('known', !known()); }
 `);
   const { buildProject } = await import('../src/compiler/index.js');
   const svgOut = join(tmpdir(), 'rosetack-svg-dist');
-  rmSync(svgOut, { recursive: true, force: true });
+  rmTree(svgOut);
   await buildProject(svgRoot, svgOut);
   const svgServer = await import(pathToFileURL(join(svgOut, 'server.js')).href);
   const svgHome = await svgServer.renderPage('/');
@@ -2121,15 +2122,15 @@ function flip(): void { $setState('known', !known()); }
     after[0].namespaceURI === 'http://www.w3.org/2000/svg',
     `the flipped branch keeps the SVG namespace (got ${after[0].namespaceURI})`,
   );
-  rmSync(svgRoot, { recursive: true, force: true });
-  rmSync(svgOut, { recursive: true, force: true });
+  cleanupTmp(svgRoot, 'rosetack-svg-src');
+  cleanupTmp(svgOut, 'rosetack-svg-dist');
 }
 
 // CH (BUG.md): a `style="...{state}..."` attribute must follow the state. The reporter saw
 // both branches frozen on the first frame; it does not reproduce here …
 {
   const styRoot = join(tmpdir(), 'rosetack-style-src');
-  rmSync(styRoot, { recursive: true, force: true });
+  rmTree(styRoot);
   mkdirSync(join(styRoot, 'src', 'pages'), { recursive: true });
   writeFileSync(join(styRoot, 'src', 'pages', 'index.rose'), `<script>
 let known = $state(false);
@@ -2144,7 +2145,7 @@ function flip(): void { known = true; v = '84'; }
 `);
   const { buildProject } = await import('../src/compiler/index.js');
   const styOut = join(tmpdir(), 'rosetack-style-dist');
-  rmSync(styOut, { recursive: true, force: true });
+  rmTree(styOut);
   await buildProject(styRoot, styOut);
   const styServer = await import(pathToFileURL(join(styOut, 'server.js')).href);
   const home = await styServer.renderPage('/');
@@ -2165,21 +2166,21 @@ function flip(): void { known = true; v = '84'; }
   assert(!texts[0]!.getAttribute('style')!.includes('none'), 'a style attribute follows the state on the first text');
   assert(texts[1]!.getAttribute('style')!.includes('none'), 'and on the second - both branches swapped');
   assert(texts[0]!.textContent === '84', 'the text binding in the same element updated too');
-  rmSync(styRoot, { recursive: true, force: true });
-  rmSync(styOut, { recursive: true, force: true });
+  cleanupTmp(styRoot, 'rosetack-style-src');
+  cleanupTmp(styOut, 'rosetack-style-dist');
 }
 
 // App-level lifecycle (src/app.rose, uniapp's App.vue parity): the compiler embeds the
 // exports into the client entry - onLaunch fires once at boot with the route …
 {
-  const { writeFileSync, mkdirSync, rmSync } = await import('fs');
+  const { writeFileSync, mkdirSync } = await import('fs');
   const { tmpdir } = await import('os');
   const { join } = await import('path');
   const { pathToFileURL } = await import('url');
   const { buildProject } = await import('../src/compiler/index.js');
 
   const root = join(tmpdir(), 'rosetack-appfix');
-  rmSync(root, { recursive: true, force: true });
+  rmTree(root);
   mkdirSync(join(root, 'src', 'pages'), { recursive: true });
   // lang="ts" is page code too: the lifecycle exports must be found in a typed block.
   writeFileSync(join(root, 'src', 'app.rose'), `<script lang="ts">
@@ -2210,7 +2211,7 @@ function flip(): void { known = true; v = '84'; }
 <button on:click={bump}>{n}</button>
 `);
   const out = join(tmpdir(), 'rosetack-appfix-dist');
-  rmSync(out, { recursive: true, force: true });
+  rmTree(out);
   await buildProject(root, out);
   const appServer = await import(pathToFileURL(join(out, 'server.js')).href);
   const appHome = await appServer.renderPage('/');
@@ -2266,8 +2267,8 @@ function flip(): void { known = true; v = '84'; }
   // The exported app.js bundle carries no TypeScript residue.
   const bundleSrc = (await import('fs')).readFileSync(join(out, 'client.js'), 'utf8');
   assert(!bundleSrc.includes(': { path: string }'), 'the embedded lifecycle carries no TypeScript annotations');
-  rmSync(root, { recursive: true, force: true });
-  rmSync(out, { recursive: true, force: true });
+  cleanupTmp(root, 'rosetack-client-root');
+  cleanupTmp(out, 'rosetack-client-dist');
 }
 
 // BL: a client-side navigation asks the server's middleware gate BEFORE it paints. That is

@@ -21,6 +21,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cleanupTmp } from './cleanup.mjs';
 
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const assert = (cond, msg) => {
@@ -216,6 +217,6 @@ const blocked = spawn(process.execPath, ['--input-type=module', '-e', "import 'r
 const blockedCode = await new Promise((res) => blocked.on('close', res));
 assert(blockedCode !== 0, 'a deep import outside the exports map is refused (ERR_PACKAGE_PATH_NOT_EXPORTED)');
 
-fs.rmSync(scratch, { recursive: true, force: true });
-fs.rmSync(path.join(REPO, tgz), { force: true });
+cleanupTmp(scratch, 'rosetack-pack');
+cleanupTmp(path.join(REPO, tgz), tgz);
 console.log(`\nAll package checks passed - ${packed.length} files packed, installed, built, and served`);

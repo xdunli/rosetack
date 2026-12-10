@@ -18,6 +18,7 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createRequire } from 'node:module';
+import { cleanupTmp } from './cleanup.mjs';
 
 const REPO = process.cwd();
 const TSX = [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'src/cli/index.ts')];
@@ -101,7 +102,7 @@ try {
   srv.kill('SIGKILL');
   // the dev server's watcher may still hold the fixture: a temp dir the OS
   // reclaims is not a test failure
-  try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* watcher still holds it */ }
+  cleanupTmp(dir, 'rosetack-dev-als');
 }
 
 console.log(`All dev-ALS checks passed - the request context survives a body-bearing POST - ${checks} assertions.`);

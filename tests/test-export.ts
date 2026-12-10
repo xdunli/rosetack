@@ -20,7 +20,7 @@
  *
  * Run: npx tsx tests/test-export.ts   (from the repo root)
  */
-import { readFileSync, existsSync, rmSync, mkdtempSync, readdirSync, statSync, mkdirSync, writeFileSync, appendFileSync, symlinkSync, cpSync, utimesSync } from 'fs';
+import { readFileSync, existsSync, mkdtempSync, readdirSync, statSync, mkdirSync, writeFileSync, appendFileSync, symlinkSync, cpSync, utimesSync } from 'fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'os';
 import { join, relative, basename } from 'path';
@@ -41,6 +41,7 @@ import { icnsFromPng, iconSize } from '../src/export/app-icon.js';
 import { shellDocGate } from '../src/export/desktop-shell.js';
 import { translateExpr, type ExprDialect } from '../src/export/expr-ir.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { cleanupTmp, rmTree } from './cleanup.mjs';
 import { deflateSync } from 'node:zlib';
 
 /** A valid 1024x1024 PNG master, generated in-process. The old test read an
@@ -167,7 +168,7 @@ const sweepStaleScratch = (): number => {
     const full = join(tmpdir(), e.name);
     try {
       if (Date.now() - statSync(full).mtimeMs < STALE_SCRATCH_MS) continue;
-      rmSync(full, { recursive: true, force: true });
+      rmTree(full);
       removed++;
     } catch { /* a dir another process still holds stays for the next sweep */ }
   }
@@ -17247,16 +17248,16 @@ console.log(JSON.stringify(out));
     // The suite-level sweep is wired before the scratch allocation.
     assert(sweepSrc.includes('sweepStaleScratch'), 'the suite sweeps stale scratch before allocating its own');
     assert(sweepSrc.includes("startsWith('rosetack-export-')") && sweepSrc.includes("startsWith('rosetack-kernel-gate-')"), 'the sweep covers both scratch prefixes');
-    rmSync(stale, { recursive: true, force: true });
-    rmSync(fresh, { recursive: true, force: true });
-    rmSync(unrelated, { recursive: true, force: true });
+    cleanupTmp(stale, 'rosetack-export-stale-r611');
+    cleanupTmp(fresh, 'rosetack-export-fresh-r611');
+    cleanupTmp(unrelated, 'unrelated-r611');
   }
 
   console.log(`\nAll export checks passed - one source tree, ${result.pages.length} pages to WeChat, ${alipay.pages.length} to Alipay, ${flutter.pages.length} to Flutter/Dart, ${python.pages.length} to Python/Tkinter, ${arkts.pages.length} to HarmonyOS ArkTS, ${android.pages.length} to Android/Compose, ${xcode.pages.length} to Xcode/SwiftUI, ${java.pages.length} to Java/Swing, ${dotnet.pages.length} to .NET/WPF, ${cpp.pages.length} to C++/Qt; the Electron shell wraps the built site - ${checks} assertions.\nEvery target in the registry is ready - one .rose tree, every platform.`);
 } finally {
   // Windows can still hold a handle in the temp tree for a moment (antivirus,
   // a just-exited child); a cleanup failure must not turn a green run red.
-  try { rmSync(scratch, { recursive: true, force: true }); } catch { /* the OS temp dir reaps it */ }
+  cleanupTmp(scratch, 'rosetack-export');
 }
 
 /** How many fields a positional RoseStyle declares, and how many values its

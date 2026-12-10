@@ -23,7 +23,7 @@
  * Run: npx tsx tests/test-stream-error.ts
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { buildProject } from '../src/compiler/index.ts';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 const assert = (cond: boolean, msg: string) => {
@@ -191,7 +192,7 @@ try {
     await stopChild(child);
   }
 } finally {
-  rmSync(root, { recursive: true, force: true });
+  cleanupTmp(root, 'rosetack-stream-error');
 }
 
 console.log(`\nAll streaming-error checks passed - ${checks} assertions`);

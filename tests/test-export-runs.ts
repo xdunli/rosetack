@@ -15,10 +15,11 @@
  * Run: npx tsx tests/test-export-runs.ts
  */
 import { exportProject } from '../src/export/index.js';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 function assert(cond: boolean, what: string, detail = ''): void {
@@ -101,7 +102,7 @@ for (const b of bad) console.log(b);
 if (!pythonOk()) {
   console.log('skip - no `python` with `tkinter` on PATH, so the exported Tk app cannot be started here');
   console.log(`\n${checks} export-run checks passed; the Python half was skipped.`);
-  rmSync(scratch, { recursive: true, force: true });
+  cleanupTmp(scratch, 'rosetack-runs');
   process.exit(0);
 }
 
@@ -196,5 +197,5 @@ if (!pythonOk()) {
   if (m) assert(Number(m[1]) >= BASELINE, `at least ${BASELINE} of ${m[2]} example routes render (got ${m[1]})`, text.split('\n').slice(1).join('\n').slice(0, 600));
 }
 
-rmSync(scratch, { recursive: true, force: true });
+cleanupTmp(scratch, 'rosetack-runs');
 console.log(`\nAll export-run checks passed - ${checks} assertions.`);

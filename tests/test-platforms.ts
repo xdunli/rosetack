@@ -7,11 +7,12 @@
  * fabricated pass). CI runs one group per runner so no single suite has to
  * compile every platform in one process.
  */
-import { mkdtempSync, readFileSync, existsSync, rmSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { exportProject, TARGETS } from '../src/export/index.js';
+import { cleanupTmp } from './cleanup.mjs';
 
 type Group = 'miniprogram' | 'mobile' | 'desktop' | 'rust' | 'webview' | 'deploy';
 
@@ -126,5 +127,5 @@ try {
   if (skipped.length) console.log(`ok - toolchain gates skipped on this host: ${skipped.join(', ')}`);
   console.log(`\nAll ${group} platform checks passed - ${checks} assertions.`);
 } finally {
-  try { rmSync(scratch, { recursive: true, force: true }); } catch { /* reaped by the OS */ }
+  cleanupTmp(scratch, `rosetack-platform-${group}`);
 }

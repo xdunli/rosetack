@@ -21,12 +21,13 @@
  */
 
 import { spawn, execSync } from 'node:child_process';
-import { existsSync, readFileSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { request } from 'node:http';
 import { createHash } from 'node:crypto';
 import { brotliCompressSync } from 'node:zlib';
 import { JSDOM } from 'jsdom';
+import { cleanupTmp, rmTree } from './cleanup.mjs';
 
 // The suite compiles dist/ into a Go binary and runs it. A machine without Go cannot prove
 // anything here, and crashing with a spawn ENOENT reads like a failure …
@@ -84,8 +85,10 @@ writeFileSync(hashedProbe, '/* hashed asset probe */\n');
 // The try/finally cleanup is unreachable for an assert failure BEFORE the server starts
 // (assert calls process.exit).
 process.on('exit', () => {
-  rmSync(dotDir, { recursive: true, force: true });
-  rmSync(hashedProbe, { force: true });
+  // exit handlers cannot await, so the retrying remove runs synchronously;
+  // a still-locked probe must not turn the run red on its own.
+  cleanupTmp(dotDir, 'dist/.well-known probe');
+  cleanupTmp(hashedProbe, 'dist/public hashed probe');
   if (existsSync(dotDir)) {
     console.error(`FAIL: dotfile probe leaked to ${dotDir}`);
     process.exitCode = 1;
@@ -463,5 +466,5 @@ assert(doc.length < 14000, `${p} is tiny (${doc.length} bytes raw, no inlined bu
   console.log(`\nAll Go single-binary server checks passed - one binary, one request, static pages for params routes, SPA fallback for the rest, ops and hybrid deploy verified - ${checks} assertions.`);
 } finally {
   server.kill();
-  rmSync(dotDir, { recursive: true, force: true });
+  rmTree(dotDir);
 }

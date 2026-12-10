@@ -20,6 +20,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
+import { cleanupTmp } from './cleanup.mjs';
 
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const VERSION_TICK = path.join(REPO, 'scripts', 'version-tick.mjs');
@@ -54,7 +55,7 @@ const failing = (cmd, cmdArgs, cwd) => {
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'rosetack-release-test-'));
 const made = [scratch];
 process.on('exit', () => {
-  for (const dir of made) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of made) cleanupTmp(dir, 'rosetack-release-test');
 });
 
 function makeRepo({ version, tag, commits }) {

@@ -22,10 +22,11 @@
  *
  * Run: npx tsx tests/test-kv-isolation.ts   (from the repo root)
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -159,5 +160,5 @@ try {
 
   console.log(`\nAll kv-isolation checks passed - ${checks} assertions.`);
 } finally {
-  try { rmSync(dir, { recursive: true, force: true }); } catch { /* esbuild's child may still hold it - the OS reaps the temp dir */ }
+  cleanupTmp(dir, 'rosetack-kv-scope');
 }

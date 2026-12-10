@@ -28,9 +28,10 @@ import {
   type PqcSealedEnvelope,
 } from '../src/pqc/index.js';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -151,7 +152,7 @@ try {
   const inspected = run('inspect', '--in', envFile);
   assert(inspected.status === 0 && JSON.parse(inspected.stdout).mode === 'pqc', 'CLI inspect reports the envelope mode');
 } finally {
-  rmSync(cliDir, { recursive: true, force: true });
+  cleanupTmp(cliDir, 'rosetack-pqc');
 }
 
 const caps = capabilities();
