@@ -2140,8 +2140,97 @@ try {
   const fresh = await fetch(devBase + '/fresh');
   const freshHtml = await fresh.text();
   assert(fresh.status === 200 && freshHtml.includes('fresh route'), `a route added mid-session answers 200 on the first try (got ${fresh.status}: ${freshHtml.slice(0, 80)})`);
+
+  // --- HMR: a style-only edit swaps <style> in place; anything else reloads with scroll kept ---
+  const bridgeSrc = /<script>\/\*rosetack-dev-bridge\*\/([\s\S]*?)<\/script>/.exec(devDoc)?.[1];
+  assert(!!bridgeSrc, 'the dev document carries the HMR bridge (marker + script)');
+  assert(/sessionStorage/.test(bridgeSrc) && /swapStyles/.test(bridgeSrc), 'the bridge restores scroll and swaps styles');
+  // One SSE connection feeding messages in order: the dev server pushes exactly one message
+  // per rebuild ('css' or 'rebuild'), so each write below is answered by exactly one.
+  const openMessages = async () => {
+    const res = await fetch(devBase + '/__rosetack_reload');
+    const rd = res.body.getReader();
+    // One pending read for the reader's whole life: racing read() against a timer and
+    // abandoning the loser would let that read swallow the next chunk.
+    let pending = rd.read();
+    let buf = '';
+    let raw = '';
+    return {
+      next: async () => {
+        for (let i = 0; i < 600; i++) {
+          const r = await Promise.race([pending, new Promise((res2) => setTimeout(() => res2('tick'), 100))]);
+          if (r === 'tick') continue;
+          if (r.done) return null;
+          pending = rd.read();
+          buf += new TextDecoder().decode(r.value);
+          raw += buf;
+          const m = /data: (\w+)\n\n/.exec(buf);
+          if (m) { buf = buf.slice(m.index + m[0].length); return m[1]; }
+        }
+        console.error(`no SSE message in 60s (raw: ${JSON.stringify(raw.slice(-200))}; server: ${devOut.slice(-800)})`);
+        return null;
+      },
+      close: () => rd.cancel().catch(() => {}),
+    };
+  };
+  const stylePage = (color) => devBody('(hmr)') + `<style>h1 { color: ${color}; }</style>\n`;
+  const feed = await openMessages();
+  try {
+    fs.writeFileSync(devPage, stylePage('#112233'));
+    await feed.next(); // baseline: the style block appears
+    fs.writeFileSync(devPage, stylePage('#445566'));
+    const cssKind = await feed.next();
+    assert(cssKind === 'css', `a style-only edit pushes 'css' (got ${cssKind})`);
+    const styled = await (await fetch(devBase + '/')).text();
+    assert(styled.includes('#445566'), 'the dev document serves the edited style');
+    fs.writeFileSync(devPage, devBody('(edited more)'));
+    const rebuildKind = await feed.next();
+    assert(rebuildKind === 'rebuild', `a non-style edit pushes 'rebuild' (got ${rebuildKind})`);
+  } finally {
+    feed.close();
+  }
+  // The bridge itself, executed in jsdom ('outside-only': no real network, no real reload).
+  {
+    const { JSDOM } = await import('jsdom');
+    const newDom = (html) => new JSDOM(html, { url: devBase + '/', runScripts: 'outside-only', pretendToBeVisual: true });
+    // location.reload is read-only on a jsdom Window, so the bridge runs with shadowed globals.
+    const runBridge = (w, loc, fakeFetch) => new Function('window', 'document', 'location', 'history', 'sessionStorage', 'EventSource', 'fetch', 'DOMParser', 'setTimeout', bridgeSrc)(
+      w, w.document, loc, w.history, w.sessionStorage, w.EventSource, fakeFetch, w.DOMParser, setTimeout);
+    const dom = newDom('<!DOCTYPE html><html><head><style>.a{color:red}</style></head><body><h1 class="a">keep</h1></body></html>');
+    const w = dom.window;
+    let reloads = 0;
+    let fetches = 0;
+    let source = null;
+    w.EventSource = class { constructor() { source = this; } };
+    const freshDocument = '<!DOCTYPE html><html><head><style>.a{color:blue}</style></head><body><h1 class="a">keep</h1></body></html>';
+    runBridge(w, { href: devBase + '/', reload: () => { reloads++; } }, async () => { fetches++; return { text: async () => freshDocument }; });
+    Object.defineProperty(w, 'scrollY', { value: 480, configurable: true });
+    const liveH1 = w.document.querySelector('h1');
+    source.onmessage({ data: 'css' });
+    await new Promise((r) => setTimeout(r, 100));
+    assert(fetches === 1, "a 'css' message re-fetches the document");
+    assert(reloads === 0, "a 'css' message does not reload the page");
+    assert(w.document.querySelector('h1') === liveH1, "a 'css' message keeps the live DOM (no page swap)");
+    assert(w.document.querySelector('style').textContent.includes('blue'), "a 'css' message replaces the <style> text in place");
+    source.onmessage({ data: 'rebuild' });
+    await new Promise((r) => setTimeout(r, 100));
+    assert(reloads === 1, "a 'rebuild' message reloads the page");
+    assert(w.sessionStorage.getItem('__rosetack_scroll') === '480', "a 'rebuild' message saves the scroll offset before reloading");
+    const dom2 = newDom('<!DOCTYPE html><html><head></head><body>x</body></html>');
+    const w2 = dom2.window;
+    w2.sessionStorage.setItem('__rosetack_scroll', '480');
+    let restored = null;
+    w2.scrollTo = (_x, y) => { restored = y; };
+    w2.EventSource = class {};
+    runBridge(w2, { href: devBase + '/', reload: () => {} }, async () => ({ text: async () => '' }));
+    if (w2.document.readyState !== 'complete') w2.dispatchEvent(new w2.Event('load'));
+    assert(restored === 480, 'a reloaded document restores the saved scroll offset');
+    assert(w2.sessionStorage.getItem('__rosetack_scroll') === null, 'the saved offset is consumed once');
+  }
+
   const prodDoc = fs.readFileSync(path.join(REPO, 'dist', 'index.html'), 'utf8');
   assert(!prodDoc.includes('__rosetack_reload'), 'a built document carries no reload bridge');
+  assert(!prodDoc.includes('rosetack-dev-bridge'), 'a built document carries no HMR bridge (production bytes unchanged)');
   assert(!prodDoc.includes('<script>window.__rosetack_resume='), 'a built document carries no resume seed');
 } finally {
   devSrv.kill('SIGKILL');

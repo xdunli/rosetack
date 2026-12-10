@@ -11,7 +11,7 @@ import { pathToFileURL, fileURLToPath } from 'url';
 import { promisify } from 'util';
 import { AsyncLocalStorage } from 'async_hooks';
 import { Worker } from 'worker_threads';
-import { assertEmittedJsParseable, buildProject, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, type RouteInfo } from '../compiler/index.js';
+import { assertEmittedJsParseable, buildProject, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, type RouteInfo } from '../compiler/index.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
 import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
 import { generatePWA, injectPwaHead, type PwaOptions } from '../pwa.js';
@@ -1180,10 +1180,54 @@ function webHeadersToNode(web: any): Record<string, any> {
 
 // --- dev-only live reload + state bridge --- The dev server rebuilds on change; without a
 // signal the browser keeps showing the previous document.
-const DEV_BRIDGE = `<script>(function(){if(typeof EventSource==='undefined')return;var es=new EventSource('/__rosetack_reload');es.onmessage=function(m){if(m.data!=='rebuild')return;es.close();var s=window.__rosetack?window.__rosetack.state():null;if(s)fetch('/__rosetack_state',{method:'POST',body:s,headers:{'content-type':'application/json'}}).catch(function(){});setTimeout(function(){location.reload()},40)}})()</script>`;
+//
+// Two messages, not one:
+// - 'css': only style text changed (a .css file, or a <style> block of a .rose file). The
+//   client re-fetches its own document and swaps the <style> elements in place - no reload,
+//   so scroll, form fields and open menus survive.
+// - 'rebuild': anything else (markup, script, state) recompiled: a full reload, but the
+//   scroll offset is stashed in sessionStorage and restored, and the live state snapshot
+//   is posted back so the render resumes where the visitor left it.
+//
+// The EventSource is never closed: EventSource reconnects on its own after the dev server
+// restarts (that is the whole point of keeping it).
+const DEV_BRIDGE = `<script>/*rosetack-dev-bridge*/(function(){
+if(typeof EventSource==='undefined')return;
+var SCROLL='__rosetack_scroll';
+function saveScroll(){try{sessionStorage.setItem(SCROLL,String(window.scrollY||0))}catch(e){}}
+function restoreScroll(){try{var y=sessionStorage.getItem(SCROLL);if(y===null)return;sessionStorage.removeItem(SCROLL);if(+y)window.scrollTo(0,+y)}catch(e){}}
+function saveState(){try{var s=window.__rosetack?window.__rosetack.state():null;if(s)fetch('/__rosetack_state',{method:'POST',body:s,headers:{'content-type':'application/json'},keepalive:true}).catch(function(){})}catch(e){}}
+function reload(){saveScroll();saveState();setTimeout(function(){location.reload()},40)}
+function swapStyles(html){
+  var fresh=new DOMParser().parseFromString(html,'text/html');
+  var next=fresh.querySelectorAll('style');
+  var live=document.querySelectorAll('style');
+  var plain=[];
+  for(var k=0;k<live.length;k++)if(!live[k].getAttribute('id'))plain.push(live[k]);
+  var n=0;
+  for(var i=0;i<next.length;i++){
+    var el=next[i];
+    var id=el.getAttribute('id');
+    var target=id?document.getElementById(id):plain[n++];
+    if(target)target.textContent=el.textContent;
+    else if(document.head&&document.importNode)document.head.appendChild(document.importNode(el,true));
+  }
+}
+function applyCss(){fetch(location.href,{cache:'no-store'}).then(function(r){return r.text()}).then(swapStyles,reload)}
+try{if('scrollRestoration' in history)history.scrollRestoration='manual'}catch(e){}
+if(document.readyState==='complete')restoreScroll();else window.addEventListener('load',restoreScroll);
+var es=new EventSource('/__rosetack_reload');
+es.onmessage=function(m){
+  var data=m&&m.data;
+  if(data==='css')applyCss();
+  else if(data==='rebuild'||data==='reload')reload();
+};
+})()</script>`;
 
 let devResume: string | null = null;
 const devClients = new Set<any>();
+// Last source text seen per .rose file, for isStyleOnlyChange: one edit's before/after.
+const devSnapshots = new Map<string, string>();
 
 let devMode = false;
 
@@ -1224,13 +1268,44 @@ function devSaveState(req: any, res: any): void {
 }
 
 /** Push the rebuild signal to every open dev tab. */
-function devNotify(): void {
+function devNotify(kind: 'css' | 'rebuild' = 'rebuild'): void {
   for (const res of devClients) {
     try {
-      res.write('data: rebuild\n\n');
+      res.write(`data: ${kind}\n\n`);
     } catch {
       devClients.delete(res);
     }
+  }
+}
+
+// How a change relates to the styles: true = style text only, false = something else,
+// null = the file's content did not actually change (fs.watch delivers one save as several
+// events; the duplicates must not downgrade a style-only window). A .css file is style-only,
+// and a .rose edit is compared with the compiler's own styleOnlyChange, which strips the
+// <style> blocks with its scanners (splitScriptBlocks, stripStyleBlocks) - a script that
+// merely mentions "<style>" is never mistaken for one. A new or deleted file is never
+// style-only: the route set itself changed.
+//
+// Classified when the build is about to start, not when the event arrives: fs.watch fires
+// while the writer still holds the file, so an immediate read sees a half-written source.
+function isStyleOnlyChange(filename: string | null): boolean | null {
+  const name = String(filename ?? '');
+  if (!name) return false;
+  const file = path.join(SRC_DIR, name.replace(/^[\\/]+/, ''));
+  const ext = path.extname(name).toLowerCase();
+  if (ext === '.css') return true;
+  if (ext !== '.rose') return false;
+  try {
+    const before = devSnapshots.get(file);
+    const after = fs.readFileSync(file, 'utf-8');
+    devSnapshots.set(file, after);
+    if (before === undefined) return false;
+    if (before === after) return null;
+    return styleOnlyChange(before, after);
+  } catch {
+    // A vanished file is a structural change (its route goes away).
+    devSnapshots.delete(file);
+    return false;
   }
 }
 
@@ -1240,28 +1315,46 @@ let devBuild: Promise<void> | null = null;
 let devDirty = false;
 let devDirtyMid = false;
 let devBuildStartMs = 0;
+// The changed files the pending build has not classified yet. One save is several fs.watch
+// events (and the same file may be saved twice), so the set holds paths, not events.
+const devPending = new Set<string | null>();
+
+/** The message the pending build should push: 'css' only when every change is style text,
+ *  'none' when the events carried no actual change (fs.watch duplicates one save). */
+function pendingKind(): 'css' | 'rebuild' | 'none' {
+  let kind: 'css' | 'rebuild' | 'none' = devPending.size ? 'css' : 'none';
+  for (const file of devPending) {
+    if (isStyleOnlyChange(file) !== true) kind = 'rebuild';
+  }
+  devPending.clear();
+  return kind;
+}
 
 function startDevBuild(): Promise<void> {
-  if (!devBuild) {
-    devDirty = false;
-    devBuildStartMs = Date.now();
-    devBuild = (async () => {
-      try {
-        console.log('Rebuilding...');
-        await build();
-        devNotify();
-        devNotify();
-      } catch (err) {
-        console.error('Build failed (server still running):', err instanceof Error ? err.message : String(err));
-      } finally {
-        devBuild = null;
-        if (devDirtyMid) {
-          devDirtyMid = false;
-          startDevBuild();
-        }
+  if (devBuild) return devBuild;
+  // Fold in the changes queued while the previous build ran: this build reads the latest
+  // files, so one build covers them all (and a duplicate event alone builds nothing).
+  const kind = pendingKind();
+  devDirty = false;
+  devDirtyMid = false;
+  if (kind === 'none') return Promise.resolve();
+  devBuildStartMs = Date.now();
+  devBuild = (async () => {
+    try {
+      console.log('Rebuilding...');
+      await build();
+      // One message per build: the tab acts on a single 'rebuild'/'css'.
+      devNotify(kind);
+    } catch (err) {
+      console.error('Build failed (server still running):', err instanceof Error ? err.message : String(err));
+    } finally {
+      devBuild = null;
+      if (devDirtyMid) {
+        devDirtyMid = false;
+        startDevBuild();
       }
-    })();
-  }
+    }
+  })();
   return devBuild;
 }
 
@@ -2056,6 +2149,11 @@ async function dev(): Promise<void> {
   } catch (err) {
     console.error('Initial build failed (server still running):', err instanceof Error ? err.message : err);
   }
+  // The baseline isStyleOnlyChange compares an edit against: seeded from the tree as the
+  // first build saw it, so the first save is already judged (not treated as brand new).
+  for (const f of [...await scanRoseFiles(SRC_DIR), ...await scanComponentFiles(SRC_DIR)]) {
+    try { devSnapshots.set(f, fs.readFileSync(f, 'utf-8')); } catch { /* vanished: no baseline */ }
+  }
 
   let timeout: any;
   fs.watch(SRC_DIR, { recursive: true }, (_ev, filename) => {
@@ -2067,13 +2165,26 @@ async function dev(): Promise<void> {
       const norm = String(filename).replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
       const segs = norm.split('/').filter(Boolean);
       if (segs.some((s) => s === 'dist' || s === 'node_modules' || s === '.git' || s === '.rosetack' || s === '.rosetack-build' || s === '.rosetack-dev')) return;
+      // A document an export target wrote (the .iframe.html shells) is output, not source:
+      // rebuilding on it would loop, and it is not a style-only change anyway.
+      if (norm.endsWith('.iframe.html')) return;
+      // A directory event is the parent's mtime moving because a child was written - the
+      // build's own write into src/.rosetack/routes.ts is exactly this, and rebuilding for
+      // it queued a spurious second build after every startup. The child's own event
+      // carries the change; a removed directory comes back as its files' delete events.
+      try {
+        if (fs.statSync(path.join(SRC_DIR, String(filename))).isDirectory()) return;
+      } catch { /* vanished: keep the conservative path below */ }
     }
     if (devBuild) {
       // A change racing a running build. The build reads sources within its first instants,
       // so a file last written BEFORE the build began is already in it …
       try {
         const st = fs.statSync(path.join(SRC_DIR, filename ?? ''));
-        if (st.mtimeMs > devBuildStartMs) devDirtyMid = true;
+        if (st.mtimeMs > devBuildStartMs) {
+          devPending.add(filename ?? null);
+          devDirtyMid = true;
+        }
       } catch {
         // filename can be null (fs.watch omits it when unavailable): path.extname would
         // throw on null …
@@ -2081,10 +2192,14 @@ async function dev(): Promise<void> {
         const norm = name.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
         const segs = norm.split('/').filter(Boolean);
         const excluded = segs.some((s) => s === 'dist' || s === 'node_modules' || s === '.git' || s === '.rosetack' || s === '.rosetack-build' || s === '.rosetack-dev');
-        if (!excluded && SOURCE_EXT.has(path.extname(segs[segs.length - 1] ?? '').toLowerCase())) devDirtyMid = true;
+        if (!excluded && SOURCE_EXT.has(path.extname(segs[segs.length - 1] ?? '').toLowerCase())) {
+          devPending.add(filename ?? null);
+          devDirtyMid = true;
+        }
       }
       return;
     }
+    devPending.add(filename ?? null);
     devDirty = true;
     clearTimeout(timeout);
     // A short window, not the classic 200ms: raw fs.watch delivers a save in ~5-10ms

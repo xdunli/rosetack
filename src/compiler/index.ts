@@ -82,6 +82,22 @@ const styleBlocksIn = (src: string): string[] =>
   [...src.matchAll(new RegExp(STYLE_PATTERN, 'g'))].map((m) => m[1]);
 const stripStyleBlocks = (src: string): string =>
   src.replace(new RegExp(STYLE_PATTERN, 'g'), '');
+/**
+ * True when two versions of one .rose source differ only in style text: the contents of
+ * <style> blocks (a component's scoped CSS, a page's route-level block, or one inside
+ * <head>). Everything else - markup, script, <head> tags - counts as structural. The dev
+ * server uses it to decide between an in-place style swap and a full reload.
+ * splitScriptBlocks runs first, so a script that merely mentions "<style>" is code, not a
+ * style block.
+ */
+export function styleOnlyChange(before: string, after: string): boolean {
+  if (before === after) return false;
+  const structural = (source: string): string => {
+    const { script, rest } = splitScriptBlocks(source);
+    return script + stripStyleBlocks(rest);
+  };
+  return structural(before) === structural(after);
+}
 // the bridge was `[^=]*`, which crosses `}`, `;` and newlines - `function f() { let t }`
 // (ASI) made the NEXT top-level decl match from `t` and misreport it as nested …
 const DECL_RE = /(?<=^|[;}{\n])[ \t]*(?:let|const|var)\s+(\w+)[^\n;{}=]*=\s*\$(state|data|kv|persist|derived)\b/g;
