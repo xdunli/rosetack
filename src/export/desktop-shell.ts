@@ -119,9 +119,10 @@ async function copyTree(from: string, to: string): Promise<void> {
 
 async function copyPublicTree(from: string, to: string, root = true): Promise<void> {
   await fs.promises.mkdir(to, { recursive: true });
+  const reserved = new Set(['index.html', 'server.js', 'prod.mjs', 'headers.json', 'broken.json', 'package.json']);
   for (const entry of await fs.promises.readdir(from, { withFileTypes: true })) {
     if (entry.name === '.DS_Store') continue;
-    if (root && entry.name === 'index.html') continue;
+    if (root && reserved.has(entry.name)) continue;
     const src = path.join(from, entry.name);
     const dest = path.join(to, entry.name);
     if (entry.isDirectory()) await copyPublicTree(src, dest, false);

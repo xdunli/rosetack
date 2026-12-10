@@ -3201,6 +3201,12 @@ fun WebHome(initialRoute: String = "/") {
                 // URIs that the page's File objects read through.
                 settings.allowFileAccess = false
                 settings.allowContentAccess = true
+                // The web build already owns its colours, including
+                // prefers-color-scheme. Algorithmic darkening would tint the
+                // pixel-faithful surface a second time.
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    settings.forceDark = WebSettings.FORCE_DARK_OFF
+                }
                 if (${allowInsecureApi}) {
                     // The asset origin is https. A development API on http
                     // would otherwise be blocked as mixed content before the

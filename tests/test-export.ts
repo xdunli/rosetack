@@ -333,6 +333,7 @@ try {
     assert(webIndex.includes('rosetack-shell.js'), 'android --webview: the shell bridge is tagged into every document');
     assert(webHome.includes('WebViewAssetLoader') && webHome.includes('https://appassets.androidplatform.net/') && webHome.includes('SiteHandler'), 'android --webview: WebHome serves assets over the https asset origin at the root');
 assert(webHome.includes('onShowFileChooser') && webHome.includes('ActivityResultContracts.OpenDocument'), 'android --webview: file inputs open the system picker');
+assert(webHome.includes('FORCE_DARK_OFF'), 'android --webview: the web palette is not darkened a second time');
 assert(webHome.includes('appliedInitial'), 'android --webview: a deep-link route is applied once');
 assert(webHome.includes('setDownloadListener') && webHome.includes('roseDownload'), 'android --webview: download links reach the download manager');
     assert(webAct.includes('WebHome(initialRoute = deepLink)') && !webAct.includes('RoseApp(initialRoute = deepLink)'), 'android --webview: the activity opens the web home, not the Compose route table');

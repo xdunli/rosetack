@@ -298,7 +298,10 @@ export async function emitSwift(opts: EmitSwiftOptions): Promise<{ pages: string
   await fs.promises.writeFile(path.join(appDir, 'RoseRootView.swift'), renderRoot(pages), 'utf8');
   if (opts.webview) await fs.promises.writeFile(path.join(appDir, 'RoseWebView.swift'), renderRoseWebView(), 'utf8');
   await fs.promises.writeFile(path.join(appDir, 'rosetackApp.swift'), renderApp(appSwift, native.includes('scan-code') || native.includes('modal'), opts.webview === true), 'utf8');
-  await fs.promises.writeFile(path.join(appDir, 'Info.plist'), renderInfoPlist(app, native, [...fontMap].map(([family, file]) => ({ family, file })), bodyBg), 'utf8');
+  await fs.promises.writeFile(path.join(appDir, 'Info.plist'), renderInfoPlist(app, native, [...fontMap].map(([family, file]) => ({ family, file })), bodyBg, /^http:\/\//i.test(opts.apiBase ?? '')), 'utf8');
+  if (/^http:\/\//i.test(opts.apiBase ?? '')) {
+    warnings.push('xcode: --api is http - Info.plist allows the load, but use https for a store build');
+  }
 
   const swiftFiles = walk(appDir).filter((f) => f.endsWith('.swift'));
   await fs.promises.writeFile(path.join(out, `${APP}.xcodeproj`, 'project.pbxproj'), renderProject(app, swiftFiles, appDir, opts.apiBase ?? '', opts.webview === true), 'utf8');
@@ -2397,7 +2400,7 @@ struct RoseRootView: View {
 `;
 }
 
-function renderInfoPlist(app: AppIdentity, native: NativeCapability[], fonts: Array<{ family: string; file: string }> = [], launchColor = ''): string {
+function renderInfoPlist(app: AppIdentity, native: NativeCapability[], fonts: Array<{ family: string; file: string }> = [], launchColor = '', insecureApi = false): string {
   // App Store Connect refuses a second upload of one version with the same build number,
   // and a literal "1" never moves.
   const buildNumber = nativeBuildNumber(app.version);
@@ -2432,6 +2435,13 @@ ${app.scheme ? `    <key>CFBundleURLTypes</key>
             </array>
         </dict>
     </array>
+` : ''}${insecureApi ? `    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+        <key>NSAllowsArbitraryLoadsInWebContent</key>
+        <true/>
+    </dict>
 ` : ''}    <key>RoseAPIBase</key>
     <string>$(ROSE_API_BASE)</string>
     <key>CFBundleDisplayName</key>
