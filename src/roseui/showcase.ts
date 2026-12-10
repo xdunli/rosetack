@@ -11,7 +11,7 @@ import {
   roseIcon, roseImage, roseRow, roseColumn, roseStack, roseGrid, roseList,
   roseListItem, roseDivider, roseSpacer, roseInput, roseSwitch, roseSlider,
   roseProgress, roseBadge, roseAvatar, roseTabs, roseDialog, roseChart,
-  roseTable, roseTooltip, roseMenu,
+  roseTable, roseTooltip, roseMenu, roseNative,
 } from './widgets.js';
 
 type Font = keyof RoseTheme['type'];
@@ -569,6 +569,14 @@ function containerItems(k: Kit): RoseWidget[] {
         color: k.p.surfaceRaised, textColor: k.p.onSurface },
       cellText('containers.dialog.t', 'Dialog body', w - 2 * k.px(2), k.p.onSurface),
     )));
+  // NativeSlot: the engine reserves the rect and emits a Native op; the web
+  // shell overlays a host view or draws its placeholder frame.
+  items.push(panel(k, 'containers.native', 'NativeSlot', 112,
+    roseNative({
+      key: 'containers.native.box', id: 'showcase.native', params: 'mode=inline',
+      width: w, height: 56, minHeight: 0,
+      action: 'containers.native',
+    })));
   return items;
 }
 

@@ -52,6 +52,11 @@ export const W = {
   Divider: 15, Spacer: 16, Input: 17, Switch: 18, Slider: 19, Progress: 20,
   Badge: 21, Avatar: 22, Tabs: 23, Dialog: 24, Chart: 25, Table: 26,
   Tooltip: 27, Menu: 28,
+  /** NativeSlot: a rect reserved for an embedded native view. The display list
+   *  emits one Native op per visible node; hosts attach/overlay native content.
+   *  `id` (stable host key) and `params` (optional `key=value` lines) are
+   *  interned strings. Layout uses explicit w/h or minWidth/minHeight hints. */
+  Native: 29,
 } as const;
 export type WidgetKind = (typeof W)[keyof typeof W];
 
@@ -59,7 +64,16 @@ export type WidgetKind = (typeof W)[keyof typeof W];
 export const OP = {
   Rect: 1, RoundedRect: 2, Text: 3, Circle: 4, Line: 5, Image: 6, Shadow: 7,
   Gradient: 8, Clip: 9, Restore: 10, Border: 11,
+  /** NativeSlot: embed a native view. node = originating scene node index;
+   *  rect = node rect (viewport space; enclosing Clip scopes still clip);
+   *  text = payload string `id` or `id + NATIVE_PAYLOAD_SEP + params`
+   *  (NO_STRING when unset), params being newline-joined `key=value` lines;
+   *  param0/param1 = 0; color = 0. No other slots. */
+  Native: 12,
 } as const;
+/** Separates a NativeSlot id from its optional params inside the op's one
+ *  string-table payload (`id + NATIVE_PAYLOAD_SEP + "key=value\n..."`). */
+export const NATIVE_PAYLOAD_SEP = '\u0000';
 export type OpCode = (typeof OP)[keyof typeof OP];
 
 /* --------------------------------------------------------------------- theme */
@@ -136,6 +150,11 @@ export interface RoseProps {
   /** stable key for diffing list children */
   key?: string;
   value?: number; max?: number; active?: boolean; src?: string;
+  /** NativeSlot host key (falls back to `src`). */
+  id?: string;
+  /** NativeSlot params: newline-joined `key=value` lines, or a flat table of
+   *  JSON primitives (serialized with sorted keys). */
+  params?: string | Readonly<Record<string, string | number | boolean>>;
   columns?: number;
   /** Interaction state, for cataloguing every control's visual states. */
   state?: 'normal' | 'hover' | 'pressed' | 'focus' | 'disabled';
@@ -301,6 +320,8 @@ export interface RosePatch {
  *   Table     dir=1 gap=0
  *   Tooltip   bg=scrim radius=2 font=caption pad=2
  *   Menu      bg=surfaceRaised radius=3 elevation=2 dir=1
+ *   Native    embedded native view slot; explicit w/h or minW/minH measurement
+ *             hints; `id`/`params` interned; emits one Native op, paints nothing
  *   tone overrides bg: brand|surface|surfaceAlt|danger|success|warning map to
  *     the same-named palette slot; transparent = 0. color overrides bg outright;
  *     textColor overrides fg outright; otherwise fg = onBrand when the resolved
@@ -445,6 +466,10 @@ export interface RoseShell {
  *                (bit-cast u32 -> f32, not a numeric float), param0 = angle deg
  *   Clip         push clip rect; Restore pops it. Both carry no color.
  *   Border       stroked rounded rect: param0 = radius, param1 = stroke width
+ *   Native       embed a native view: text = `id` or `id\0key=value\n...`
+ *                payload; x/y/w/h = slot rect in viewport space; other slots 0.
+ *                An op record is fixed-width, so a decoder that does not know
+ *                an opcode can skip exactly 40 bytes and keep decoding.
  *
  * String table, stringCount entries, immediately after ops:
  *   u32 byteLength + UTF-8 bytes (no terminator). Index order = table order.

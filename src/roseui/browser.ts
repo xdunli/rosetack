@@ -25,6 +25,8 @@ import { layoutScene } from './layout.js';
 import { paintScene } from './paint.js';
 import { RoseTimeline } from './animation.js';
 import type { RoseAnimationSpec } from './animation.js';
+import { nativeSlots as slotsOf } from './native.js';
+import type { RoseNativeHost, RoseNativeSlot } from './native.js';
 import { encodeDisplayList } from './wire.js';
 import { measureText as hostMeasureText } from './host.js';
 import { roseTheme } from './theme.js';
@@ -140,6 +142,15 @@ export interface RoseBrowserEngine {
   readonly nodeCount: number;
   /** Swap the theme and rebuild the scene (the next relayout uses it). */
   setTheme(theme: RoseSerializedTheme | string): void;
+  /** Register the native-view embedder (a DOM overlay, a WebView host, ...).
+   *  Every relayout reports the visible NativeSlot rects to it, in viewport
+   *  coordinates; null clears it (the shell then paints placeholders). */
+  setNativeHost(host: RoseNativeHost | null): void;
+  /** The NativeSlot rects of the last encoded frame, in painter order. */
+  readonly nativeSlots: readonly RoseNativeSlot[];
+  /** True while a native host is registered, so a shell can skip its
+   *  placeholder painting. */
+  readonly nativeHosted: boolean;
   /** Queue a scene-property animation (opacity, translation, radius, color
    *  alpha). Engine state only: the wire stays a per-frame snapshot. */
   animate(spec: RoseAnimationSpec): { readonly id: string; cancel(): void };
@@ -208,6 +219,17 @@ function mutableNode(src: RoseSerializedWidget): MutableNode {
   for (const key of Object.keys(raw)) {
     if (key === '__proto__') continue;
     const value = raw[key];
+    // NativeSlot params are the one structured prop: a flat table of JSON
+    // primitives, rebuilt entry by entry so no object sneaks into a style.
+    if (key === 'params' && kind === W.Native && value && typeof value === 'object' && !Array.isArray(value)) {
+      const table: Record<string, string | number | boolean> = {};
+      for (const [pk, pv] of Object.entries(value as Record<string, unknown>)) {
+        if (pk === '__proto__') continue;
+        if (typeof pv === 'string' || typeof pv === 'number' || typeof pv === 'boolean') table[pk] = pv;
+      }
+      props.params = table;
+      continue;
+    }
     // Only JSON primitives reach a style; everything else is dropped, so a
     // hostile payload cannot smuggle objects into the scene.
     if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')
@@ -421,6 +443,9 @@ class BrowserEngine implements RoseBrowserEngine {
   private viewWidth = 0;
   private viewHeight = 0;
   private timeline: RoseTimeline | null = null;
+  /** Native-view embedder and the slots of the last encoded frame. */
+  private nativeHost: RoseNativeHost | null = null;
+  private slots: RoseNativeSlot[] = [];
 
   constructor(opts: RoseBrowserEngineOptions = {}) {
     this.opts = opts;
@@ -495,6 +520,20 @@ class BrowserEngine implements RoseBrowserEngine {
       this.setTextDirty = this.inputActions.length > 0;
     }
   }
+
+  /** Register (or clear) the native-view embedder. The previous host is told
+   *  to clear its views immediately, and the next relayout reports the new
+   *  frame's slots even when nothing else changed. */
+  setNativeHost(host: RoseNativeHost | null): void {
+    const next = host && typeof host.place === 'function' ? host : null;
+    if (this.nativeHost && this.nativeHost !== next) this.nativeHost.place([]);
+    this.nativeHost = next;
+    this.invalidate();
+    if (next) next.place(this.slots);
+  }
+
+  get nativeSlots(): readonly RoseNativeSlot[] { return this.slots; }
+  get nativeHosted(): boolean { return this.nativeHost !== null; }
 
   /** Pick the breakpoint tree for this width; rebuild the scene on change. */
   private selectTree(width: number): void {
@@ -1018,6 +1057,11 @@ class BrowserEngine implements RoseBrowserEngine {
       for (let i = 0; i < display.count; i++)
         this.timeline.translateRect(display.node[i]!, display.rect, i);
     }
+    // Native slots are part of the frame: collect them after every transform
+    // (scroll is already in the boxes, the timeline translated the rects) and
+    // hand them to the embedder. With no host the shell paints placeholders.
+    this.slots = slotsOf(display);
+    this.nativeHost?.place(this.slots);
     const bytes = encodeDisplayList(display);
     this.bytes = bytes.length;
     this.width = display.width;

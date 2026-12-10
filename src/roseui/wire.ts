@@ -151,8 +151,11 @@ export function decodeDisplayList(bytes: Uint8Array): RoseDisplayList {
   for (let o = 0; o < opCount; o++) {
     const b = ROSE_HEADER_BYTES + o * ROSE_OP_BYTES;
     op[o] = dv.getUint8(b + 0);
-    if (op[o] < OP.Rect || op[o] > OP.Border)
-      throw new Error(`ROSE frame: unknown opcode ${op[o]} at op ${o}`);
+    // Every op record is fixed-width, so an opcode this decoder does not know
+    // yet is still structurally decodable: keep it (painters ignore unknown
+    // codes) instead of rejecting the whole frame. 0 stays invalid.
+    if (op[o] === 0)
+      throw new Error(`ROSE frame: unknown opcode 0 at op ${o}`);
     if (dv.getUint16(b + 2, true) !== 0)
       throw new Error(`ROSE frame: op reserved word must be zero at op ${o}`);
     node[o] = dv.getUint32(b + 4, true);
@@ -209,6 +212,7 @@ export function opName(op: number): string {
     case OP.Clip: return 'Clip';
     case OP.Restore: return 'Restore';
     case OP.Border: return 'Border';
+    case OP.Native: return 'Native';
     default: return `Unknown(${op})`;
   }
 }

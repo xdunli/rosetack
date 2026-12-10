@@ -7,6 +7,7 @@ import { W } from './contract.js';
 import type {
   RoseWidget, RoseTheme, RoseScene, RoseStyle, RoseProps, Color,
 } from './contract.js';
+import { nativeParams, nativePayload } from './native.js';
 
 const JUSTIFY: Readonly<Record<string, number>> = {
   start: 0, center: 1, end: 2, between: 3, around: 4, evenly: 5,
@@ -203,6 +204,15 @@ function resolveStyle(
   if (typeof props.src === 'string' && props.src.length > 0) st.srcIdx = intern(props.src);
   if (typeof props.action === 'string' && props.action.length > 0) st.actionIdx = intern(props.action);
   if (typeof props.key === 'string' && props.key.length > 0) intern(props.key);
+  // NativeSlot: the op payload is `id` plus optional params, not a text run.
+  // srcIdx is the wire's one free payload slot for this kind.
+  if (kind === W.Native) {
+    const id = typeof props.id === 'string' && props.id.length > 0
+      ? props.id
+      : typeof props.src === 'string' ? props.src : '';
+    const payload = nativePayload(id, nativeParams(props.params));
+    st.srcIdx = payload.length > 0 ? intern(payload) : -1;
+  }
   return st;
 }
 

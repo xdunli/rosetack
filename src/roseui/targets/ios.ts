@@ -755,7 +755,8 @@ enum RoseTackFrame {
             ops.reserveCapacity(opCount)
             for _ in 0..<opCount {
                 let opcode = try r.u8()
-                guard opcode >= 1 && opcode <= 11 else {
+                // Fixed 40-byte records: keep unknown (future) codes; the painter skips them.
+                guard opcode >= 1 else {
                     throw RoseTackFrameError.bounds("unknown op " + String(opcode))
                 }
                 let opFlags = try r.u8()
@@ -1070,6 +1071,12 @@ final class RoseTackView: UIView {
             ctx.setStrokeColor(cgColor(op.color))
             ctx.setLineWidth(CGFloat(op.param1))
             ctx.strokePath()
+        case ${OP.Native}:
+            // EXTENSION POINT: a host UIView (WKWebView, MKMapView, ...) is
+            // added as a subview at this rect. Until one registers, frame it.
+            ctx.setStrokeColor(UIColor(white: 0.55, alpha: 1.0).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.stroke(r)
         default:
             break
         }
@@ -1078,7 +1085,7 @@ final class RoseTackView: UIView {
     private func isHittable(_ opcode: UInt8) -> Bool {
         switch opcode {
         case ${OP.Rect}, ${OP.RoundedRect}, ${OP.Text}, ${OP.Circle},
-             ${OP.Image}, ${OP.Gradient}, ${OP.Border}:
+             ${OP.Image}, ${OP.Gradient}, ${OP.Border}, ${OP.Native}:
             return true
         default:
             return false

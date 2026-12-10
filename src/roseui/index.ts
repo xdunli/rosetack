@@ -8,7 +8,7 @@
  */
 export {
   ROSE_MAGIC, ROSE_WIRE_VERSION, ROSE_HEADER_BYTES, ROSE_OP_BYTES,
-  NO_STRING, W, OP, DESKTOP_TARGETS, MINI_TARGETS,
+  NO_STRING, W, OP, DESKTOP_TARGETS, MINI_TARGETS, NATIVE_PAYLOAD_SEP,
 } from './contract.js';
 export type {
   RoseTarget, WidgetKind, OpCode, Color, RosePalette, RoseTypeLevel,
@@ -28,9 +28,13 @@ export {
   roseIcon, roseImage, roseRow, roseColumn, roseStack, roseGrid, roseList,
   roseListItem, roseDivider, roseSpacer, roseInput, roseSwitch, roseSlider,
   roseProgress, roseBadge, roseAvatar, roseTabs, roseDialog, roseChart,
-  roseTable, roseTooltip, roseMenu, WIDGET_NAMES, widgetName, walk,
+  roseTable, roseTooltip, roseMenu, roseNative, WIDGET_NAMES, widgetName, walk,
   cloneWidget,
 } from './widgets.js';
+export {
+  nativePayload, nativeParams, parseNativePayload, nativeSlots,
+} from './native.js';
+export type { RoseNativeSlot, RoseNativeHost } from './native.js';
 export { galleryScene, galleryVariants } from './gallery.js';
 export { showcaseScene, showcaseBreakpoints, SHOWCASE_CATEGORIES } from './showcase.js';
 

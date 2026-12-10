@@ -146,6 +146,7 @@ export const roseChart = make(W.Chart);
 export const roseTable = make(W.Table);
 export const roseTooltip = make(W.Tooltip);
 export const roseMenu = make(W.Menu);
+export const roseNative = make(W.Native);
 
 export const WIDGET_NAMES: Record<number, string> = Object.freeze({
   [W.Scaffold]: 'Scaffold',
@@ -176,6 +177,7 @@ export const WIDGET_NAMES: Record<number, string> = Object.freeze({
   [W.Table]: 'Table',
   [W.Tooltip]: 'Tooltip',
   [W.Menu]: 'Menu',
+  [W.Native]: 'Native',
 });
 
 export function widgetName(kind: number): string {

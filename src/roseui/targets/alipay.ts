@@ -49,7 +49,7 @@ export const OP_BYTES = 40;
 export const NO_STRING = 0xffffffff;
 export const OP = {
   Rect: 1, RoundedRect: 2, Text: 3, Circle: 4, Line: 5, Image: 6,
-  Shadow: 7, Gradient: 8, Clip: 9, Restore: 10, Border: 11
+  Shadow: 7, Gradient: 8, Clip: 9, Restore: 10, Border: 11, Native: 12
 };
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -144,7 +144,8 @@ export function decodeFrame(bytes) {
   for (let i = 0; i < opCount; i++) {
     const base = HEADER_BYTES + i * OP_BYTES;
     const code = b[base];
-    if (code < 1 || code > 11) { throw new Error('ROSE: unknown op ' + code); }
+    // Fixed 40-byte records: keep unknown (future) codes, the painter skips them.
+    if (code < 1) { throw new Error('ROSE: unknown op ' + code); }
     if (readU16(b, base + 2) !== 0) { throw new Error('ROSE: op reserved word must be zero'); }
     const text = readU32(b, base + 36);
     if (text !== NO_STRING && text >= stringCount) {
@@ -341,6 +342,17 @@ export function paintFrame(ctx, frame, env) {
           ctx.strokeRect(x, y, w, h);
         }
         break;
+      case OP.Native: {
+        // EXTENSION POINT: a mini-program host embeds a native component at
+        // this rect (cover-view, map, video, ...). Until one registers, frame
+        // the slot so the reserved area stays visible.
+        var nativeHost = env && env.nativeSlot;
+        if (typeof nativeHost === 'function') { nativeHost(op, x, y, w, h); break; }
+        ctx.setStrokeStyle('rgba(128,128,128,0.85)');
+        ctx.setLineWidth(1);
+        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+        break;
+      }
       default:
         break;
     }

@@ -2,7 +2,7 @@
  * roseui platform shell: Windows (C# / WPF).
  *
  * The generated custom FrameworkElement decodes every embedded ROSE FRAME v1
- * with an explicitly little-endian BinaryReader and paints all eleven opcodes
+ * with an explicitly little-endian BinaryReader and paints every opcode
  * through DrawingContext. Resize and per-monitor DPI changes select the right
  * adaptive frame.
  */
@@ -238,7 +238,8 @@ public static class RoseFrameDecoder
             byte opFlags = reader.ReadByte();
             if (ReadU16LE(reader) != 0)
                 throw new InvalidDataException("ROSE: op reserved word must be zero");
-            if (op < 1 || op > 11)
+            // Fixed 40-byte records: keep unknown (future) codes; the painter skips them.
+            if (op < 1)
                 throw new InvalidDataException("ROSE: unknown op " + op);
             uint node = ReadU32LE(reader);
             float x = ReadSingleLE(reader);
@@ -369,7 +370,7 @@ ${rows}
                 throw new InvalidDataException("ROSE: invalid embedded frame " + i);
             foreach (RoseOp op in frame.Ops)
             {
-                if (op.Op < 1 || op.Op > 11)
+                if (op.Op < 1)
                     throw new InvalidDataException("ROSE: invalid opcode in frame " + i);
             }
         }
@@ -514,6 +515,15 @@ public static class RosePainter
                             target => target.DrawRoundedRectangle(null, pen, rect, radius, radius));
                     else
                         WithShadow(dc, shadow, rect, 0, target => target.DrawRectangle(null, pen, rect));
+                    break;
+                }
+                case 12:
+                {
+                    // EXTENSION POINT: add the host UIElement (WebView2,
+                    // MediaElement, ...) at this rect. Until one registers,
+                    // frame the slot.
+                    var slotPen = FrozenPen(new SolidColorBrush(Color.FromRgb(0x88, 0x88, 0x88)), 1);
+                    dc.DrawRectangle(null, slotPen, rect);
                     break;
                 }
                 default:

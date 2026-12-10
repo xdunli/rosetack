@@ -633,6 +633,7 @@ object RoseTackFrame {
     const val OP_CLIP = ${OP.Clip}
     const val OP_RESTORE = ${OP.Restore}
     const val OP_BORDER = ${OP.Border}
+    const val OP_NATIVE = ${OP.Native}
 
     private const val FRAME_BASE64 = "${b64}"
 
@@ -674,7 +675,8 @@ object RoseTackFrame {
         while (i < opCount) {
             val base = HEADER_BYTES + i.toInt() * OP_BYTES
             val opcode = bb.get(base).toInt() and 0xFF
-            if (opcode < 1 || opcode > 11) {
+            // Fixed 40-byte records: keep unknown (future) codes; the painter skips them.
+            if (opcode < 1) {
                 throw FrameFormatException("ROSE: unknown op " + opcode)
             }
             val opFlags = bb.get(base + 1).toInt() and 0xFF
@@ -925,6 +927,14 @@ ${live ? LIVE_VIEW_API : ''}    override fun onMeasure(widthMeasureSpec: Int, he
                 stroke.strokeWidth = op.param1
                 canvas.drawRoundRect(box, op.param0, op.param0, stroke)
             }
+            RoseTackFrame.OP_NATIVE -> {
+                // EXTENSION POINT: a host AndroidView (WebView, MapView, ...)
+                // attaches at this rect. Until one registers, frame the slot.
+                stroke.style = Paint.Style.STROKE
+                stroke.color = 0xFF888888.toInt()
+                stroke.strokeWidth = 1f
+                canvas.drawRect(box, stroke)
+            }
         }
     }
 
@@ -935,7 +945,8 @@ ${live ? LIVE_VIEW_API : ''}    override fun onMeasure(widthMeasureSpec: Int, he
         RoseTackFrame.OP_CIRCLE,
         RoseTackFrame.OP_IMAGE,
         RoseTackFrame.OP_GRADIENT,
-        RoseTackFrame.OP_BORDER -> true
+        RoseTackFrame.OP_BORDER,
+        RoseTackFrame.OP_NATIVE -> true
         else -> false
     }
 

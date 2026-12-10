@@ -101,5 +101,10 @@ globalThis.roseuiContentHeight = function () { return globalThis.roseui.contentH
 globalThis.roseuiNodeCount = function () { return globalThis.roseui.nodeCount; };
 globalThis.roseuiSetMeasure = function (fn) { globalThis.ROSE_MEASURE = fn; };
 globalThis.roseuiCurrentScrollY = function () { return globalThis.roseui.currentScrollY; };
+// NativeSlot embedder: fn(slots) places native views over the frame; null clears.
+globalThis.roseuiSetNativeHost = function (fn) {
+  return globalThis.roseui.setNativeHost(fn ? { place: fn } : null);
+};
+globalThis.roseuiNativeSlots = function () { return globalThis.roseui.nativeSlots(); };
 `;
 }

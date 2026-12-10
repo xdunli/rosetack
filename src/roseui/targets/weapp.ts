@@ -4,7 +4,7 @@
  * The generated app ships the modern `type="2d"` canvas (obtained through
  * wx.createSelectorQuery().fields({ node: true })), a hand-written ROSE FRAME v1
  * decoder (manual byte reads, hand-rolled base64 and UTF-8) and a painter for
- * all eleven opcodes. Adaptive width comes from wx.getSystemInfoSync().windowWidth plus the
+ * every opcode. Adaptive width comes from wx.getSystemInfoSync().windowWidth plus the
  * Page.onResize lifecycle; bindtap hit-tests back to the originating op.node.
  */
 import { Buffer } from 'node:buffer';
@@ -49,7 +49,7 @@ var OP_BYTES = 40;
 var NO_STRING = 0xffffffff;
 var OP = {
   Rect: 1, RoundedRect: 2, Text: 3, Circle: 4, Line: 5, Image: 6,
-  Shadow: 7, Gradient: 8, Clip: 9, Restore: 10, Border: 11
+  Shadow: 7, Gradient: 8, Clip: 9, Restore: 10, Border: 11, Native: 12
 };
 
 var ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -140,7 +140,8 @@ function decodeFrame(bytes) {
   for (var i = 0; i < opCount; i++) {
     var base = HEADER_BYTES + i * OP_BYTES;
     var code = b[base];
-    if (code < 1 || code > 11) { throw new Error('ROSE: unknown op ' + code); }
+    // Fixed 40-byte records: keep unknown (future) codes, the painter skips them.
+    if (code < 1) { throw new Error('ROSE: unknown op ' + code); }
     if (u16le(b, base + 2) !== 0) { throw new Error('ROSE: op reserved word must be zero'); }
     var text = u32le(b, base + 36);
     if (text !== NO_STRING && text >= stringCount) {
@@ -347,6 +348,17 @@ function paintFrame(ctx, frame, env) {
           ctx.strokeRect(x, y, w, h);
         }
         break;
+      case OP.Native: {
+        // EXTENSION POINT: a mini-program host embeds a native component at
+        // this rect (cover-view, map, video, ...). Until one registers, frame
+        // the slot so the reserved area stays visible.
+        var nativeHost = env && env.nativeSlot;
+        if (typeof nativeHost === 'function') { nativeHost(op, x, y, w, h); break; }
+        ctx.strokeStyle = 'rgba(128,128,128,0.85)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+        break;
+      }
       default:
         break;
     }

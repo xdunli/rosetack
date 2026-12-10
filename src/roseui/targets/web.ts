@@ -40,7 +40,7 @@ const OP_BYTES = 40;
 const NO_STRING = 0xffffffff;
 const OP = {
   Rect: 1, RoundedRect: 2, Text: 3, Circle: 4, Line: 5, Image: 6,
-  Shadow: 7, Gradient: 8, Clip: 9, Restore: 10, Border: 11,
+  Shadow: 7, Gradient: 8, Clip: 9, Restore: 10, Border: 11, Native: 12,
 };
 
 const canvas = document.getElementById('rose');
@@ -103,7 +103,9 @@ function decodeFrame(bytes) {
   for (let i = 0; i < opCount; i++) {
     const base = HEADER + i * OP_BYTES;
     const op = view.getUint8(base);
-    if (op < 1 || op > 11) {
+    // Fixed 40-byte records: an opcode this decoder does not know yet is kept
+    // and ignored by the painter, never a reason to drop the whole frame.
+    if (op < 1) {
       throw new Error('ROSE: unknown op ' + op);
     }
     const opFlags = view.getUint8(base + 1);
@@ -294,6 +296,30 @@ function paint() {
           ctx.strokeRect(x, y, w, h);
         }
         break;
+      case OP.Native: {
+        // The engine already handed this slot to a registered native host
+        // (DOM overlay, WebView, ...); drawing the placeholder underneath
+        // would show through it. With no host the pure-canvas path keeps
+        // working by framing the reserved rect and naming the slot.
+        if (roseui && roseui.nativeHosted) {
+          break;
+        }
+        const payload = str(op.text);
+        const cut = payload.indexOf('\u0000');
+        const label = cut < 0 ? payload : payload.slice(0, cut);
+        ctx.save();
+        ctx.strokeStyle = 'rgba(128,128,128,0.85)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+        ctx.setLineDash([]);
+        ctx.fillStyle = 'rgba(128,128,128,0.9)';
+        ctx.font = '11px sans-serif';
+        ctx.textBaseline = 'top';
+        ctx.fillText('native ' + label, x + 4, y + 4);
+        ctx.restore();
+        break;
+      }
       default:
         break;
     }

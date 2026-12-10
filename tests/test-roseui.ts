@@ -26,11 +26,11 @@ import {
   renderSvg, svgHash, opCounts, measureText,
   renderPng, renderPpm,
   ROSETACK_TARGETS, emitShell, capabilitiesOf,
-  buildFrame, benchFrame,
+  buildFrame, benchFrame, nativeSlots, parseNativePayload,
   type RoseViewport, type RoseDisplayList, type RoseShellOptions,
-  type RoseAdaptiveFrame,
+  type RoseAdaptiveFrame, type RoseNativeSlot,
 } from '../src/roseui/index.js';
-import { roseButton, roseCard, roseColumn, roseInput, roseList, roseListItem, roseRow, roseScaffold, roseSpacer, roseSwitch, roseTabs, roseText } from '../src/roseui/widgets.js';
+import { roseButton, roseCard, roseColumn, roseInput, roseList, roseListItem, roseNative, roseRow, roseScaffold, roseSpacer, roseSwitch, roseTabs, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
 import { roseBrowserEngine, roseCanvasMeasurer } from '../src/roseui/browser.js';
 import { RoseTimeline, ease } from '../src/roseui/animation.js';
@@ -73,8 +73,8 @@ ok('color helpers round-trip and clamp', () => {
 
 ok('widget registry covers the closed set exactly', () => {
   const kinds = Object.values(W);
-  assert.equal(kinds.length, 28);
-  assert.equal(new Set(kinds).size, 28);
+  assert.equal(kinds.length, 29);
+  assert.equal(new Set(kinds).size, 29);
   for (const k of kinds) assert.equal(typeof WIDGET_NAMES[k], 'string');
   assert.equal(widgetName(W.Button), 'Button');
   assert.equal(widgetName(9999), 'Unknown');
@@ -534,7 +534,7 @@ ok('paint emits valid ops in painter order', () => {
   assert.ok((stats.byOp.RoundedRect ?? 0) + (stats.byOp.Rect ?? 0) > 0, 'no fills were emitted');
   assert.equal(Object.keys(opCounts(d)).length, Object.values(opCounts(d)).length);
   for (let i = 0; i < d.count; i++) {
-    assert.ok(d.op[i] >= OP.Rect && d.op[i] <= OP.Border, `bad op ${d.op[i]}`);
+    assert.ok(d.op[i] >= OP.Rect && d.op[i] <= OP.Native, `bad op ${d.op[i]}`);
     assert.ok(d.node[i] < frame.scene.count, `bad node ${d.node[i]}`);
     assert.ok(d.text[i] === NO_STRING || d.text[i] < d.strings.length);
     assert.ok(Number.isFinite(d.rect[i * 4]));
@@ -573,6 +573,161 @@ ok('wire round-trips every field, byte for byte', () => {
   assert.deepEqual(Array.from(d.text), Array.from(frame.display.text));
   assert.deepEqual(d.strings, frame.display.strings);
   assert.deepEqual(Array.from(encodeDisplayList(d)), Array.from(b));
+});
+
+ok('NativeSlot lays out its authored rect and emits one fixed op', () => {
+  const root = roseColumn({ width: 320, height: 240, pad: 0, gap: 0 },
+    roseNative({ id: 'map', params: 'zoom=3\nmode=inline', width: 200, height: 120, action: 'native.map' }),
+    roseNative({ id: 'camera', minWidth: 64, minHeight: 48 }));
+  const sc = buildScene(root, theme);
+  const l = layoutScene(sc, { width: 320, height: 240, density: 1 }, measureText);
+  // Explicit width/height wins; minWidth/minHeight is the measurement hint.
+  assert.deepEqual(Array.from(l.box.subarray(4, 8)), [0, 0, 200, 120]);
+  assert.deepEqual(Array.from(l.box.subarray(8, 12)), [0, 120, 64, 48]);
+  const dl = paintScene(sc, l, theme);
+  const natives: number[] = [];
+  for (let i = 0; i < dl.count; i++) if (dl.op[i] === OP.Native) natives.push(i);
+  assert.equal(natives.length, 2, 'one op per visible NativeSlot');
+  assert.equal(dl.node[natives[0]!], 1);
+  assert.deepEqual(Array.from(dl.rect.subarray(natives[0]! * 4, natives[0]! * 4 + 4)), [0, 0, 200, 120]);
+  assert.equal(dl.color[natives[0]!], 0, 'a Native op paints no color');
+  assert.equal(dl.param0[natives[0]!], 0);
+  const payload = dl.strings[dl.text[natives[0]!]!]!;
+  assert.deepEqual(parseNativePayload(payload), {
+    id: 'map', params: { zoom: '3', mode: 'inline' },
+  });
+});
+
+ok('the Native op survives the wire byte-for-byte', () => {
+  const sc = buildScene(roseColumn({ width: 320, height: 240 },
+    roseNative({ id: 'map', params: 'zoom=3', width: 200, height: 120 })), theme);
+  const l = layoutScene(sc, { width: 320, height: 240, density: 1 }, measureText);
+  const dl = paintScene(sc, l, theme);
+  const bytes = encodeDisplayList(dl);
+  // A new opcode must not move the wire version or the fixed record width.
+  assert.equal(bytes[4]! | (bytes[5]! << 8), ROSE_WIRE_VERSION);
+  assert.equal(bytes.length, ROSE_HEADER_BYTES + dl.count * ROSE_OP_BYTES
+    + dl.strings.reduce((sum, s) => sum + 4 + Buffer.byteLength(s, 'utf8'), 0));
+  const back = decodeDisplayList(bytes);
+  assert.deepEqual(Array.from(back.op), Array.from(dl.op));
+  assert.deepEqual(Array.from(back.rect), Array.from(dl.rect));
+  assert.deepEqual(back.strings, dl.strings);
+  const slots = nativeSlots(back);
+  assert.equal(slots.length, 1);
+  assert.equal(slots[0]!.id, 'map');
+  assert.equal(slots[0]!.params.zoom, '3');
+  assert.deepEqual(
+    [slots[0]!.x, slots[0]!.y, slots[0]!.w, slots[0]!.h],
+    [l.box[4], l.box[5], l.box[6], l.box[7]],
+  );
+  assert.deepEqual(Array.from(encodeDisplayList(back)), Array.from(bytes));
+});
+
+ok('a pre-Native decoder skips the new op by its fixed record width', () => {
+  const sc = buildScene(roseColumn({ width: 200, height: 160 },
+    roseNative({ id: 'legacy', width: 80, height: 40 }), roseText({ text: 'after' })), theme);
+  const l = layoutScene(sc, { width: 200, height: 160, density: 1 }, measureText);
+  const dl = paintScene(sc, l, theme);
+  const bytes = encodeDisplayList(dl);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const opCount = dv.getUint32(16, true);
+  const stringCount = dv.getUint32(20, true);
+  // The old decoder knows ops 1..11 only; every record is still exactly 40
+  // bytes, so it advances over an unknown code instead of failing.
+  const known: number[] = [];
+  let skipped = 0;
+  for (let i = 0; i < opCount; i++) {
+    const code = dv.getUint8(ROSE_HEADER_BYTES + i * ROSE_OP_BYTES);
+    if (code >= OP.Rect && code <= OP.Border) known.push(code);
+    else skipped++;
+  }
+  assert.ok(skipped >= 1, 'the legacy decoder saw no new op');
+  assert.equal(known.length, opCount - skipped);
+  // The string table is still exactly where the header says: skipping by the
+  // fixed record length consumed the op table correctly.
+  let off = ROSE_HEADER_BYTES + opCount * ROSE_OP_BYTES;
+  const td = new TextDecoder();
+  const strings: string[] = [];
+  for (let i = 0; i < stringCount; i++) {
+    const len = dv.getUint32(off, true);
+    off += 4;
+    strings.push(td.decode(bytes.subarray(off, off + len)));
+    off += len;
+  }
+  assert.equal(off, bytes.byteLength, 'legacy decode did not consume the frame exactly');
+  assert.deepEqual(strings, dl.strings);
+});
+
+ok('the web native host gets viewport rects that follow scroll and culling', () => {
+  const tree = roseColumn({ width: 300, height: 400 },
+    roseNative({ id: 'webview', width: 200, height: 100, action: 'native.webview' }),
+    roseColumn({ width: 300, height: 800 }));
+  const placed: RoseNativeSlot[][] = [];
+  const e = roseBrowserEngine({
+    tree, theme: JSON.parse(JSON.stringify(theme)), measure: measureText,
+  });
+  e.init();
+  e.setNativeHost({ place: (slots) => placed.push(slots.map((s) => ({ ...s }))) });
+  e.relayout(300, 400);
+  const rect = e.nodeRect('native.webview');
+  assert.ok(rect, 'probe: the NativeSlot was not laid out');
+  let last = placed[placed.length - 1]!;
+  assert.equal(last.length, 1);
+  assert.deepEqual(
+    [last[0]!.x, last[0]!.y, last[0]!.w, last[0]!.h],
+    [rect.x, rect.y, rect.w, rect.h],
+  );
+  e.setScroll(40);
+  e.relayout(300, 400);
+  last = placed[placed.length - 1]!;
+  assert.equal(last.length, 1);
+  assert.equal(last[0]!.y, rect.y - 40, 'the host rect did not follow the scroll');
+  e.setScroll(400);
+  e.relayout(300, 400);
+  last = placed[placed.length - 1]!;
+  assert.equal(last.length, 0, 'a culled NativeSlot was still reported');
+  assert.equal(e.nativeHosted, true);
+  e.setNativeHost(null);
+  assert.equal(e.nativeHosted, false);
+});
+
+ok('a NativeSlot carries the clip scope it sits in', () => {
+  const sc = buildScene(roseColumn({ width: 240, height: 200 },
+    roseCard({ width: 100, height: 100, clip: true },
+      roseNative({ id: 'clipped', width: 160, height: 80 }))), theme);
+  const l = layoutScene(sc, { width: 240, height: 200, density: 1 }, measureText);
+  const dl = paintScene(sc, l, theme);
+  const slots = nativeSlots(dl);
+  assert.equal(slots.length, 1, 'probe: the clipped NativeSlot was culled');
+  const card = 1; // preorder: root, card, native
+  const clip = slots[0]!.clip;
+  assert.ok(clip, 'the slot lost its enclosing clip');
+  assert.deepEqual(
+    [clip.x, clip.y, clip.w, clip.h],
+    [l.box[card * 4], l.box[card * 4 + 1], l.box[card * 4 + 2], l.box[card * 4 + 3]],
+  );
+  // The slot's own rect is inside the card's padding box, not moved by the clip.
+  assert.equal(slots[0]!.x, l.box[2 * 4]);
+});
+
+ok('an animated NativeSlot reaches the host with the timeline translation', () => {
+  const tree = roseColumn({ width: 300, height: 400 },
+    roseNative({ id: 'anim', width: 100, height: 50, action: 'native.anim' }));
+  const placed: RoseNativeSlot[][] = [];
+  const e = roseBrowserEngine({
+    tree, theme: JSON.parse(JSON.stringify(theme)), measure: measureText, now: () => 0,
+  });
+  e.init();
+  e.setNativeHost({ place: (slots) => placed.push(slots.map((s) => ({ ...s }))) });
+  e.relayout(300, 400);
+  const base = e.nodeRect('native.anim');
+  assert.ok(base);
+  e.animate({ target: 'native.anim', property: 'translateY', to: 12, duration: 0 });
+  e.frameAt(0);
+  const last = placed[placed.length - 1]!;
+  assert.equal(last.length, 1);
+  assert.equal(last[0]!.y, base.y + 12, 'the host rect ignored the animation translation');
+  assert.equal(last[0]!.x, base.x);
 });
 
 ok('determinism: same inputs always give the same bytes', () => {
@@ -941,8 +1096,17 @@ ok('malformed frames are refused loudly', () => {
   assert.throws(() => decodeDisplayList(badVer), /version/i);
 
   const badOp = Uint8Array.from(frame.bytes);
-  badOp[ROSE_HEADER_BYTES] = 0xff;
+  badOp[ROSE_HEADER_BYTES] = 0;
   assert.throws(() => decodeDisplayList(badOp), /opcode|op /i);
+
+  // Forward compatibility: a fixed-width record this decoder does not know is
+  // preserved (painters ignore it) instead of rejecting the whole frame.
+  const futureOp = Uint8Array.from(frame.bytes);
+  futureOp[ROSE_HEADER_BYTES] = 0xfe;
+  const future = decodeDisplayList(futureOp);
+  assert.equal(future.op[0], 0xfe);
+  assert.equal(future.count, frame.display.count);
+  assert.deepEqual(future.strings, frame.display.strings);
 
   // Hostile uint32 counts must be rejected before any sized allocation: a
   // multiplication-based bound check can wrap and let them through.
@@ -1732,12 +1896,13 @@ ok('HarmonyOS PC is a distinct PC-class target, not a rename', () => {
 
   const android = emitShell('android', shellOpts);
   const androidSrc = Object.values(android.files).join('\n');
-  assert.ok(androidSrc.includes('opcode < 1 || opcode > 11'), 'Android decoder must reject unknown opcodes');
+  assert.ok(androidSrc.includes('OP_NATIVE'), 'Android decoder lost the Native op');
+  assert.ok(androidSrc.includes('opcode < 1'), 'Android decoder must still reject opcode 0');
   assert.ok(androidSrc.includes('ROSE: string index out of bounds'), 'Android decoder must reject invalid string indices');
 
   const ios = emitShell('ios', shellOpts);
   const iosSrc = Object.values(ios.files).join('\n');
-  assert.ok(iosSrc.includes('opcode >= 1 && opcode <= 11'), 'iOS decoder must reject unknown opcodes');
+  assert.ok(iosSrc.includes('guard opcode >= 1'), 'iOS decoder must still reject opcode 0');
   assert.ok(iosSrc.includes('string index out of bounds'), 'iOS decoder must reject invalid string indices');
 
   const live = emitShell('harmony-pc', {
@@ -1754,7 +1919,7 @@ ok('HarmonyOS PC is a distinct PC-class target, not a rename', () => {
 });
 
 // ------------------------------------------------------------- showcase demo
-ok('showcase covers all 28 widgets, 5 states and 16 palette slots', () => {
+ok('showcase covers all 29 widgets, 5 states and 16 palette slots', () => {
   const widths = showcaseBreakpoints();
   assert.ok(widths.length >= 3);
   assert.ok(SHOWCASE_CATEGORIES.length >= 6);
@@ -1762,7 +1927,7 @@ ok('showcase covers all 28 widgets, 5 states and 16 palette slots', () => {
     const root = showcaseScene(theme, w);
     const scene2 = buildScene(root, theme);
     const kinds = new Set(Array.from(scene2.kind));
-    assert.equal(kinds.size, 28, `width ${w} covers ${kinds.size} widget kinds`);
+    assert.equal(kinds.size, 29, `width ${w} covers ${kinds.size} widget kinds`);
     assert.ok(scene2.count > 150 && scene2.count < 500, `width ${w} has ${scene2.count} nodes`);
     const nodes: Array<{ key: string; text: string; font: string }> = [];
     walk(root, (node) => nodes.push({
@@ -2156,7 +2321,7 @@ ok('clip scopes are balanced and contain their own children', () => {
   }
 });
 
-ok('the showcase exercises all eleven opcodes', () => {
+ok('the showcase exercises every opcode', () => {
   const s = buildScene(showcaseScene(theme, 1280), theme);
   const l = layoutScene(s, { width: 1280, height: 3720, density: 2 }, measureText);
   const d = paintScene(s, l, theme);

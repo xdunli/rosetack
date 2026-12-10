@@ -140,7 +140,8 @@ pub fn decode(b: &[u8]) -> Result<Frame, String> {
         if u16le(b, base + 2)? != 0 {
             return Err("ROSE: op reserved word must be zero".to_string());
         }
-        if !(1..=11).contains(&op) {
+        // Fixed 40-byte records: keep unknown (future) codes; the painter skips them.
+        if op < 1 {
             return Err(format!("ROSE: unknown op {}", op));
         }
         let text = u32le(b, base + 36)?;
@@ -339,7 +340,8 @@ const live = typeof globalThis.roseuiRelayout === 'function';
 
 function decodeOps(records, strings) {
   return records.map(function (r) {
-    if (r[0] < 1 || r[0] > 11) { throw new Error('ROSE: unknown op ' + r[0]); }
+    // Fixed 40-byte records: keep unknown (future) codes, paintOp skips them.
+    if (r[0] < 1) { throw new Error('ROSE: unknown op ' + r[0]); }
     var idx = r[11];
     return {
       op: r[0], flags: r[1], node: r[2],
@@ -485,6 +487,13 @@ function paintOp(op, sx, sy) {
       ctx.lineWidth = Math.max(1, op.p1 * sx);
       if (op.p0 > 0) { roundPath(x, y, w, h, op.p0 * sx); ctx.stroke(); }
       else { ctx.strokeRect(x, y, w, h); }
+      break;
+    case 12:
+      // NativeSlot: EXTENSION POINT - the host composites a native child
+      // window at this rect. Until one registers, frame the slot.
+      ctx.strokeStyle = 'rgba(128,128,128,0.85)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
       break;
     default: break;
   }

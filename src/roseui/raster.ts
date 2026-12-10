@@ -388,6 +388,13 @@ function raster(dl: RoseDisplayList, theme: RoseTheme): Frame {
         }
         break;
       }
+      case OP.Native: {
+        // No native host in the software rasterizer: frame the reserved slot.
+        paint(f, clip, x, y, w0, h0,
+          (px, py) => px < x + 1 || px >= x + w0 - 1 || py < y + 1 || py >= y + h0 - 1,
+          solid(dark));
+        break;
+      }
       case OP.Image: {
         paint(f, clip, x, y, w0, h0, null, (px, py, out) => {
           const q = ((Math.floor((px - x) / 8) + Math.floor((py - y) / 8)) & 1) === 0 ? light : dark;

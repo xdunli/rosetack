@@ -2,7 +2,7 @@
  * roseui platform shell: macOS (Swift + AppKit/Cocoa).
  *
  * The generated executable embeds every ROSE FRAME v1 as base64, decodes the
- * complete little-endian wire, and paints all eleven opcodes in a flipped NSView
+ * complete little-endian wire, and paints every opcode in a flipped NSView
  * with AppKit's graphics state, bezier paths, gradients and shadows.
  */
 import { Buffer } from 'node:buffer';
@@ -226,7 +226,8 @@ func decodeRoseBytes(_ bytes: [UInt8]) throws -> RoseFrame {
         guard try reader.u16() == 0 else {
             throw RoseFrameError.message("ROSE: op reserved word must be zero")
         }
-        guard (1...11).contains(op) else {
+        // Fixed 40-byte records: keep unknown (future) codes; the painter skips them.
+        guard op >= 1 else {
             throw RoseFrameError.message("ROSE: unknown op \(op)")
         }
         let node = try reader.u32()
@@ -853,6 +854,14 @@ final class RoseView: NSView {
                 applyShadow()
                 color(op.color).setStroke()
                 path.stroke()
+            case 12:
+                // EXTENSION POINT: add the host NSView (WKWebView, MKMapView,
+                // ...) at this rect. Until one registers, frame the slot.
+                NSShadow().set()
+                NSColor(white: 0.55, alpha: 1).setStroke()
+                let slot = NSBezierPath(rect: rect)
+                slot.lineWidth = 1
+                slot.stroke()
             default:
                 break
             }

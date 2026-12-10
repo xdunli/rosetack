@@ -1355,7 +1355,8 @@ async function main() {
       assert.ok(opsJson.strings.length > 0, 'frame has no strings');
       const distinct = new Set(opsJson.ops.map((o) => o.op));
       assert.ok(distinct.size >= 5, `too few distinct opcodes: ${distinct.size}`);
-      for (const c of distinct) assert.ok(c >= 1 && c <= 11, `opcode out of range: ${c}`);
+      // 12 = NativeSlot, the newest op; the fixed 40-byte record stays skippable.
+      for (const c of distinct) assert.ok(c >= 1 && c <= 12, `opcode out of range: ${c}`);
     });
 
     const opCodes = opsJson.ops.map((o) => o.op);

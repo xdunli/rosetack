@@ -175,7 +175,8 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
         radius > 0 ? radius + 1 : 0, 2, NO_STRING);
     }
     // Text (Avatar/Icon text is emitted once by their accent instead).
-    if (ti >= 0 && strAt(ti).length > 0 && kind !== W.Avatar && kind !== W.Icon && tw > 0 && th > 0) {
+    if (ti >= 0 && strAt(ti).length > 0 && kind !== W.Avatar && kind !== W.Icon
+        && kind !== W.Native && tw > 0 && th > 0) {
       // A Chart keeps its caption in a reserved top band; centring it in the
       // full box would put it straight through the bars.
       const chartLabel = kind === W.Chart
@@ -197,6 +198,11 @@ export function paintScene(scene: RoseScene, layout: RoseLayout, theme: RoseThem
 
     // Kind-specific accents.
     switch (kind) {
+      case W.Native:
+        // One fixed op: the host embeds the view at this rect. No fill, text or
+        // border is painted for the slot itself; params ride in the text slot.
+        emit(OP.Native, i, x, y, w, h, 0, 0, 0, s.srcIdx);
+        break;
       case W.Progress:
       case W.Slider: {
         const ratio = s.max > 0 ? Math.min(Math.max(s.value / s.max, 0), 1) : 0;

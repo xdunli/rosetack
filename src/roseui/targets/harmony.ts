@@ -253,7 +253,8 @@ export function roseDecodeFrame(bytes: Uint8Array): RoseFrame {
     const p0 = r.f32();
     const p1 = r.f32();
     const text = r.u32();
-    if (op < 1 || op > 11) {
+    // Fixed 40-byte records: keep unknown (future) codes, the painter skips them.
+    if (op < 1) {
       throw new Error('ROSE: unknown op ' + op);
     }
     if (text !== NO_STRING && text >= stringCount) {
@@ -325,7 +326,7 @@ export function roseHit(frame: RoseFrame, x: number, y: number): RoseHit {
 `;
 }
 
-/** The shared ArkTS canvas painter: all 11 ROSE FRAME v1 opcodes. */
+/** The shared ArkTS canvas painter: every ROSE FRAME v1 opcode. */
 export function rosePainterEts(): string {
   return String.raw`// roseui ROSE FRAME v1 canvas painter. Every opcode is painted in order.
 import { RoseFrame, roseString } from './RoseTackFrame';
@@ -464,6 +465,14 @@ export function rosePaintOps(ctx: CanvasRenderingContext2D, frame: RoseFrame,
         } else {
           ctx.strokeRect(x, y, w, h);
         }
+        break;
+      }
+      case 12: { // NativeSlot: EXTENSION POINT - attach an ArkUI component here.
+        // The display list only reserves the rect; a host that embeds real
+        // native content replaces this placeholder frame.
+        ctx.strokeStyle = 'rgba(128,128,128,0.85)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
         break;
       }
       default: {

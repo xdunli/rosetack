@@ -219,6 +219,16 @@ export function renderSvg(dl: RoseDisplayList, theme: RoseTheme): string {
         body.push(`<rect x="${X}" y="${Y}" width="${Wd}" height="${Hd}" rx="${r}" ry="${r}" fill="none" ${paint(color, 'stroke')} stroke-width="${sw}"/>`);
         break;
       }
+      case OP.Native: {
+        // No host exists in the SVG renderer: draw the slot's placeholder box
+        // and its id, never any native content.
+        const payload = str(dl, t);
+        const cut = payload.indexOf('\u0000');
+        const label = esc((cut < 0 ? payload : payload.slice(0, cut)) || 'native');
+        body.push(`<rect x="${X}" y="${Y}" width="${Wd}" height="${Hd}" fill="none" stroke="#888888" stroke-width="1" stroke-dasharray="4 3"/>`);
+        body.push(`<text x="${X}" y="${fmt(y + 12)}" font-family="${fontFamily}" font-size="10" ${labelPaint}>${label}</text>`);
+        break;
+      }
       default:
         break;
     }

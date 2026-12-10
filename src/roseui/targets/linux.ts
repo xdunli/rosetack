@@ -2,7 +2,7 @@
  * roseui platform shell: Linux (Rust + winit/softbuffer).
  *
  * The generated application owns a software RGBA framebuffer, decodes every
- * embedded ROSE FRAME v1 and paints all eleven opcodes directly into the u32
+ * embedded ROSE FRAME v1 and paints every opcode directly into the u32
  * buffer that softbuffer presents. Window resize and DPI changes select the
  * matching adaptive frame.
  */
@@ -233,7 +233,8 @@ pub fn decode(b: &[u8]) -> Result<Frame, String> {
         if u16le(b, base + 2)? != 0 {
             return Err("ROSE: op reserved word must be zero".to_string());
         }
-        if !(1..=11).contains(&op) {
+        // Fixed 40-byte records: keep unknown (future) codes; the painter skips them.
+        if op < 1 {
             return Err(format!("ROSE: unknown op {}", op));
         }
         let text = u32le(b, base + 36)?;
@@ -777,6 +778,9 @@ impl Framebuffer {
                 (op.p1 * sx.min(sy)).max(1.0).round() as i32,
                 op.color,
             ),
+            // NativeSlot: EXTENSION POINT - a host child window / texture is
+            // composited at this rect. Until one registers, frame the slot.
+            12 => self.stroke_border(rect, 0, 1, 0xff88_8888),
             _ => {}
         }
     }
