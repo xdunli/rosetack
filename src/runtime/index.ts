@@ -2110,10 +2110,12 @@ function isStateGraphNode(value: unknown): value is StateGraphNode {
   const tag = value as { t?: unknown; v?: unknown };
   const v = tag.v;
   switch (tag.t) {
-    case 'o': return Array.isArray(v) && v.length <= 0x7fffffff;
-    case 'a': return Array.isArray(v);
-    case 'm': return Array.isArray(v);
-    case 's': return Array.isArray(v);
+    case 'o': return Array.isArray(v) && v.every((e) =>
+      Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && isStateGraphNode(e[1]));
+    case 'a': return Array.isArray(v) && v.every(isStateGraphNode);
+    case 'm': return Array.isArray(v) && v.every((e) =>
+      Array.isArray(e) && e.length === 2 && isStateGraphNode(e[0]) && isStateGraphNode(e[1]));
+    case 's': return Array.isArray(v) && v.every(isStateGraphNode);
     case 'd': return typeof v === 'number' || v === null;
     case 'r': return typeof v === 'number';
     case 'p': return v === null;
@@ -2144,13 +2146,27 @@ export function decodeStateGraph(json: string): Record<string, unknown> {
       if (ref === undefined) throw new Error('invalid state graph ref');
       return ref;
     }
-    if (tag.t === 'o' || tag.t === 'a') {
-      const out: unknown = tag.t === 'a' ? [] : {};
+    if (tag.t === 'a') {
+      const out: unknown[] = [];
       nodes.push(out);
-      const entries = tag.v as Array<[string | number, StateGraphNode]>;
-      for (const [key, child] of entries) {
+      for (const child of tag.v) {
         if (!isStateGraphNode(child)) throw new Error('invalid state graph node');
-        (out as Record<string | number, unknown>)[tag.t === 'a' ? Number(key) : key] = decode(child);
+        out.push(decode(child));
+      }
+      return out;
+    }
+    if (tag.t === 'o') {
+      const out = Object.create(null) as Record<string, unknown>;
+      nodes.push(out);
+      for (const entry of tag.v) {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') {
+          throw new Error('invalid state graph entry');
+        }
+        const key = entry[0];
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') throw new Error('unsafe state graph key');
+        const child = entry[1];
+        if (!isStateGraphNode(child)) throw new Error('invalid state graph node');
+        Object.defineProperty(out, key, { value: decode(child), enumerable: true, configurable: true, writable: true });
       }
       return out;
     }
@@ -2172,10 +2188,11 @@ export function decodeStateGraph(json: string): Record<string, unknown> {
     throw new Error('invalid state graph tag');
   };
   const decoded: Record<string, unknown> = {};
-  for (const key of Object.keys(root)) {
+  for (const key of Object.getOwnPropertyNames(root)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') throw new Error('unsafe state graph key');
     const node = root[key];
     if (!isStateGraphNode(node)) throw new Error('invalid state graph node');
-    decoded[key] = decode(node);
+    Object.defineProperty(decoded, key, { value: decode(node), enumerable: true, configurable: true, writable: true });
   }
   return decoded;
 }
@@ -2194,8 +2211,12 @@ export function resumeState(json: string): void {
   try {
     parsed = decodeStateGraph(json);
   } catch {
+    // A graph-marked payload that fails to decode is corrupt, not a legacy
+    // snapshot: never fall back to writing its envelope keys as signals.
     try {
-      parsed = JSON.parse(json);
+      const raw: unknown = JSON.parse(json);
+      if (raw && typeof raw === 'object' && (raw as { __rosetackGraph?: unknown }).__rosetackGraph === 1) return;
+      parsed = raw;
     } catch {
       return; // ignore corrupt state
     }

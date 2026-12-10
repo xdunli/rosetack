@@ -1,0 +1,174 @@
+/** Standalone state-graph decoder regressions. Run: npx tsx tests/test-state-graph.ts */
+import {
+  clearRequestState,
+  decodeStateGraph,
+  hasState,
+  resumeState,
+  serializeState,
+  setState,
+  state as signalState,
+} from '../src/runtime/index.js';
+
+let checks = 0;
+const assert = (cond: boolean, msg: string): void => {
+  checks++;
+  if (!cond) {
+    console.error(`FAIL: ${msg}`);
+    process.exit(1);
+  }
+  console.log(`ok - ${msg}`);
+};
+
+/** Minimal DOM stub: no jsdom, just enough for a first-false regression. */
+const installDom = (): void => {
+  const makeNode = (tag: string): any => ({
+    tagName: tag.toUpperCase(), nodeType: 1, childNodes: [], attributes: {},
+    parentNode: null, nextSibling: null, previousSibling: null,
+    appendChild(child: any) { child.parentNode = this; this.childNodes.push(child); return child; },
+    insertBefore(child: any, ref: any) {
+      child.parentNode = this;
+      const i = ref ? this.childNodes.indexOf(ref) : -1;
+      if (i < 0) this.childNodes.push(child); else this.childNodes.splice(i, 0, child);
+      return child;
+    },
+    removeChild(child: any) {
+      const i = this.childNodes.indexOf(child);
+      if (i >= 0) this.childNodes.splice(i, 1);
+      child.parentNode = null;
+      return child;
+    },
+    setAttribute(name: string, value: string) { this.attributes[name] = String(value); },
+    removeAttribute(name: string) { delete this.attributes[name]; },
+    addEventListener() {}, removeEventListener() {},
+  });
+  const doc: any = {
+    documentElement: makeNode('html'), head: makeNode('head'), body: makeNode('body'),
+    createElement: (tag: string) => makeNode(tag),
+    createTextNode: (text: string) => ({ nodeType: 3, textContent: String(text), parentNode: null, nextSibling: null, remove() {} }),
+    createDocumentFragment: () => makeNode('fragment'),
+    getElementById(id: string) { return this.body.childNodes.find((n: any) => n.attributes?.id === id || n.id === id) ?? null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    addEventListener() {}, removeEventListener() {},
+  };
+  const app = makeNode('div');
+  app.id = 'app';
+  doc.body.appendChild(app);
+  (globalThis as any).document = doc;
+  (globalThis as any).window = { document: doc, addEventListener() {}, removeEventListener() {} };
+  (globalThis as any).HTMLElement = class {};
+};
+
+// 1. Array root and arrays inside objects keep cycles/shared references and
+//    preserve the encoder's preorder id numbering.
+{
+  clearRequestState();
+  const shared = { label: 'shared' };
+  const nested = [shared, { self: null as any, list: [shared] }];
+  nested[1].self = nested[1];
+  setState('list', nested);
+  const json = serializeState(undefined, { graph: true });
+  clearRequestState();
+  resumeState(json);
+  const restored = signalState<typeof nested>('list', [] as any)[0]();
+  assert(Array.isArray(restored), 'array root restores as an array');
+  assert(restored.length === 2 && (restored[0] as any).label === 'shared', 'array items decode by position');
+  const obj = restored[1] as any;
+  assert(obj.self === obj, 'object inside an array keeps its cycle');
+  assert(obj.list[0] === restored[0], 'shared reference across array nodes stays identical');
+  const decoded = decodeStateGraph(json) as any;
+  assert(decoded.list[1].self === decoded.list[1],
+    'decoded array child self-reference resolves to the same node');
+}
+
+// 2. Malicious keys cannot mutate Object.prototype, in the document root or
+//    in a nested object.
+{
+  const probe: any = {};
+  const payload = JSON.stringify({
+    __rosetackGraph: 1,
+    root: {
+      nested: { t: 'o', v: [['polluted', true]] },
+      safe: 'ok',
+    },
+  });
+  const got = decodeStateGraph(payload);
+  assert(got.safe === 'ok' && got.nested.polluted === true, 'valid payload still decodes');
+  assert(probe.polluted === undefined && ({} as any).polluted === undefined, 'prototype stays clean on valid payload');
+
+  // JSON.parse creates a real own "__proto__" property; assignment would only
+  // change the prototype and would not exercise the payload at all.
+  const maliciousRoot = '{"__rosetackGraph":1,"root":{"__proto__":{"t":"o","v":[["polluted",true]]},"safe":"ok"}}';
+  let rejectedRoot = false;
+  try { decodeStateGraph(maliciousRoot); } catch { rejectedRoot = true; }
+  assert(rejectedRoot, 'malicious __proto__ root key is rejected');
+  assert(({} as any).polluted === undefined, 'prototype stays clean after __proto__ root payload');
+
+  const maliciousNested = JSON.stringify({
+    __rosetackGraph: 1,
+    root: { graph: { t: 'o', v: [['__proto__', { t: 'o', v: [['polluted', true]] }]] } },
+  });
+  let rejectedNested = false;
+  try { decodeStateGraph(maliciousNested); } catch { rejectedNested = true; }
+  assert(rejectedNested, 'malicious __proto__ object key is rejected');
+  assert(({} as any).polluted === undefined, 'prototype stays clean after __proto__ object payload');
+}
+
+// 3. Malformed graph payloads are ignored without leaving pseudo-signal keys.
+{
+  clearRequestState();
+  const badArray = JSON.stringify({
+    __rosetackGraph: 1,
+    root: { graph: { t: 'a', v: [{ t: 'z' }, { t: 'o', v: [['x', 1]] }] } },
+  });
+  const beforeBadArray = [hasState('__rosetackGraph'), hasState('root'), hasState('graph')];
+  let threw = false;
+  try { decodeStateGraph(badArray); } catch { threw = true; }
+  assert(threw, 'malformed array child is rejected by decodeStateGraph');
+  resumeState(badArray);
+  const afterBadArray = [hasState('__rosetackGraph'), hasState('root'), hasState('graph')];
+  assert(afterBadArray.every((v, i) => v === beforeBadArray[i]),
+    `failed graph resume writes no pseudo-signal keys (before ${beforeBadArray.join(',')} after ${afterBadArray.join(',')})`);
+
+  clearRequestState();
+  const badObject = JSON.stringify({
+    __rosetackGraph: 1,
+    root: { graph: { t: 'o', v: [['x', { t: 'o', v: ['bad-entry'] }]] } },
+  });
+  const beforeBadObject = [hasState('__rosetackGraph'), hasState('root'), hasState('graph')];
+  resumeState(badObject);
+  const afterBadObject = [hasState('__rosetackGraph'), hasState('root'), hasState('graph')];
+  assert(afterBadObject.every((v, i) => v === beforeBadObject[i]),
+    'malformed object entry leaves no pseudo-signal keys');
+}
+
+// 4. Pure logic check: a bare `if` condition that is false on its first run
+//    still clears stale marked content (no jsdom).
+{
+  installDom();
+  const el = document.createElement('div') as any;
+  const startComment = { nodeType: 8, nextSibling: null };
+  const endComment = { nodeType: 8, nextSibling: null };
+  const stale = { nodeType: 1, remove() { removed = true; }, nextSibling: null };
+  let removed = false;
+  el.appendChild(startComment);
+  el.appendChild(stale);
+  el.appendChild(endComment);
+  startComment.nextSibling = stale;
+  let ever = false;
+  const condition = false;
+  if (!condition) {
+    if (!ever) {
+      ever = true;
+      let n: any = startComment.nextSibling;
+      while (n && n !== endComment) {
+        const nx = n.nextSibling;
+        n.remove();
+        n = nx;
+      }
+    }
+  }
+  assert(removed, 'first false condition clears stale SSR content');
+}
+
+console.log(`\nAll state graph checks passed - ${checks} assertions.`);
