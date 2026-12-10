@@ -32,7 +32,7 @@ import {
 } from '../src/roseui/index.js';
 import { roseButton, roseCard, roseColumn, roseInput, roseRow, roseSpacer, roseSwitch, roseTabs, roseText } from '../src/roseui/widgets.js';
 import { buildTarget } from '../src/roseui/nativeBuild.js';
-import { roseBrowserEngine } from '../src/roseui/browser.js';
+import { roseBrowserEngine, roseCanvasMeasurer } from '../src/roseui/browser.js';
 
 let checks = 0;
 const narrowHashes = new Map<number, string>();
@@ -2162,6 +2162,98 @@ ok('scroll and interaction roundtrips are byte-exact', () => {
   assert.equal(enc(800), top, 'culled interaction leaked into the window frame');
 });
 
+ok('an idle relayout returns the last encoded frame', () => {
+  let calls = 0;
+  const counting = (text: string, size: number, weight: number) => {
+    calls++;
+    return measureText(text, size, weight);
+  };
+  const e = roseBrowserEngine({
+    tree: JSON.parse(JSON.stringify(showcaseScene(theme, 1280))),
+    theme: JSON.parse(JSON.stringify(theme)),
+    measure: counting,
+  });
+  e.init();
+  const first = e.relayout(1280, 800);
+  const measured = calls;
+  assert.ok(measured > 0, 'probe: the first frame measured nothing');
+  // Nothing changed: the same bytes come back, and no text is measured again.
+  assert.equal(e.relayout(1280, 800), first, 'an idle relayout re-encoded instead of reusing');
+  assert.equal(calls, measured, 'an idle relayout re-ran the pipeline');
+  // The viewport is part of the key: a resize is never idle.
+  const resized = e.relayout(1280, 600);
+  assert.notEqual(resized, first, 'a resize reused the old frame');
+  assert.ok(calls > measured, 'a resize did not re-layout');
+});
+
+ok('a state change re-renders instead of returning a stale frame', () => {
+  const tree = () => roseColumn({ pad: 2, gap: 2 },
+    roseButton({ action: 'fast.one', text: 'one', width: 120, height: 36 }),
+    roseButton({ action: 'fast.two', text: 'two', width: 120, height: 36 }),
+    roseInput({ action: 'fast.field', text: 'typed', height: 36 }),
+    roseSpacer({ height: 1200 }),
+  );
+  const build = (themeInput: unknown) => {
+    const e = roseBrowserEngine({
+      tree: tree(), theme: JSON.parse(JSON.stringify(themeInput)), measure: measureText,
+    });
+    e.init();
+    return e;
+  };
+  // Replay the same steps on a fresh engine and hash its final frame.
+  const fresh = (themeInput: unknown, steps: (e: ReturnType<typeof build>) => void): string => {
+    const e = build(themeInput);
+    e.relayout(1280, 800);
+    steps(e);
+    return frameHash(e.relayout(1280, 800));
+  };
+  const e = build(theme);
+  const base = e.relayout(1280, 800);
+  const baseHash = frameHash(base);
+  assert.equal(e.relayout(1280, 800), base, 'probe: the idle path is off');
+
+  // Interaction.
+  e.setPressed('fast.one');
+  const pressed = frameHash(e.relayout(1280, 800));
+  assert.notEqual(pressed, baseHash, 'a press reused the stale frame');
+  assert.equal(pressed, fresh(theme, (f) => f.setPressed('fast.one')),
+    'the pressed frame diverged from a fresh engine');
+  e.setPressed(null);
+  assert.equal(frameHash(e.relayout(1280, 800)), baseHash, 'releasing the press did not revert');
+
+  // Hover.
+  e.setHover('fast.two');
+  const hovered = frameHash(e.relayout(1280, 800));
+  assert.notEqual(hovered, baseHash, 'a hover reused the stale frame');
+  assert.equal(hovered, fresh(theme, (f) => f.setHover('fast.two')),
+    'the hovered frame diverged from a fresh engine');
+  e.setHover(null);
+
+  // Scroll.
+  e.setScroll(400);
+  const scrolled = frameHash(e.relayout(1280, 800));
+  assert.notEqual(scrolled, baseHash, 'a scroll reused the stale frame');
+  assert.equal(scrolled, fresh(theme, (f) => f.setScroll(400)),
+    'the scrolled frame diverged from a fresh engine');
+  e.setScroll(0);
+  assert.equal(frameHash(e.relayout(1280, 800)), baseHash, 'scrolling back did not restore the frame');
+
+  // Text.
+  e.setText('fast.field', 'edited');
+  const edited = frameHash(e.relayout(1280, 800));
+  assert.notEqual(edited, baseHash, 'a text edit reused the stale frame');
+  assert.equal(edited, fresh(theme, (f) => f.setText('fast.field', 'edited')),
+    'the edited frame diverged from a fresh engine');
+
+  // Theme.
+  e.setTheme(JSON.parse(JSON.stringify(darkTheme())));
+  const themed = frameHash(e.relayout(1280, 800));
+  assert.notEqual(themed, baseHash, 'a theme swap reused the stale frame');
+  assert.notEqual(themed, edited, 'a theme swap reused the light frame');
+  assert.equal(themed, fresh(darkTheme(), (f) => f.setText('fast.field', 'edited')),
+    'the themed frame diverged from a fresh engine');
+});
+
 ok('typed input survives a structural breakpoint swap', () => {
   const inputTree = (text: string) => roseColumn({ key: 'root', dir: 'column' },
     roseInput({ key: 'name', action: 'name', text, font: 'body' }));
@@ -2296,6 +2388,86 @@ ok('theme swap re-resolves the canvas text measurer', () => {
     fresh.init();
     assert.equal(swapped, Buffer.from(fresh.relayout(300, 200)).toString('base64'),
       'theme swap measured text with the old font family');
+  } finally {
+    if (prevDoc === undefined) delete g.document;
+    else g.document = prevDoc;
+  }
+});
+
+ok('the canvas measurer caches by font, size, weight and text', () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevDoc = g.document;
+  let calls = 0;
+  const ctx = {
+    font: '',
+    measureText(s: string) {
+      calls++;
+      // Width depends on the font string so a stale cache entry would be visible.
+      const size = Number(/(\d+(?:\.\d+)?)px/.exec(this.font)?.[1] ?? 0);
+      const weight = Number(/^(\d+)/.exec(this.font)?.[1] ?? 400);
+      return { width: String(s).length * size * (weight / 400) };
+    },
+  };
+  g.document = { createElement: () => ({ getContext: () => ctx }) };
+  try {
+    const measure = roseCanvasMeasurer('CacheFamily');
+    assert.ok(measure, 'probe: no canvas measurer');
+    const first = measure('Hello', 16, 400);
+    const afterFirst = calls;
+    assert.ok(afterFirst > 0, 'probe: the measurer never asked the canvas');
+    // Same input: served from the cache, the canvas is not asked again.
+    assert.deepEqual(measure('Hello', 16, 400), first);
+    assert.equal(calls, afterFirst, 'a repeated measurement missed the cache');
+    // A different size, weight or text is a different key: no cross-talk.
+    const bigger = measure('Hello', 24, 400);
+    assert.notEqual(bigger.width, first.width, 'a larger font size reused the cached width');
+    assert.notEqual(bigger.height, first.height, 'a larger font size reused the cached height');
+    const bold = measure('Hello', 16, 700);
+    assert.notEqual(bold.width, first.width, 'a heavier weight reused the cached width');
+    const other = measure('World!', 16, 400);
+    assert.notEqual(other.width, first.width, 'different text reused the cached width');
+    assert.equal(measure('Hello', 16, 400), first, 'the original entry was overwritten');
+    // Multiline height is cached too, and distinct from the single line.
+    const multi = measure('a\nb', 16, 400);
+    assert.equal(multi.height, first.height * 2);
+    assert.equal(measure('a\nb', 16, 400).height, multi.height);
+  } finally {
+    if (prevDoc === undefined) delete g.document;
+    else g.document = prevDoc;
+  }
+});
+
+ok('the canvas measurer cache is bounded and evicts the oldest entry', () => {
+  const g = globalThis as Record<string, unknown>;
+  const prevDoc = g.document;
+  let calls = 0;
+  const ctx = {
+    font: '',
+    measureText(s: string) { calls++; return { width: String(s).length }; },
+  };
+  g.document = { createElement: () => ({ getContext: () => ctx }) };
+  try {
+    const measure = roseCanvasMeasurer('BoundedFamily');
+    assert.ok(measure, 'probe: no canvas measurer');
+    // Fill the cache to its 4096-entry cap with distinct keys.
+    const CAP = 4096;
+    for (let i = 0; i < CAP; i++) measure(`t${i}`, 16, 400);
+    assert.equal(calls, CAP);
+    // One more entry evicts the oldest (t0).
+    measure('t4096', 16, 400);
+    // The second-oldest entry is still cached: eviction is oldest-first, not a flush.
+    calls = 0;
+    measure('t1', 16, 400);
+    assert.equal(calls, 0, 'a cached entry was dropped by the eviction');
+    // The evicted entry is recomputed, and the cache stays at the cap.
+    calls = 0;
+    measure('t0', 16, 400);
+    assert.equal(calls, 1, 'the oldest entry was not evicted at the cap');
+    // A hit does not grow the cache: the next insert still evicts exactly one.
+    for (let i = 0; i < 10; i++) measure('t0', 16, 400);
+    calls = 0;
+    measure('t4', 16, 400);
+    assert.equal(calls, 0, 'a live entry was evicted while the cache was at its cap');
   } finally {
     if (prevDoc === undefined) delete g.document;
     else g.document = prevDoc;

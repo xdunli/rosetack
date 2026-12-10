@@ -299,18 +299,29 @@ function parseJson(text: string, what: string): unknown {
  * CanvasRenderingContext2D.measureText. Returns null when there is no
  * canvas (a worker, a server, a test), so the caller can fall back.
  */
+/** Upper bound of the canvas metric cache: a long document with many font
+ *  sizes and weights cannot grow the map without limit. */
+const METRIC_CACHE_LIMIT = 4096;
+
 export function roseCanvasMeasurer(fontFamily?: string): TextMeasurer | null {
   if (typeof document === 'undefined') return null;
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
   const family = fontFamily && fontFamily.trim().length > 0 ? fontFamily : 'sans-serif';
+  // Bounded cache keyed by the full measurement input. Map keeps insertion
+  // order, so deleting the first key evicts the oldest entry.
+  const cache = new Map<string, { width: number; height: number }>();
   return (text: string, fontSize: number, fontWeight: number) => {
     const fs = Number.isFinite(fontSize) ? fontSize : 0;
     const weight = Number.isFinite(fontWeight)
       ? Math.max(100, Math.min(900, fontWeight)) : 400;
+    const value = String(text ?? '');
+    const key = `${family}\u0000${fs}\u0000${weight}\u0000${value}`;
+    const hit = cache.get(key);
+    if (hit) return hit;
     // Same line splitting as the host metric table: CRLF -> LF, then split.
-    const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+    const lines = value.replace(/\r\n?/g, '\n').split('\n');
     let width = 0;
     if (fs > 0) {
       ctx.font = `${weight} ${fs}px ${family}`;
@@ -321,7 +332,13 @@ export function roseCanvasMeasurer(fontFamily?: string): TextMeasurer | null {
     }
     // Same line box as the host metric table (fs * 1.25 per line), so a
     // browser frame and a native frame agree on the text box height.
-    return { width, height: fs * 1.25 * lines.length };
+    const metric = { width, height: fs * 1.25 * lines.length };
+    if (cache.size >= METRIC_CACHE_LIMIT) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(key, metric);
+    return metric;
   };
 }
 
@@ -374,6 +391,17 @@ class BrowserEngine implements RoseBrowserEngine {
   /** The action id whose text changes, kept alongside the map for the walk. */
   private inputActions: string[] = [];
   private lastLayout: RoseLayout | null = null;
+  /** Monotonic counter of every state change that can alter the encoded
+   *  frame. A relayout whose viewport, scroll offset and revision all match
+   *  the last encoded frame returns those bytes instead of redoing the
+   *  pipeline. */
+  private revision = 0;
+  /** The last encoded frame and the exact key it was encoded from. */
+  private encoded: Uint8Array | null = null;
+  private encodedWidth = Number.NaN;
+  private encodedHeight = Number.NaN;
+  private encodedScrollY = Number.NaN;
+  private encodedRevision = -1;
 
   constructor(opts: RoseBrowserEngineOptions = {}) {
     this.opts = opts;
@@ -387,6 +415,7 @@ class BrowserEngine implements RoseBrowserEngine {
   }
 
   init(): void {
+    this.invalidate();
     if (this.trees.length > 0) {
       // Breakpoint mode: the tree swaps at structural breakpoints; widths in
       // between relayout the same tree continuously.
@@ -427,6 +456,7 @@ class BrowserEngine implements RoseBrowserEngine {
   }
 
   setTheme(theme: RoseSerializedTheme | string): void {
+    this.invalidate();
     this.theme = normalizeTheme(theme);
     // The canvas measurer closes over the theme's font family. Re-resolve it
     // so a theme switch cannot measure with the previous theme's font.
@@ -452,6 +482,7 @@ class BrowserEngine implements RoseBrowserEngine {
       if (t.minWidth <= width && t.minWidth >= chosen.minWidth) chosen = t;
     }
     if (chosen.minWidth !== this.activeMinWidth || !this.scene) {
+      this.invalidate();
       this.tree = chosen.tree;
       this.activeMinWidth = chosen.minWidth;
       this.scene = buildScene(this.tree!, this.theme!);
@@ -485,12 +516,22 @@ class BrowserEngine implements RoseBrowserEngine {
     this.pristineState = [];
   }
 
+  /** Drop the encoded frame: the next relayout must run the full pipeline.
+   *  Every public method that can change what is painted calls this (or
+   *  bumps the revision through setPressed), so a stale frame is never
+   *  returned. */
+  private invalidate(): void {
+    this.revision++;
+    this.encoded = null;
+  }
+
   /**
    * Interaction state, Flutter's setState in miniature: mark the node whose
    * action id matches as pressed (or clear it), then relayout repaints it in
    * the pressed colors. No tree rebuild - a state change is one style write.
    */
   setPressed(action: string | null): void {
+    this.invalidate();
     this.pressedAction = action;
     this.applyPressed();
   }
@@ -506,6 +547,7 @@ class BrowserEngine implements RoseBrowserEngine {
     this.pointerY = null;
     this.hoverPinned = true;
     if (next === this.hoverAction) return;
+    this.invalidate();
     this.hoverAction = next;
     this.applyPressed();
   }
@@ -516,6 +558,7 @@ class BrowserEngine implements RoseBrowserEngine {
   setPointer(x: number | null, y: number | null): void {
     const hasPoint = typeof x === 'number' && Number.isFinite(x)
       && typeof y === 'number' && Number.isFinite(y);
+    this.invalidate();
     this.pointerX = hasPoint ? x : null;
     this.pointerY = hasPoint ? y : null;
     this.hoverPinned = false;
@@ -531,6 +574,7 @@ class BrowserEngine implements RoseBrowserEngine {
       // The pointer left with no explicit action to fall back on: clear the
       // hover instead of letting the last resolved node keep its tint.
       if (this.hoverAction !== null && !this.hoverPinned) {
+        this.invalidate();
         this.hoverAction = null;
         this.applyPressed();
       }
@@ -539,6 +583,7 @@ class BrowserEngine implements RoseBrowserEngine {
     const hit = this.hitTest(x, y);
     const next = hit ? hit.action : null;
     if (next === this.hoverAction) return;
+    this.invalidate();
     this.hoverAction = next;
     this.applyPressed();
   }
@@ -560,6 +605,7 @@ class BrowserEngine implements RoseBrowserEngine {
     } else {
       next = current === 1 ? 0 : 1;
     }
+    this.invalidate();
     this.switches.set(action, next);
     return next;
   }
@@ -589,6 +635,7 @@ class BrowserEngine implements RoseBrowserEngine {
         if (target < 0 || scene.style[target]!.state === 4) return;
       }
     }
+    this.invalidate();
     this.tabSelections.set(action, idx);
   }
 
@@ -605,6 +652,7 @@ class BrowserEngine implements RoseBrowserEngine {
    *  visible and the next Tab continues from it. */
   setFocus(action: string | null): void {
     const next = typeof action === 'string' ? action : null;
+    this.invalidate();
     this.focusAction = next;
     this.cursorAction = next;
     // Paint the cursor on the live scene now, the way setPressed does, so a
@@ -679,6 +727,7 @@ class BrowserEngine implements RoseBrowserEngine {
   /** Set a Slider's value by action id as a ratio 0..1 of its max. */
   setValue(action: string, ratio: number): void {
     if (!Number.isFinite(ratio)) return;
+    this.invalidate();
     this.sliders.set(action, Math.max(0, Math.min(1, ratio)));
   }
 
@@ -751,6 +800,7 @@ class BrowserEngine implements RoseBrowserEngine {
    *  layout. */
   setText(action: string, text: string): void {
     const value = String(text ?? '');
+    this.invalidate();
     this.inputs.set(action, value);
     if (!this.setTextDirty) this.inputActions = [action];
     else this.inputActions.push(action);
@@ -764,11 +814,15 @@ class BrowserEngine implements RoseBrowserEngine {
     // Before the first layout there is no content height to clamp against;
     // keep the requested offset so the first relayout can apply it.
     if (this.content <= 0 && this.height <= 0) {
-      this.scrollY = Math.max(0, offset);
+      const next = Math.max(0, offset);
+      if (next !== this.scrollY) this.invalidate();
+      this.scrollY = next;
       return;
     }
     const max = Math.max(0, Math.ceil(this.content - this.height));
-    this.scrollY = Math.max(0, Math.min(offset, max));
+    const next = Math.max(0, Math.min(offset, max));
+    if (next !== this.scrollY) this.invalidate();
+    this.scrollY = next;
   }
 
   /** The current text of the node with this action id (authored, or whatever
@@ -886,14 +940,27 @@ class BrowserEngine implements RoseBrowserEngine {
   relayout(width: number, height: number): Uint8Array {
     if (this.trees.length > 0) this.selectTree(width);
     if (!this.scene || !this.theme || !this.measure) this.init();
+    const w = Math.max(0, num(width, 0));
+    const h = Math.max(0, num(height, 0));
+    // Idle-frame fast path: nothing that can change the rendering has moved
+    // since the last encode, and the viewport is identical, so the bytes we
+    // already produced are still exact. Any state write goes through
+    // invalidate() (or the scroll offset itself changes here), so a stale
+    // frame can never satisfy this check.
+    if (this.encoded
+        && w === this.encodedWidth && h === this.encodedHeight
+        && this.scrollY === this.encodedScrollY
+        && this.revision === this.encodedRevision) {
+      return this.encoded;
+    }
     this.applyTextInputs();
     this.applyInteraction();
     const scene = this.scene!;
     const theme = this.theme!;
     const measure = this.measure!;
     const viewport: RoseViewport = {
-      width: Math.max(0, num(width, 0)),
-      height: Math.max(0, num(height, 0)),
+      width: w,
+      height: h,
       density: this.density,
       scrollY: this.scrollY,
     };
@@ -917,6 +984,11 @@ class BrowserEngine implements RoseBrowserEngine {
     this.width = display.width;
     this.height = display.height;
     this.ops = display.count;
+    this.encoded = bytes;
+    this.encodedWidth = w;
+    this.encodedHeight = h;
+    this.encodedScrollY = this.scrollY;
+    this.encodedRevision = this.revision;
     return bytes;
   }
 
