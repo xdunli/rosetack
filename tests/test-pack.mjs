@@ -61,7 +61,7 @@ const tgz = packedInfo.filename;
 
 const packed = packedInfo.files.map((f) => f.path);
 const has = (p) => packed.includes(p);
-assert(has('dist-cli/rosetack.mjs') && has('dist-cli/edge.mjs') && has('dist-cli/runtime.mjs') && has('dist-cli/compiler.mjs') && has('dist-cli/test.mjs'), 'the tarball ships all five bundles');
+assert(has('dist-cli/rosetack.mjs') && has('dist-cli/edge.mjs') && has('dist-cli/runtime.mjs') && has('dist-cli/compiler.mjs') && has('dist-cli/test.mjs') && has('dist-cli/pqc.mjs'), 'the tarball ships all six bundles');
 assert(has('src/runtime/index.ts'), 'the tarball ships the runtime source the compiler feeds esbuild');
 assert(has('src/FRAMEWORK_VERSION'), 'the tarball ships the framework version stamp');
 const stamp = fs.readFileSync(path.join(REPO, 'src', 'FRAMEWORK_VERSION'), 'utf8').trim();
@@ -80,7 +80,7 @@ assert(!packed.some((p) => p.startsWith('src/compiler/') || p.startsWith('src/ex
 for (const rel of ['src/types/rosetack.d.ts', 'src/cli/content.ts', 'src/cli/prod-server.ts', 'src/cli/limit.ts', 'src/runtime/lorawan.ts', 'src/hash.ts']) {
   assert(has(rel), `the tarball ships ${rel} (the runtime reads it)`);
 }
-const typeEntries = ['rosetack', 'runtime', 'compiler', 'export', 'roseui'];
+const typeEntries = ['rosetack', 'runtime', 'compiler', 'export', 'roseui', 'pqc'];
 for (const name of typeEntries) {
   assert(has(`src/types/${name}.d.ts`), `the tarball ships the ${name} type declarations`);
 }
@@ -105,7 +105,7 @@ assert(fs.existsSync(path.join(project, 'node_modules', 'rosetack', 'dist-cli', 
 for (const name of typeEntries) {
   const text = fs.readFileSync(path.join(project, 'node_modules', 'rosetack', 'src', 'types', `${name}.d.ts`), 'utf8');
   assert(text.trim().length > 0, `the installed ${name}.d.ts is not empty`);
-  if (name !== 'roseui') {
+  if (name !== 'roseui' && name !== 'pqc') {
     assert(/^\/\/\/ <reference /m.test(text), `the installed ${name}.d.ts keeps its triple-slash directives live`);
   }
 }
@@ -117,6 +117,14 @@ assert(shebang === '#!/usr/bin/env node', `the bin bundle starts with a shebang 
 
 const bin = path.join(project, 'node_modules', '.bin', process.platform === 'win32' ? 'rosetack.cmd' : 'rosetack');
 assert(fs.existsSync(bin), 'npm linked the rosetack bin');
+const pqcCli = spawn(bin, ['pqc', 'info'], { cwd: project, encoding: 'utf8', shell });
+let pqcCliOut = '';
+pqcCli.stdout.on('data', (c) => { pqcCliOut += c; });
+pqcCli.stderr.on('data', (c) => { pqcCliOut += c; });
+const pqcCliCode = await new Promise((r) => pqcCli.on('close', r));
+assert(pqcCliCode === 0, `the installed bin ran pqc info (${pqcCliOut.trim().slice(-160)})`);
+const pqcCliInfo = JSON.parse(pqcCliOut.trim());
+assert(pqcCliInfo.kem?.pqc === 'ml-kem-768', 'the installed bin dispatches to the pqc command');
 const built = spawn(bin, ['build'], { cwd: project, stdio: 'inherit', shell });
 assert(await new Promise((r) => built.on('close', (c) => r(c === 0))), 'the installed bin built the project (bare command, cwd default)');
 const html = fs.readFileSync(path.join(project, 'dist', 'index.html'), 'utf8');
@@ -146,6 +154,29 @@ assert(code === 0, `the consumer ran (${out.trim().slice(-200)})`);
 const r = JSON.parse(out.trim().split('\n').pop() || '{}');
 assert(r.edgeStatus === 200 && r.edgeBody, 'rosetack/edge served the built document (200, the project content)');
 assert(r.missingStatus === 404 && r.missingJson, 'rosetack/edge answers a JSON 404 for an unknown api path');
+
+const pqcConsumer = path.join(project, 'pqc-consumer.mjs');
+fs.writeFileSync(pqcConsumer, `
+import { generateKeyPair, publicKey, seal, open, sign, verify } from 'rosetack/pqc';
+const kem = generateKeyPair('kem', 'hybrid');
+const env = seal('pqc-pack', publicKey(kem));
+const signer = generateKeyPair('sign', 'pqc');
+const sig = sign('pqc-pack', signer);
+console.log(JSON.stringify({
+  pqcOpened: open(env, kem).toString(),
+  pqcMode: env.mode,
+  pqcVerified: verify('pqc-pack', sig, publicKey(signer)),
+}));
+`);
+const pqcRan = spawn(process.execPath, ['pqc-consumer.mjs'], { cwd: project, encoding: 'utf8' });
+let pqcOut = '';
+pqcRan.stdout.on('data', (c) => { pqcOut += c; });
+pqcRan.stderr.on('data', (c) => { pqcOut += c; });
+const pqcCode = await new Promise((r) => pqcRan.on('close', r));
+assert(pqcCode === 0, `rosetack/pqc consumer ran (${pqcOut.trim().slice(-200)})`);
+const pqcResult = JSON.parse(pqcOut.trim().split('\\n').pop() || '{}');
+assert(pqcResult.pqcOpened === 'pqc-pack' && pqcResult.pqcMode === 'hybrid', 'rosetack/pqc sealed and opened from the installed package');
+assert(pqcResult.pqcVerified === true, 'rosetack/pqc signed and verified from the installed package');
 
 const tester = path.join(project, 'tester.mjs');
 fs.writeFileSync(tester, `

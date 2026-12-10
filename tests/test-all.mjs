@@ -38,6 +38,7 @@ const allSuites = [
   ['env', [...TSX, 'tests/test-env.ts']],
   ['export-runs', [...TSX, 'tests/test-export-runs.ts']],
   ['query-isolation', [...TSX, 'tests/test-query-isolation.ts']],
+  ['pqc', [...TSX, 'tests/test-pqc.ts']],
   ['dev-als', ['tests/test-dev-als.mjs']],
   ['go', ['tests/test-go.mjs']],
 ];
@@ -58,7 +59,7 @@ const exportReady = ['src/export/rust-ts.ts', 'src/export/python-safety.ts']
 // behaviour, so local runs and the release zips remain unchanged.
 const GROUP = process.env.ROSETACK_GROUP || '';
 const GROUP_SUITES = {
-  fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'query-isolation', 'dev-als', 'client pipeline'],
+  fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'query-isolation', 'pqc', 'dev-als', 'client pipeline'],
   export: ['export'],
   cli: ['cli'],
   go: ['go'],

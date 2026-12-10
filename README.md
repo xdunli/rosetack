@@ -8,9 +8,7 @@
 
 The server writes a complete document, the browser adopts the existing DOM; compile-time signals update only changed nodes, content routes can ship without JavaScript, and one source tree exports to multiple runtime targets.
 
-[![npm](https://img.shields.io/npm/v/rosetack?style=for-the-badge&color=CB3837&labelColor=000000&logo=npm&logoColor=white)](https://www.npmjs.com/package/rosetack)
-
-![Node.js](https://img.shields.io/badge/Node.js-runtime-339933?style=for-the-badge&logo=node.js&logoColor=white&labelColor=000000) ![TypeScript](https://img.shields.io/badge/TypeScript-language-3178C6?style=for-the-badge&logo=typescript&logoColor=white&labelColor=000000) ![Go](https://img.shields.io/badge/Go-single%20binary-00ADD8?style=for-the-badge&logo=go&logoColor=white&labelColor=000000) ![Web](https://img.shields.io/badge/Web-SSR-097FEB?style=for-the-badge&logo=html5&logoColor=white&labelColor=000000) ![Edge](https://img.shields.io/badge/Edge-runtime-654FF0?style=for-the-badge&logo=cloudflare&logoColor=white&labelColor=000000) [![License](https://img.shields.io/github/license/xdunli/rosetack?style=for-the-badge&color=3DA639&labelColor=000000)](https://github.com/xdunli/rosetack/blob/main/LICENSE)
+[![npm](https://img.shields.io/npm/v/rosetack?style=for-the-badge&color=CB3837&labelColor=000000&logo=npm&logoColor=white)](https://www.npmjs.com/package/rosetack) ![Node.js](https://img.shields.io/badge/Node.js-runtime-339933?style=for-the-badge&logo=node.js&logoColor=white&labelColor=000000) ![TypeScript](https://img.shields.io/badge/TypeScript-language-3178C6?style=for-the-badge&logo=typescript&logoColor=white&labelColor=000000) ![Go](https://img.shields.io/badge/Go-single%20binary-00ADD8?style=for-the-badge&logo=go&logoColor=white&labelColor=000000) ![Web](https://img.shields.io/badge/Web-SSR-097FEB?style=for-the-badge&logo=html5&logoColor=white&labelColor=000000) ![Edge](https://img.shields.io/badge/Edge-runtime-654FF0?style=for-the-badge&logo=cloudflare&logoColor=white&labelColor=000000) [![License](https://img.shields.io/github/license/xdunli/rosetack?style=for-the-badge&color=3DA639&labelColor=000000)](https://github.com/xdunli/rosetack/blob/main/LICENSE)
 
 **[GitHub](https://github.com/xdunli/rosetack)** &nbsp;·&nbsp; **[Overview](#overview)** &nbsp;·&nbsp; **[Page lifecycle](#page-lifecycle)** &nbsp;·&nbsp; **[Design model](#design-model)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[中文](README.zh-CN.md)** &nbsp;·&nbsp; **English**
 
@@ -30,7 +28,7 @@ The server writes a complete document, the browser adopts the existing DOM; comp
 
 RoseTack splits a page into compiled render functions, a state snapshot, and update closures. A request produces a complete document; the browser binds events and signals to the existing nodes instead of rebuilding the page or replaying a render.
 
-This README follows the core: single-request documents, zero-hydration resume, compile-time reactivity, streaming SSR, zero-JavaScript pages, prefetch, server actions, middleware, ISR, caching, security headers, and runtime targets. The RoseUI display-list engine is an additional subsystem described separately at the end.
+This README follows the core: single-request documents, zero-hydration resume, compile-time reactivity, streaming SSR, zero-JavaScript pages, prefetch, server actions, middleware, ISR, caching, security headers, post-quantum envelopes, and runtime targets. The RoseUI display-list engine is an additional subsystem described separately at the end.
 
 ## Design model
 
@@ -653,6 +651,52 @@ If a CDN or WAF rewrites documents, a hash can no longer match. Routes can opt i
 
 The route becomes dynamic because a nonce is minted per response. The Node server, Edge adapter, and Go binary read the same build-time header configuration. A CSRF guard checks the origin of state-changing requests before middleware runs.
 
+## Post-quantum cryptography
+
+`rosetack/pqc` seals application data and signs artifacts with a versioned envelope designed for migration. Three modes share one format:
+
+| mode | KEM | signature |
+| --- | --- | --- |
+| `classic` | X25519 | Ed25519 |
+| `hybrid` | X25519 + ML-KEM-768 | Ed25519 + ML-DSA-65 |
+| `pqc` | ML-KEM-768 | ML-DSA-65 |
+
+`classic` reads data written before the migration; `hybrid` keeps a classical and a post-quantum primitive together; `pqc` is the post-migration target. `hybrid` is the default for new keys.
+
+```ts
+import { generateKeyPair, publicKey, seal, open, migrateSealed } from 'rosetack/pqc';
+
+const current = generateKeyPair('kem', 'hybrid');
+const share = publicKey(current);
+const row = seal(JSON.stringify({ sub: 'u_1' }), share);
+const payload = JSON.parse(open(row, current).toString());
+
+const next = generateKeyPair('kem', 'pqc');
+const rotated = migrateSealed(row, current, next);
+```
+
+Envelopes are self-describing JSON (`v`, `type`, `mode`, `alg`, `kid`). The `kid` selects the right key; `open` authenticates the header as AES-GCM AAD and rejects a different key or a tampered tag. Keep `secretKey` out of envelopes and logs.
+
+```ts
+const signer = generateKeyPair('sign', 'hybrid');
+const signature = sign('release-notes', signer);
+verify('release-notes', signature, publicKey(signer)); // true
+```
+
+From a deploy script:
+
+```bash
+rosetack pqc keygen --kind kem --mode hybrid --out kem.json
+rosetack pqc pub --key kem.json --out kem.pub.json
+rosetack pqc seal --key kem.pub.json --in payload.bin --out payload.rtpq.json
+rosetack pqc open --key kem.json --in payload.rtpq.json --out payload.bin
+rosetack pqc migrate --key kem.json --to-key next.pub.json --in payload.rtpq.json --out payload.next.json
+```
+
+`migrate` decrypts the old envelope and re-encrypts it under the new key; it never reuses the old KEM ciphertext. A downgrade (`pqc` to `classic`) is refused unless `--allow-downgrade` is explicit. For signatures, verify the old signature first, then re-sign the same bytes.
+
+The module uses the FIPS 203/204 parameter sets and does not change the framework version or the existing HMAC session format. Existing cookies keep working; applications choose when to issue post-quantum envelopes.
+
 ## Build modes
 
 `inline` is the default: all routes and the runtime are inlined into every document. `split` emits a stable client entry plus content-hashed route chunks. `sliced` inlines the runtime and current route chain, loading other route chains on demand.
@@ -901,6 +945,7 @@ rosetack/
 ├── src/cli/                    # dev / build / preview / serve / export
 ├── src/runtime/                # client signals, DOM binding, resume logic
 ├── src/roseui/                 # self-painted display-list engine and shells
+├── src/pqc/                    # post-quantum envelopes, signatures, migration
 ├── deploy/                     # Cloudflare, Netlify, Fly, Docker, K8s
 ├── devtools/                   # browser debugging panel
 ├── tests/                      # compiler, client, CLI, edge, Go, end-to-end
@@ -921,9 +966,10 @@ npm run test:edge
 npm run test:go
 npm run test:roseui
 npm run test:roseui:runtime
+npm run test:pqc
 ```
 
-`test:all` runs build, client, CLI, export, edge, Go, pack, resilience, dev ALS, and RoseUI suites in sequence, stopping on the first failure. Each suite starts its own servers and temp directories so shared state cannot hide a problem.
+`test:all` runs build, client, CLI, export, edge, Go, pack, resilience, dev ALS, RoseUI, and post-quantum suites in sequence, stopping on the first failure. Each suite starts its own servers and temp directories so shared state cannot hide a problem.
 
 ## License
 

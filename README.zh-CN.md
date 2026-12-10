@@ -8,9 +8,7 @@
 
 服务端写出完整文档，浏览器采用已有 DOM；编译期信号只更新变化的节点，内容页可以不发送 JavaScript，同一源码还可导出到多种运行目标。
 
-[![npm](https://img.shields.io/npm/v/rosetack?style=for-the-badge&color=CB3837&labelColor=000000&logo=npm&logoColor=white)](https://www.npmjs.com/package/rosetack)
-
-![Node.js](https://img.shields.io/badge/Node.js-runtime-339933?style=for-the-badge&logo=node.js&logoColor=white&labelColor=000000) ![TypeScript](https://img.shields.io/badge/TypeScript-language-3178C6?style=for-the-badge&logo=typescript&logoColor=white&labelColor=000000) ![Go](https://img.shields.io/badge/Go-single%20binary-00ADD8?style=for-the-badge&logo=go&logoColor=white&labelColor=000000) ![Web](https://img.shields.io/badge/Web-SSR-097FEB?style=for-the-badge&logo=html5&logoColor=white&labelColor=000000) ![Edge](https://img.shields.io/badge/Edge-runtime-654FF0?style=for-the-badge&logo=cloudflare&logoColor=white&labelColor=000000) [![License](https://img.shields.io/github/license/xdunli/rosetack?style=for-the-badge&color=3DA639&labelColor=000000)](https://github.com/xdunli/rosetack/blob/main/LICENSE)
+[![npm](https://img.shields.io/npm/v/rosetack?style=for-the-badge&color=CB3837&labelColor=000000&logo=npm&logoColor=white)](https://www.npmjs.com/package/rosetack) ![Node.js](https://img.shields.io/badge/Node.js-runtime-339933?style=for-the-badge&logo=node.js&logoColor=white&labelColor=000000) ![TypeScript](https://img.shields.io/badge/TypeScript-language-3178C6?style=for-the-badge&logo=typescript&logoColor=white&labelColor=000000) ![Go](https://img.shields.io/badge/Go-single%20binary-00ADD8?style=for-the-badge&logo=go&logoColor=white&labelColor=000000) ![Web](https://img.shields.io/badge/Web-SSR-097FEB?style=for-the-badge&logo=html5&logoColor=white&labelColor=000000) ![Edge](https://img.shields.io/badge/Edge-runtime-654FF0?style=for-the-badge&logo=cloudflare&logoColor=white&labelColor=000000) [![License](https://img.shields.io/github/license/xdunli/rosetack?style=for-the-badge&color=3DA639&labelColor=000000)](https://github.com/xdunli/rosetack/blob/main/LICENSE)
 
 **[GitHub](https://github.com/xdunli/rosetack)** &nbsp;·&nbsp; **[项目简介](#项目简介)** &nbsp;·&nbsp; **[设计模型](#设计模型)** &nbsp;·&nbsp; **[页面生命周期](#页面生命周期)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[English](README.md)** &nbsp;·&nbsp; **简体中文**
 
@@ -30,7 +28,7 @@
 
 RoseTack 把页面拆成可编译的渲染函数、状态快照和更新闭包。请求到达时，服务端直接写出完整文档；浏览器收到后只把事件与信号绑定到已有节点，不重建页面，也不重放一次渲染。
 
-这份 README 围绕内核展开：单请求文档、零水合恢复、编译期响应式、流式 SSR、零 JavaScript 页面、预取、服务端动作、中间件、ISR、缓存、安全响应头与多运行时。RoseUI 自绘引擎是附加能力，放在最后单独说明。
+这份 README 围绕内核展开：单请求文档、零水合恢复、编译期响应式、流式 SSR、零 JavaScript 页面、预取、服务端动作、中间件、ISR、缓存、安全响应头、后量子信封与多运行时。RoseUI 自绘引擎是附加能力，放在最后单独说明。
 
 ## 设计模型
 
@@ -604,6 +602,52 @@ if (pathname === '/about' && best) {
 
 Node 服务、Edge 适配器和 Go 二进制都读取同一份构建期头配置。CSRF 守卫在中间件之前检查状态变更请求的来源；浏览器发起的跨域 POST 会被拒绝。
 
+## 后量子密码
+
+`rosetack/pqc` 用带版本号、可迁移的信封来加密应用数据和签名产物。三种模式共用一种格式：
+
+| 模式 | KEM | 签名 |
+| --- | --- | --- |
+| `classic` | X25519 | Ed25519 |
+| `hybrid` | X25519 + ML-KEM-768 | Ed25519 + ML-DSA-65 |
+| `pqc` | ML-KEM-768 | ML-DSA-65 |
+
+`classic` 用来读取迁移前写入的旧数据；`hybrid` 同时保留经典算法和后量子算法；`pqc` 是迁移完成后的目标。新密钥默认使用 `hybrid`。
+
+```ts
+import { generateKeyPair, publicKey, seal, open, migrateSealed } from 'rosetack/pqc';
+
+const current = generateKeyPair('kem', 'hybrid');
+const share = publicKey(current);
+const row = seal(JSON.stringify({ sub: 'u_1' }), share);
+const payload = JSON.parse(open(row, current).toString());
+
+const next = generateKeyPair('kem', 'pqc');
+const rotated = migrateSealed(row, current, next);
+```
+
+信封是自描述 JSON（`v`、`type`、`mode`、`alg`、`kid`）。`kid` 用来选对密钥；`open` 把信封头作为 AES-GCM AAD 校验，密钥不匹配或 tag 被篡改都会拒绝。`secretKey` 不要写进信封，也不要打进日志。
+
+```ts
+const signer = generateKeyPair('sign', 'hybrid');
+const signature = sign('release-notes', signer);
+verify('release-notes', signature, publicKey(signer)); // true
+```
+
+部署脚本可以直接调用：
+
+```bash
+rosetack pqc keygen --kind kem --mode hybrid --out kem.json
+rosetack pqc pub --key kem.json --out kem.pub.json
+rosetack pqc seal --key kem.pub.json --in payload.bin --out payload.rtpq.json
+rosetack pqc open --key kem.json --in payload.rtpq.json --out payload.bin
+rosetack pqc migrate --key kem.json --to-key next.pub.json --in payload.rtpq.json --out payload.next.json
+```
+
+`migrate` 会先解密旧信封，再用新密钥重新加密，不会复用旧 KEM 密文。默认拒绝降级（`pqc` 到 `classic`），只有显式传入 `--allow-downgrade` 才会执行。签名迁移会先验证旧签名，再对同一份字节重新签名。
+
+模块使用 FIPS 203/204 参数集，不改框架版本号，也不改变现有的 HMAC 会话格式。已有 Cookie 继续可用，应用可以自行决定什么时候开始签发后量子信封。
+
 ## 构建模式
 
 `inline` 是默认模式：所有路由和运行时内联进文档。`split` 把客户端包拆成稳定入口与内容哈希代码块；`sliced` 内联运行时加当前路由链，其他路由块按需加载。
@@ -815,6 +859,7 @@ rosetack/
 ├── src/cli/                    # dev / build / preview / serve / export
 ├── src/runtime/                # 客户端信号、DOM 绑定与恢复逻辑
 ├── src/roseui/                 # 自绘显示列表引擎与端壳
+├── src/pqc/                    # 后量子信封、签名与迁移
 ├── deploy/                     # Cloudflare、Netlify、Fly、Docker、K8s
 ├── devtools/                   # 浏览器调试面板
 ├── tests/                      # 编译器、客户端、CLI、Edge、Go、端到端
@@ -835,9 +880,10 @@ npm run test:edge
 npm run test:go
 npm run test:roseui
 npm run test:roseui:runtime
+npm run test:pqc
 ```
 
-`test:all` 会依次运行构建、客户端、CLI、导出、Edge、Go、打包、resilience、dev ALS 与 RoseUI 套件，并以首个失败决定退出码。每个套件独立启动自己的服务器和临时目录，避免共享状态掩盖问题。
+`test:all` 会依次运行构建、客户端、CLI、导出、Edge、Go、打包、resilience、dev ALS、RoseUI 与后量子套件，并以首个失败决定退出码。每个套件独立启动自己的服务器和临时目录，避免共享状态掩盖问题。
 
 ## 许可
 
