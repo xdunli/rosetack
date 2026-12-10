@@ -355,11 +355,14 @@ assert(webHome.includes('setDownloadListener') && webHome.includes('roseDownload
     const xWebView = readFileSync(join(xWeb.outDir, 'rosetackApp', 'RoseWebView.swift'), 'utf8');
     const xWebApp = readFileSync(join(xWeb.outDir, 'rosetackApp', 'rosetackApp.swift'), 'utf8');
     const xWebPbx = readFileSync(join(xWeb.outDir, 'rosetackApp.xcodeproj', 'project.pbxproj'), 'utf8');
+    const xWebPlist = readFileSync(join(xWeb.outDir, 'rosetackApp', 'Info.plist'), 'utf8');
     assert(xWebView.includes('loadFileURL') && xWebView.includes('Bundle.main.resourceURL'), 'xcode --webview: RoseWebView loads the bundled index with read access');
 assert(xWebView.includes('runOpenPanelWith') && xWebView.includes('UIDocumentPickerViewController'), 'xcode --webview: file inputs open the document picker');
 assert(xWebView.includes('RoseWebRoute') && xWebView.includes('evaluateJavaScript'), 'xcode --webview: deep links move the WebView router');
 assert(xWebApp.includes('.onOpenURL') && xWebApp.includes('roseWebRoute'), 'xcode --webview: the app forwards open URLs to the WebView');
 assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebView.includes('createWebViewWith'), 'xcode --webview: back gestures and target=_blank both work');
+assert(xWebView.includes('WKDownloadDelegate') && xWebView.includes('shouldPerformDownload') && xWebView.includes('documentDirectory'), 'xcode --webview: downloads save into Documents/Downloads');
+assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSupportsOpeningDocumentsInPlace'), 'xcode --webview: the downloaded files are visible in Files');
     assert(xWebApp.includes('RoseWebView()') && !xWebApp.includes('RoseRootView()'), 'xcode --webview: the app starts on the web surface');
     assert(xWebPbx.includes('Resources/web') && xWebPbx.includes('web in Resources'), 'xcode --webview: the project copies the web folder into the bundle');
     // the project without app.rose keeps the thin App({})
@@ -3729,7 +3732,7 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   assert(jIndex.includes('state.putIfAbsent("count", 0)') && jIndex.includes('state.putIfAbsent("items", List.of('), 'state is seeded once (a re-render keeps what a handler changed)');
   assert(jIndex.includes('private static Object increment(RoseApp app)') && jIndex.includes('app.set("count", RoseTheme.integer(app.v("count")) + 1)'), 'a handler mutates the typed state');
   assert(jIndex.includes('RoseTheme.label(') && jIndex.includes('RoseTheme.button(') && jIndex.includes('RoseTheme.link('), 'text/button/link map to Swing components');
-  assert(jread(`${japp}/pages/ParamLangAboutPage.java`).includes('"2020-01-02"'), 'java: a constant Date.UTC folds to its UTC day');
+  assert(jread(`${japp}/pages/ParamLangAboutPage.java`).includes('"01/02/2020"'), 'java: a constant Date.UTC keeps the web date options (en-US)');
   assert(jread(`${japp}/pages/ParamLangAboutPage.java`).includes('"3 days ago"'), 'java: $rel bakes a readable phrase, not a raw epoch');
   assert(jread(`${japp}/RoseTheme.java`).includes('public static long utc('), 'java: a dynamic Date.UTC has the kit epoch helper');
   assert(jIndex.includes('for (Object itemObj : RoseTheme.list(app.v("items")))'), 'each becomes a for-each over the state list');
@@ -3885,6 +3888,7 @@ assert(xWebView.includes('allowsBackForwardNavigationGestures = true') && xWebVi
   assert(whost.includes('SetVirtualHostNameToFolderMapping') && whost.includes('https://app.rosetack.local'), 'dotnet --webview: the site is served from a virtual https origin');
   assert(whost.includes('WebResourceRequested') && whost.includes('Path.HasExtension') && whost.includes('index.html'), 'dotnet --webview: extensionless SPA routes resolve to their documents');
   assert(whost.includes('ExecuteScriptAsync') && whost.includes('--route=') && whost.includes('window.__rosetack'), 'dotnet --webview: a deep route moves the web router');
+  assert(whost.includes('DownloadStarting') && whost.includes('SaveFileDialog') && whost.includes('e.Cancel = true'), 'dotnet --webview: downloads open a native Save dialog');
   assert(wread('README.md').includes('Hybrid WebView2 shell'), 'dotnet --webview: the README explains the hybrid shell');
 
   // 12c. Python hybrid: the same site over a loopback origin and pywebview.

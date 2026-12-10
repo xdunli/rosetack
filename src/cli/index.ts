@@ -3083,6 +3083,9 @@ async function exportCmd(): Promise<void> {
   const rel = path.relative(process.cwd(), result.outDir) || result.outDir;
   console.log(`🌹 RoseTack v${version()} export ${target} -> ${rel}`);
   console.log(`  ${result.pages.length} page(s), ${result.components.length} component(s) in ${Date.now() - started}ms${result.kernelChecks !== undefined ? `, gate ran ${result.kernelChecks} cargo check(s)` : ''}`);
+  if (webviewSupported && !rest.includes('--webview')) {
+    console.log(`  pixel parity: rerun with --webview to ship the built site in a native WebView (${target} keeps this widget tree too)`);
+  }
   {
     // What it costs on disk: the number a team shipping a native app asks for
     // first, and the one nobody could answer before.

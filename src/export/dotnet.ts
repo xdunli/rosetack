@@ -3777,6 +3777,21 @@ public static class RoseWebHost
             core.WebResourceRequested += (_, e) => Serve(e, env, root);
             core.NavigationStarting += (_, e) => LeaveForBrowser(e);
             core.NewWindowRequested += (_, e) => { e.Handled = true; OpenExternally(e.Uri); };
+            // The browser's own download UI would drop the file wherever the
+            // runtime chose. Ask for the destination in the same native dialog
+            // every other desktop shell uses; cancelling cancels the download.
+            core.DownloadStarting += (_, e) =>
+            {
+                var dialog = new Microsoft.Win32.SaveFileDialog
+                {
+                    Title = "Save download",
+                    FileName = Path.GetFileName(e.ResultFilePath) ?? "download",
+                    Filter = "All files (*.*)|*.*",
+                };
+                if (dialog.ShowDialog(window) == true) e.ResultFilePath = dialog.FileName;
+                else e.Cancel = true;
+                e.Handled = true;
+            };
 
             var route = InitialRoute();
             var applied = false;
@@ -3938,6 +3953,8 @@ animations and responsive layout are the web output, not a WPF re-drawing.
   virtual host mapping, so the SPA router and \`history.pushState\` work.
 - Extensionless routes resolve to their \`index.html\`; a dynamic route falls
   back to the shell's own document.
+- Downloads open a native Save dialog (\`DownloadStarting\`), so a page's
+  \`a[download]\` writes where the user chose instead of a silent folder.
 - Deep start: \`rosetackApp.exe --route=/blog/7\` or \`ROSETACK_ROUTE=/blog/7\`.
 - The WPF control-tree pages are still generated for reference, but are not
   instantiated in this mode.

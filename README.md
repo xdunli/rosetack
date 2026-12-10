@@ -600,7 +600,7 @@ Numbers, dates, and relative time format through the same locale:
 <p>{$rel(created())}</p>
 ```
 
-`$num` and `$date` take the `Intl.NumberFormat` / `Intl.DateTimeFormat` options. `$date` defaults to UTC so the server render and the client resume print the same string; pass `timeZone` to format a specific zone. `$rel` defaults to the current instant and accepts a second reference argument, which keeps tests and SSR deterministic.
+`$num` and `$date` take the `Intl.NumberFormat` / `Intl.DateTimeFormat` options. `$date` defaults to UTC so the server render and the client resume print the same string; pass `timeZone` to format a specific zone. `$rel` defaults to the current instant and accepts a second reference argument, which keeps tests and SSR deterministic. Native exports freeze a constant `$date`/`$rel` into the same readable string instead of a raw epoch, using en-US (the export has no visitor locale); dynamic values still resolve through the target's own helper.
 
 <div align="center">
 
@@ -815,7 +815,10 @@ rosetack export java    --webview --api https://api.example.com
 rosetack export cpp     --webview --api https://api.example.com
 ```
 
-The WPF shell uses WebView2 over a virtual `https://app.rosetack.local` origin;
+`rosetack export java`, `python`, `dotnet`, and `cpp` end by naming the `--webview`
+escape hatch when they emitted the native widget tree; the flag is never guessed
+for you. The Xcode hybrid saves downloads into the app's `Documents/Downloads`
+and enables file sharing, so a downloaded file is visible in Files. The WPF shell uses WebView2 over a virtual `https://app.rosetack.local` origin;
 the Python shell starts a loopback HTTP server and opens pywebview. Java follows
 the Python shape with a loopback `HttpServer` and a JavaFX WebView, and the site
 is served from the jar; its file inputs open a native picker and receive real

@@ -298,7 +298,7 @@ export async function emitSwift(opts: EmitSwiftOptions): Promise<{ pages: string
   await fs.promises.writeFile(path.join(appDir, 'RoseRootView.swift'), renderRoot(pages), 'utf8');
   if (opts.webview) await fs.promises.writeFile(path.join(appDir, 'RoseWebView.swift'), renderRoseWebView(), 'utf8');
   await fs.promises.writeFile(path.join(appDir, 'rosetackApp.swift'), renderApp(appSwift, native.includes('scan-code') || native.includes('modal'), opts.webview === true), 'utf8');
-  await fs.promises.writeFile(path.join(appDir, 'Info.plist'), renderInfoPlist(app, native, [...fontMap].map(([family, file]) => ({ family, file })), bodyBg, /^http:\/\//i.test(opts.apiBase ?? '')), 'utf8');
+  await fs.promises.writeFile(path.join(appDir, 'Info.plist'), renderInfoPlist(app, native, [...fontMap].map(([family, file]) => ({ family, file })), bodyBg, /^http:\/\//i.test(opts.apiBase ?? ''), opts.webview === true), 'utf8');
   if (/^http:\/\//i.test(opts.apiBase ?? '')) {
     warnings.push('xcode: --api is http - Info.plist allows the load, but use https for a store build');
   }
@@ -2136,7 +2136,9 @@ ${scheme ? `- Deep links: Info.plist registers the \`${scheme}://\` scheme (from
   \`rosetackApp/Resources/web\` and the app starts on \`RoseWebView\` (WKWebView).
   The UI is the web output; the SwiftUI pages stay in the target but are not the
   first screen. Links paint in place because a file:// WebView cannot push a path
-  into history; the shell bridge rewrites API calls to \`--api\`.
+  into history; the shell bridge rewrites API calls to \`--api\`. Downloads
+  (\`a[download]\`, blob: and undisplayable responses) are saved under
+  \`Documents/Downloads\`, which \`UIFileSharingEnabled\` exposes in Files.
 ` : ''}
 
 \`@State\` fields, one SwiftUI \`View\` per route, a deterministic \`project.pbxproj\`
@@ -2171,6 +2173,7 @@ struct RoseWebView: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         let view = WKWebView(frame: .zero, configuration: config)
         view.uiDelegate = context.coordinator
+        view.navigationDelegate = context.coordinator
         view.allowsBackForwardNavigationGestures = true
         context.coordinator.view = view
         guard let root = Bundle.main.resourceURL?.appendingPathComponent("web") else { return view }
@@ -2182,7 +2185,7 @@ struct RoseWebView: UIViewRepresentable {
 
     // <input type="file"> needs a UIDelegate: without it the tap does
     // nothing, and a form-heavy page that looks perfect cannot upload.
-    final class Coordinator: NSObject, WKUIDelegate, UIDocumentPickerDelegate {
+    final class Coordinator: NSObject, WKUIDelegate, WKNavigationDelegate, WKDownloadDelegate, UIDocumentPickerDelegate {
         private var completion: (([URL]?) -> Void)?
         weak var view: WKWebView?
         private var routeObserver: NSObjectProtocol?
@@ -2231,6 +2234,78 @@ struct RoseWebView: UIViewRepresentable {
             completion?(nil)
             completion = nil
         }
+
+        // A download link is a page contract too. WKWebView otherwise shows
+        // the file as text or drops it; route both explicit downloads
+        // (a[download], blob:) and an undisplayable response through
+        // WKDownload, then write the bytes into the app's Documents/Downloads
+        // (UIFileSharingEnabled makes that folder visible in Files).
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+                return
+            }
+            // A normal <a href="https://..."> is a link out of the app, not a
+            // second page inside the bundled site; the same rule Android's
+            // shell applies. File URLs stay in the WebView.
+            if let url = navigationAction.request.url,
+               let scheme = url.scheme?.lowercased(),
+               ["http", "https", "mailto", "tel"].contains(scheme) {
+                UIApplication.shared.open(url)
+                decisionHandler(.cancel)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            decisionHandler(navigationResponse.canShowMIMEType ? .allow : .download)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                completionHandler(nil)
+                return
+            }
+            let folder = documents.appendingPathComponent("Downloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let leaf = URL(fileURLWithPath: suggestedFilename).lastPathComponent
+            var target = folder.appendingPathComponent(leaf.isEmpty ? "download" : leaf)
+            let stem = target.deletingPathExtension().lastPathComponent
+            let ext = target.pathExtension
+            var n = 2
+            while FileManager.default.fileExists(atPath: target.path) {
+                let name = ext.isEmpty ? "\\(stem)-\\(n)" : "\\(stem)-\\(n).\\(ext)"
+                target = folder.appendingPathComponent(name)
+                n += 1
+            }
+            completionHandler(target)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {}
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {}
 
         // target="_blank" and window.open have no second web view here; send
         // the request to the system instead of dropping the tap.
@@ -2433,7 +2508,7 @@ struct RoseRootView: View {
 `;
 }
 
-function renderInfoPlist(app: AppIdentity, native: NativeCapability[], fonts: Array<{ family: string; file: string }> = [], launchColor = '', insecureApi = false): string {
+function renderInfoPlist(app: AppIdentity, native: NativeCapability[], fonts: Array<{ family: string; file: string }> = [], launchColor = '', insecureApi = false, webview = false): string {
   // App Store Connect refuses a second upload of one version with the same build number,
   // and a literal "1" never moves.
   const buildNumber = nativeBuildNumber(app.version);
@@ -2495,7 +2570,11 @@ ${app.scheme ? `    <key>CFBundleURLTypes</key>
     <string>${buildNumber}</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
-    <key>UILaunchScreen</key>
+${webview ? `    <key>UIFileSharingEnabled</key>
+    <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <true/>
+` : ''}    <key>UILaunchScreen</key>
     <dict>${launchColor ? `
         <key>UIColorName</key>
         <string>RoseLaunchBackground</string>` : ''}

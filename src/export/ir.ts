@@ -415,12 +415,23 @@ function formatLocaleCall(kind: string, args: string[]): string {
     return first;
   }
   if (kind === 'date') {
-    // An ISO date is already the native-safe spelling; a numeric instant is
-    // pinned to its UTC calendar day at export time.
-    if (stringLiteralValue(first) !== null) return first;
+    // A constant date can be formatted exactly the way the browser's
+    // $date(value, options) would print it. The export has no visitor locale,
+    // so it bakes the reference locale (en-US); options that name a time zone
+    // are honoured. Without options the ISO day stays the native-safe spelling.
+    const options = args[1] ? dateOptionsLiteral(args[1].trim()) : null;
+    const literal = stringLiteralValue(first);
+    if (literal !== null) {
+      if (!options) return first;
+      const parsed = Date.parse(literal);
+      if (!Number.isNaN(parsed)) return JSON.stringify(formatDate(parsed, options));
+      return first;
+    }
     if (/^-?\d+(?:\.\d+)?$/.test(first)) {
       const date = new Date(Number(first));
-      if (!Number.isNaN(date.getTime())) return JSON.stringify(date.toISOString().slice(0, 10));
+      if (!Number.isNaN(date.getTime())) {
+        return JSON.stringify(options ? formatDate(date.getTime(), options) : date.toISOString().slice(0, 10));
+      }
     }
     return first;
   }
@@ -432,6 +443,36 @@ function formatLocaleCall(kind: string, args: string[]): string {
   const reference = args[1] ? instantValue(foldDateUtcExpr(args[1].trim())) : Date.now();
   if (then !== null && reference !== null) return JSON.stringify(relativePhrase(then, reference));
   return first;
+}
+
+/** A literal Intl.DateTimeFormat options object, or null when it is dynamic. */
+function dateOptionsLiteral(src: string): Intl.DateTimeFormatOptions | null {
+  if (!/^\{[\s\S]*\}$/.test(src)) return null;
+  const out: Record<string, string | number | boolean> = {};
+  const body = src.slice(1, -1);
+  const re = /([A-Za-z][A-Za-z0-9]*)\s*:\s*(?:'([^']*)'|"([^"]*)"|(-?\d+(?:\.\d+)?)|(true|false))/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(body))) {
+    const key = m[1];
+    if (m[2] !== undefined) out[key] = m[2];
+    else if (m[3] !== undefined) out[key] = m[3];
+    else if (m[4] !== undefined) out[key] = Number(m[4]);
+    else out[key] = m[5] === 'true';
+  }
+  // A key the regex could not read (a computed option) would silently change
+  // the answer, so the whole literal is treated as dynamic.
+  if (body.replace(re, '').replace(/[,\s]/g, '')) return null;
+  return out as Intl.DateTimeFormatOptions;
+}
+
+/** The byte string the web $date helper prints for a constant instant. */
+function formatDate(ms: number, options: Intl.DateTimeFormatOptions): string {
+  const date = new Date(ms);
+  try {
+    return new Intl.DateTimeFormat('en-US', { ...options, timeZone: options.timeZone ?? 'UTC' }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
 }
 
 /** A numeric literal or an ISO string as epoch milliseconds, else null. */
