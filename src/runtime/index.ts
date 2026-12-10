@@ -287,10 +287,7 @@ export function resetContainerFx(container: object): void {
 export function effect(fn: () => void): Cleanup {
   type Eff = Subscriber & { __deps?: Set<SignalEntry> };
   const wrapped: Eff = () => {
-    if (wrapped.__deps) {
-      for (const e of wrapped.__deps) e.subs.delete(wrapped);
-      wrapped.__deps.clear();
-    }
+    const prevDeps = wrapped.__deps;
     const prev = currentEffect;
     const prevTracking = trackingDeps;
     const own: Set<SignalEntry> = new Set();
@@ -304,6 +301,11 @@ export function effect(fn: () => void): Cleanup {
     } finally {
       currentEffect = prev;
       trackingDeps = prevTracking;
+    }
+    // Diff, not reset: the getter already subscribed every entry read this run,
+    // so only entries the old set had and this run did not drop their subscription.
+    if (prevDeps) {
+      for (const e of prevDeps) if (!own.has(e)) e.subs.delete(wrapped);
     }
   };
   const prev = currentEffect;
