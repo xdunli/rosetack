@@ -1769,6 +1769,15 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
     ready.then(async (ssrModule: any) => {
       installContextStore(ssrModule);
       const renderStore: Record<string, unknown> = {};
+      const ruleRedir = ssrModule.redirectFor?.(pathnameOf(req.url || '/'));
+      if (ruleRedir && req.method !== 'POST') {
+        const location = String(ruleRedir.to ?? '');
+        res.statusCode = Number(ruleRedir.status) || 308;
+        res.setHeader('location', location);
+        res.setHeader('content-type', 'text/html; charset=utf-8');
+        res.end(`<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${escapeHtml(location)}">${escapeHtml(location)}</a>.</p>`);
+        return;
+      }
       return requestAls.run(renderStore, async () => {
         // The body-bearing callbacks below fire from the socket's 'end' event, which Node
         // triggers OUTSIDE this scope: capture the store so they can re-enter it …

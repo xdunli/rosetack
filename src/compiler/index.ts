@@ -304,6 +304,8 @@ export interface CompileResult {
    */
   jsWarnings?: string[];
   headers?: Record<string, string>;
+  /** Page-level rendering strategy (`export const render`), outranks config routeRules */
+  render?: RenderMode;
   /**
    * per-request nonce policy instead of the hashed one. Never prerendered: a
    * baked file cannot carry a fresh nonce.
@@ -1409,6 +1411,17 @@ export interface CspConfig {
   imgSrc?: string;
 }
 
+export type RenderMode = 'ssr' | 'ssg' | 'isr' | 'stream' | 'buffered' | 'csp' | 'zero-js';
+
+export interface RouteRule {
+  /** glob (`/docs/**`) or dynamic pattern (`/posts/:id`); exact strings match exactly */
+  pattern: string;
+  render?: RenderMode;
+  headers?: Record<string, string>;
+  cache?: { maxAge?: number; tags?: string[] };
+  redirect?: string | { to: string; status?: number };
+}
+
 export interface rosetackConfig {
   plugins: Plugin[];
   i18n: I18nConfig;
@@ -1446,6 +1459,13 @@ export interface rosetackConfig {
    * the default is 60ms, and 0 streams the shell immediately.
    */
   stream?: { shellDelayMs?: number };
+  /**
+   * Per-route rendering strategies. Rules are checked in declaration order;
+   * the first rule matching a pathname supplies that route's mode, headers,
+   * cache policy and redirect. A page's `export const render` is applied first
+   * and outranks config `routeRules`.
+   */
+  routeRules?: RouteRule[];
   /**
    * Transport settings for the long-running Node servers (`dev`, `preview`,
    * `serve`). Timeouts are milliseconds; 0 disables one only when explicit.
@@ -1507,6 +1527,7 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
     images: (merged.images as ImagesConfig | false | undefined) ?? undefined,
     watch: (merged.watch as string[] | undefined) ?? undefined,
     stream: (merged.stream as { shellDelayMs?: number } | undefined) ?? undefined,
+    routeRules: (merged.routeRules as RouteRule[] | undefined) ?? undefined,
     server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,
   };
 }
@@ -2309,8 +2330,10 @@ async function compileComponentMemo(
   registry: RoseRegistry,
   resolveFrom = filePath,
   imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null,
+  ruleTagsExpr: string[] = [],
 ): Promise<CompileResult> {
-  const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins, resolveFrom);
+  const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins, resolveFrom)
+    + (ruleTagsExpr.length ? '|tags:' + JSON.stringify(ruleTagsExpr) : '');
   if (key) {
     const hit = __compileMemo.get(key);
     if (hit) return { ...hit };
@@ -2320,7 +2343,7 @@ async function compileComponentMemo(
       return { ...disk }; // shallow copy, exactly what an in-process hit returns
     }
   }
-  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry, resolveFrom, imageCtx);
+  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry, resolveFrom, imageCtx, ruleTagsExpr);
   if (key) {
     if (__compileMemo.size >= __memoCap) {
       const oldest = __compileMemo.keys().next().value;
@@ -2434,7 +2457,7 @@ function parseLimit(rawScript: string, filePath: string): { window: number; max:
   return { window: win, max: cap };
 }
 
-export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath, imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null): Promise<CompileResult> {
+export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath, imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null, ruleTagsExpr: string[] = []): Promise<CompileResult> {
   let source = await fs.promises.readFile(filePath, 'utf-8');
   for (const p of plugins) {
     if (!p.transform) continue;
@@ -2538,8 +2561,15 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   // the render (it may read route params / $data) and collected through
   // $cacheTag, so the host can index the cached document by tag.
   const tagsExtracted = extractTagsExport(roseResolved.script, filePath);
-  const rawScript = tagsExtracted.script;
+  let rawScript = tagsExtracted.script;
   const cacheTagsExpr = tagsExtracted.expr;
+  // `export const render = '...'` is a compile-time declaration consumed by
+  // buildProject; the emitted render function owns the name `render`, so the
+  // declaration must never reach either bundle. It is parsed FIRST, so an
+  // invalid value still fails the build below.
+  const renderMatch = rawScript.match(/(?:^|\n)[ \t]*export[ \t]+(?:const|let|var)[ \t]+render[ \t]*=[ \t]*['"`]([\w-]+)['"`][ \t]*;?[ \t]*/);
+  const renderMode = renderMatch ? renderMatch[1] : undefined;
+  if (renderMatch) rawScript = rawScript.replace(renderMatch[0], renderMatch[0].startsWith('\n') ? '\n' : '');
   // The server-entry's node:crypto auth helpers (globalThis.__rosetackAuth) are emitted ONLY for apps that reference them - a bundle without the flag.
   const usesrosetackAuth = rawScript.includes('__rosetackAuth');
   const roseImports = roseResolved.imports;
@@ -2579,6 +2609,10 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   const hasParams = /(?:^|\n)\s*export\s+(?:(?:const|let|var)\s+|(?:async\s+)?function\s+)params\b/.test(rawScript);
   const revalidateMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+revalidate\s*=\s*(\d+)\s*;?/);
   const revalidate = revalidateMatch ? Number(revalidateMatch[1]) : undefined;
+  // `export const prerender = true` is a baking assertion (the api half bakes
+  // its GET body; a page combines it with render = 'ssg'/'isr'). Only a rule
+  // conflict reads it for pages, so an app without rules is unchanged.
+  const hasPrerender = /(?:^|\n)\s*export\s+(?:const|let|var)\s+prerender\s*=\s*true\b/.test(rawScript);
   const cacheMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+cache\s*=\s*(\d+)\s*;?/);
   const cacheSeconds = cacheMatch ? Number(cacheMatch[1]) : undefined;
   // Opt-in rate limit, per route: `export const limit = { window: 60, max: 20 }`.
@@ -2623,6 +2657,13 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       'E-EXPORT',
       `${filePath}: export const bundle must be 'inline', 'split' or 'sliced'`,
       { file: filePath, line: lineAt(rawScript, bundleMatch), hint: "'inline' (default) is the single-document mode; 'split' is mode B for large apps - route-level chunks, loaded on demand; 'sliced' inlines the runtime plus each route's own render chain and shares the rest via a nav chunk" },
+    );
+  }
+  if (renderMode && !['ssr', 'ssg', 'isr', 'stream', 'buffered', 'csp', 'zero-js'].includes(renderMode)) {
+    throw new RoseError(
+      'E-EXPORT',
+      `${filePath}: export const render must be 'ssr', 'ssg', 'isr', 'stream', 'buffered', 'csp' or 'zero-js' (got '${renderMode}')`,
+      { file: filePath, hint: "choose one rendering strategy: 'ssr' (live), 'ssg' (baked), 'isr' (baked + revalidated), 'stream', 'buffered', 'csp' (nonce, dynamic) or 'zero-js'" },
     );
   }
   const csrMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+csr\s*=\s*(true|false)\s*;?/);
@@ -3367,9 +3408,13 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   const cacheTagCode = cacheTagsExpr && !isMiddleware
     ? `$cacheTag(${callifyStateReads(cacheTagsExpr, callifyNames)});`
     : '';
+  // Rule cache tags are metadata, not a page expression: emit them as a render-time
+  // $cacheTag call so EVERY host sees them on the request's context bag (the same
+  // channel `export const tags` uses) without changing itself.
+  const ruleTagCode = ruleTagsExpr && !isMiddleware ? `$cacheTag(${JSON.stringify(ruleTagsExpr)});` : '';
   const ssr = isMiddleware
     ? `${RUNTIME_IMPORTS}\n${CACHE_RUNTIME_IMPORTS}\n${dataRuntimeImport(cleanScript, importStmts)}\n${importStmts}\n\n${ssrExports}\n${ssrGuard}\n\n${cleanScript}\n`
-    : generateSSR(cleanScript + bootCode, compiledTemplate, stateDeclsCode, ssrExports, compiledHead, props, hasNamedSlots, importStmts, isComponent, ssrGuard, actions.length > 0, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath, cacheTagCode);
+    : generateSSR(cleanScript + bootCode, compiledTemplate, stateDeclsCode, ssrExports, compiledHead, props, hasNamedSlots, importStmts, isComponent, ssrGuard, actions.length > 0, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath, cacheTagCode + ruleTagCode);
   const client = generateClient(cleanScript + bootCode, compiledTemplate, stateDeclsCode, eventBindings, exportStmts, compiledHead, props, hasNamedSlots, importStmts, isComponent, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath);
 
   return {
@@ -3385,6 +3430,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     sitemap: sitemapOff ? false : undefined,
     style: scopedStyle,
     hasParams,
+    hasPrerender,
     usesContext,
     usesStore,
     revalidate,
@@ -3403,6 +3449,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     clientReasons,
     jsWarnings,
     headers,
+    render: renderMode as RenderMode | undefined,
     cspNonce,
     usesrosetackAuth,
     props,
@@ -6836,8 +6883,15 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   // The first esbuild call of a process pays a service spawn (~20ms warm, ~90ms cold on
   // Windows/AV) and every later call is sub-millisecond.
   const esbuildWarm = esbuild.transform('export default 0', { loader: 'js' }).catch(() => {});
+  // Route-rule tag expressions are a compile input: fold the tags that can hit
+  // each file into its memo key so a config edit never reuses stale compiled code.
+  const ruleTagsForFile = (i: number): string[] => {
+    const info = infos[i];
+    const rules = (config.routeRules ?? []).filter((r) => ruleMatches(r, info.pattern) || ruleMatches(r, info.routePath));
+    return [...new Set(rules.flatMap((r) => r.cache?.tags ?? []))];
+  };
   const compiled = await Promise.all(
-    files.map((f, i) => compileComponentMemo(f, compilePublicDir, scopeKeys[i], infos[i].isApi, plugins, registry, mergedPaths[i], imageCtx))
+    files.map((f, i) => compileComponentMemo(f, compilePublicDir, scopeKeys[i], infos[i].isApi, plugins, registry, mergedPaths[i], imageCtx, ruleTagsForFile(i)))
   );
   await esbuildWarm;
   // The convention, stated where it is decided: the table carries exactly the
@@ -7207,6 +7261,107 @@ if (typeof window !== 'undefined') {
 
   const routeNoJs = (i: number): boolean => routeShipsNoJs(infos, compiled, i);
 
+  // Route rules: a page-level `export const render` wins; otherwise the first
+  // config rule matching that page's pattern or a concrete path it serves wins.
+  // Rule order is preserved (declaration order), with pattern/parameter
+  // specificity only as a tie-break inside the same declaration slot.
+  const RENDER_MODES = ['ssr', 'ssg', 'isr', 'stream', 'buffered', 'csp', 'zero-js'] as const;
+  const ruleRank = (pattern: string): number => {
+    const segs = pattern.split('/').filter(Boolean);
+    return segs.reduce((n, s) => n + (s.startsWith(':') || s.startsWith('*') ? 1 : 0), 0);
+  };
+  // Hoisted declarations: the compile pass below needs ruleMatches before this block runs.
+  function globToRegExp(pattern: string): RegExp {
+    const parts = pattern.replace(/\/+$/, '').split('/').filter(Boolean).map((seg) => {
+      if (seg === '**') return '(?:.*)';
+      if (seg.startsWith('**')) return '(?:.*)';
+      if (seg === '*' || seg.startsWith(':')) return '[^/]+';
+      return seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    });
+    return new RegExp('^/' + parts.join('/') + '/?$');
+  }
+  function ruleMatches(rule: RouteRule, str: string): boolean {
+    if (rule.pattern === str || rule.pattern.replace(/\/+$/, '') === str) return true;
+    if (/[*:]/.test(rule.pattern)) return globToRegExp(rule.pattern).test(str);
+    return false;
+  }
+  const ruleFor = (info: RouteInfo): RouteRule | null => {
+    const candidates = (config.routeRules ?? []).filter((r) => ruleMatches(r, info.pattern) || ruleMatches(r, info.routePath));
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0]!;
+    // One rule per declaration: pick the most specific match among those that
+    // share the earliest declaration index in the config array.
+    const firstIndex = (config.routeRules ?? []).findIndex((r) => candidates.includes(r));
+    const sameSlot = candidates.filter((r) => (config.routeRules ?? []).indexOf(r) === firstIndex);
+    return sameSlot.sort((a, b) => ruleRank(a.pattern) - ruleRank(b.pattern))[0] ?? null;
+  };
+  const validateRouteRule = (rule: RouteRule, source: string): void => {
+    if (!rule || typeof rule !== 'object' || typeof rule.pattern !== 'string' || !rule.pattern.startsWith('/')) {
+      throw new RoseError('E-CONFIG-ROUTE', `${source}: every routeRules entry needs a pattern starting with '/'`, { file: 'rosetack.config.js' });
+    }
+    if (rule.render !== undefined && !RENDER_MODES.includes(rule.render as never)) {
+      throw new RoseError('E-CONFIG-ROUTE', `${source}: route rule '${rule.pattern}' has invalid render '${String(rule.render)}' (expected ${RENDER_MODES.join(', ')})`, { file: 'rosetack.config.js' });
+    }
+    if (rule.headers !== undefined && (!rule.headers || typeof rule.headers !== 'object' || Object.values(rule.headers).some((v) => typeof v !== 'string'))) {
+      throw new RoseError('E-CONFIG-ROUTE', `${source}: route rule '${rule.pattern}' headers must be a flat string -> string map`, { file: 'rosetack.config.js' });
+    }
+    if (rule.cache !== undefined) {
+      const c = rule.cache as { maxAge?: unknown; tags?: unknown };
+      if (!c || typeof c !== 'object' || (c.maxAge !== undefined && (!Number.isInteger(c.maxAge) || (c.maxAge as number) < 0))
+        || (c.tags !== undefined && (!Array.isArray(c.tags) || c.tags.some((t) => typeof t !== 'string')))) {
+        throw new RoseError('E-CONFIG-ROUTE', `${source}: route rule '${rule.pattern}' cache needs { maxAge: integer >= 0, tags: string[] }`, { file: 'rosetack.config.js' });
+      }
+    }
+    if (rule.redirect !== undefined) {
+      const to = typeof rule.redirect === 'string' ? rule.redirect : rule.redirect?.to;
+      if (typeof to !== 'string' || !to) {
+        throw new RoseError('E-CONFIG-ROUTE', `${source}: route rule '${rule.pattern}' redirect needs a target string or { to, status }`, { file: 'rosetack.config.js' });
+      }
+      const status = typeof rule.redirect === 'object' ? rule.redirect.status : undefined;
+      if (status !== undefined && ![301, 302, 303, 307, 308].includes(status)) {
+        throw new RoseError('E-CONFIG-ROUTE', `${source}: route rule '${rule.pattern}' redirect status must be 301, 302, 303, 307 or 308`, { file: 'rosetack.config.js' });
+      }
+    }
+  };
+  for (let k = 0; k < (config.routeRules ?? []).length; k++) validateRouteRule(config.routeRules![k]!, `rosetack.config.js routeRules[${k}]`);
+  // A page-level `export const render` outranks a config rule for the MODE;
+  // the rule's headers/cache/redirect still apply to that page.
+  const ruleOf = (i: number): RouteRule | null => ruleFor(infos[i]);
+  const modeOf = (i: number): RenderMode | undefined => compiled[i].render ?? ruleOf(i)?.render;
+  const assertNoConflict = (i: number, mode: RenderMode | undefined): void => {
+    const info = infos[i];
+    const c = compiled[i];
+    if (!mode) return;
+    if (c.hasPrerender && mode !== 'ssg' && mode !== 'isr') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: export const prerender = true conflicts with render = '${mode}'`, { file: info.filePath, hint: "use render = 'ssg' or 'isr' for a baked route, or drop prerender" });
+    }
+    if (c.revalidate !== undefined && mode !== 'isr' && mode !== 'ssg') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: export const revalidate conflicts with render = '${mode}'`, { file: info.filePath, hint: "use render = 'isr' for a revalidated route, or drop revalidate" });
+    }
+    if (c.csr === false && mode !== 'zero-js') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: export const csr = false conflicts with render = '${mode}'`, { file: info.filePath, hint: "use render = 'zero-js' for a document without the client bundle, or drop csr = false" });
+    }
+    if (c.csr === true && mode === 'zero-js') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: export const csr = true conflicts with render = 'zero-js'`, { file: info.filePath, hint: 'drop csr = true, or choose another render mode' });
+    }
+    if (c.buffer && !['buffered', 'ssr', 'csp', 'zero-js'].includes(mode)) {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: export const buffer = true conflicts with render = '${mode}'`, { file: info.filePath, hint: "use render = 'buffered' for an explicitly buffered route, or drop buffer = true" });
+    }
+    if (c.controlSignal && mode === 'stream') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: redirect()/notFound() needs a real status, so it conflicts with render = 'stream'`, { file: info.filePath, hint: "use render = 'buffered' or 'ssr' for a route that throws a control-flow signal" });
+    }
+    if (c.cspNonce && mode !== 'csp') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: csp = { nonce: true } conflicts with render = '${mode}'`, { file: info.filePath, hint: "use render = 'csp' for a per-request nonce, or drop the nonce" });
+    }
+    if ((c.usesContext || c.buffer || c.controlSignal || c.cspNonce) && (mode === 'ssg' || mode === 'isr')) {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: render = '${mode}' cannot carry per-request state (getContext/$store/$query/$db, csp.nonce, buffer, redirect/notFound)`, { file: info.filePath, hint: 'a baked route must be deterministic at build time - use ssr/stream/buffered/csp instead' });
+    }
+    if (c.needsClient && mode === 'zero-js') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: render = 'zero-js' conflicts with client-only code (${(c.clientReasons ?? ['needs the client']).join(' + ')})`, { file: info.filePath, hint: 'remove the client-only code, or choose another render mode' });
+    }
+  };
+  pages.forEach(({ i }) => assertNoConflict(i, modeOf(i)));
+
   const serverImports = compiled
     .map((_, i) => {
       if (!reachable.has(i)) return '';
@@ -7401,15 +7556,23 @@ document.addEventListener('visibilitychange', function () {
           );
         }
       }
-      const csrFlag = routeNoJs(i) ? ', csr: false' : '';
+      const mode = modeOf(i);
+      const rule = ruleOf(i);
+      const noJs = mode === 'zero-js' ? true : mode ? false : routeNoJs(i);
+      const csrFlag = noJs ? ', csr: false' : '';
       const shellFlag = routeShellOff(infos, compiled, i) ? ', shell: false' : '';
-      const bufferFlag = compiled[i].buffer ? ', buffer: true' : '';
+      const bufferFlag = compiled[i].buffer || mode === 'buffered' ? ', buffer: true' : '';
       const signalFlag = compiled[i].controlSignal ? ', signal: true' : '';
       const guardFlag = compiled[i].guardName ? `, guard: beforeAction_${i}` : '';
+      const modeFlag = mode ? `, mode: '${mode}'` : '';
+      const ruleHeaders = rule?.headers ? `, ruleHeaders: ${JSON.stringify(rule.headers)}` : '';
+      const ruleCache = rule?.cache?.maxAge !== undefined ? `, ruleCache: ${rule.cache.maxAge}` : '';
+      const ruleTags = rule?.cache?.tags?.length ? `, ruleTags: ${JSON.stringify(rule.cache.tags)}` : '';
+      const ruleRedirect = rule?.redirect ? `, ruleRedirect: ${JSON.stringify(typeof rule.redirect === 'string' ? { to: rule.redirect, status: 308 } : { status: 308, ...rule.redirect })}` : '';
       // Sliced mode: the pattern's inline-bundle file. A zero-JS route ships no
       // script at all, so it has no slice (its document boots nothing).
-      const sliceFlag = sliced && !routeNoJs(i) ? `, slice: '${sliceKey(info.pattern)}'` : '';
-      return `{ pattern: '${info.pattern}', path: '${info.routePath}', render: ${compose(i)}, actions: ${actionMap ? `{ ${actionMap} }` : 'null'}${guardFlag}${csrFlag}${shellFlag}${bufferFlag}${signalFlag}${sliceFlag} }`;
+      const sliceFlag = sliced && !noJs ? `, slice: '${sliceKey(info.pattern)}'` : '';
+      return `{ pattern: '${info.pattern}', path: '${info.routePath}', render: ${compose(i)}, actions: ${actionMap ? `{ ${actionMap} }` : 'null'}${guardFlag}${csrFlag}${shellFlag}${bufferFlag}${signalFlag}${modeFlag}${ruleHeaders}${ruleCache}${ruleTags}${ruleRedirect}${sliceFlag} }`;
     })
     .join(',\n  ');
 
@@ -7532,7 +7695,17 @@ export const dynamicRoutes = [
 
 // Routes that the prerender function should skip (not bake into static files).
 export const prerenderSkipRoutes = [
-  ${pages.filter(({ i }) => compiled[i].usesContext || compiled[i].cspNonce || compiled[i].buffer || compiled[i].controlSignal).map(({ info }) => `'${info.routePath}'`).join(',\n  ')}
+  ${pages.filter(({ i }) => compiled[i].usesContext || compiled[i].cspNonce || compiled[i].buffer || compiled[i].controlSignal || ['ssr', 'stream', 'buffered', 'csp'].includes(modeOf(i) ?? '')).map(({ info }) => `'${info.routePath}'`).join(',\n  ')}
+];
+// Render-mode map and rule metadata (headers, tags, redirect) used by the hosts.
+export const routeModes = [
+  ${pages.filter(({ i }) => modeOf(i) !== undefined).map(({ info, i }) => `{ pattern: '${info.pattern}', mode: '${modeOf(i)}' }`).join(',\n  ')}
+];
+export const ruleMetadata = [
+  ${pages.filter(({ i }) => { const r = ruleOf(i); return !!r && (!!r.headers || !!r.cache || !!r.redirect); }).map(({ info, i }) => {
+    const r = ruleOf(i)!;
+    return `{ pattern: '${info.pattern}', headers: ${JSON.stringify(r.headers ?? {})}, tags: ${JSON.stringify(r.cache?.tags ?? [])}, redirect: ${JSON.stringify(r.redirect ?? null)} }`;
+  }).join(',\n  ')}
 ];
 
 // Which api routes opt into build-time baking (export const prerender = true): routePath -> boolean.
@@ -7544,7 +7717,7 @@ export const apiPrerender = {
 
 
 export const revalidate = [
-  ${pages.filter(({ i }) => compiled[i].revalidate !== undefined && !compiled[i].usesContext).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].revalidate} }`).join(',\n  ')}
+  ${pages.filter(({ i }) => (compiled[i].revalidate !== undefined || modeOf(i) === 'isr') && !compiled[i].usesContext).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].revalidate ?? (ruleOf(i)?.cache?.maxAge ?? 60)} }`).join(',\n  ')}
 ];
 
 // Per-request render memo (export const cache = N): a dynamic route's whole renderPage result is memoized for N seconds.
@@ -7554,7 +7727,7 @@ export const revalidate = [
 // another user's context, in the same slot. The revalidate list above
 // already refuses such a page; the memo did not, and now it does too.
 export const routeCaches = [
-  ${pages.filter(({ i }) => compiled[i].cache !== undefined && !compiled[i].usesContext).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].cache} }`).join(',\n  ')}
+  ${pages.filter(({ i }) => (compiled[i].cache !== undefined || modeOf(i) === 'ssr' || modeOf(i) === 'isr') && !compiled[i].usesContext).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].cache ?? (ruleOf(i)?.cache?.maxAge ?? 60)}, tags: ${JSON.stringify(ruleOf(i)?.cache?.tags ?? [])} }`).join(',\n  ')}
 ];
 
 // Opt-in rate limits (export const limit = { window, max }): enforced before a
@@ -7894,7 +8067,7 @@ export const middleware = __appMiddleware ?? (() => null);
 
 // Routes whose DOCUMENTS ship without the client bundle ( decided by the compiler since #29): HTML + CSS only - no runtime, no state script.
 export const noJsRoutes = [
-  ${pages.filter(({ i }) => routeNoJs(i)).map(({ info }) => `'${info.pattern}'`).join(',\n  ')}
+  ${pages.filter(({ i }) => modeOf(i) === 'zero-js' || (modeOf(i) === undefined && routeNoJs(i))).map(({ info }) => `'${info.pattern}'`).join(',\n  ')}
 ];
 
 export function isNoJs(pathname) {
@@ -7906,9 +8079,24 @@ export function isBuffered(pathname) {
   return routeClass(pathname).buffered;
 }
 
+export function renderModeFor(pathname) {
+  return routeClass(pathname).mode;
+}
+export function redirectFor(pathname) {
+  return routeClass(pathname).redirect;
+}
+export function cacheTagsFor(pathname) {
+  return routeClass(pathname).cache?.tags ?? [];
+}
+
 
 export const routeHeaders = [
-  ${pages.filter(({ i }) => compiled[i].headers).map(({ info, i }) => `{ pattern: '${info.pattern}', headers: ${JSON.stringify(compiled[i].headers)} }`).join(',\n  ')}
+  ${pages.filter(({ i }) => compiled[i].headers || ruleOf(i)?.headers || modeOf(i) === 'ssr' || modeOf(i) === 'isr' || modeOf(i) === 'stream').map(({ info, i }) => {
+    const cache = ruleOf(i)?.cache?.maxAge;
+    const extra: Record<string, string> = {};
+    if (cache !== undefined && modeOf(i) !== 'ssg' && modeOf(i) !== 'isr') extra['cache-control'] = `public, max-age=${cache}`;
+    return `{ pattern: '${info.pattern}', headers: ${JSON.stringify({ ...(ruleOf(i)?.headers ?? {}), ...(compiled[i].headers ?? {}), ...extra })} }`;
+  }).join(',\n  ')}
 ];
 
 export function headersFor(pathname) {
@@ -8076,8 +8264,18 @@ function routeClass(pathname) {
   let c = __routeClass.get(pathname);
   if (c) return c;
   let route = null;
-  let stream = false;
-  let buffered = false;
+  let ruleMode = null;
+  for (const r of routeModes) if (matchRoute(r.pattern, pathname)) { ruleMode = r.mode; break; }
+  let ruleTags = [];
+  let ruleRedirect = null;
+  for (const r of ruleMetadata) if (matchRoute(r.pattern, pathname)) {
+    ruleTags = r.tags ?? [];
+    ruleRedirect = r.redirect ?? null;
+    break;
+  }
+  let stream = ruleMode === 'stream';
+  if (ruleMode && ruleMode !== 'stream') stream = false;
+  let buffered = ruleMode === 'buffered';
   let shell = false;
   let lang = defaultLocale;
   let dir = localeDir(defaultLocale);
@@ -8086,11 +8284,11 @@ function routeClass(pathname) {
     if (!matchRoute(r.pattern, pathname)) continue;
     if (route === null) route = r;
     if (r.shell === false) shell = true;
-    if (r.buffer || r.signal) buffered = true;
+    if (r.buffer || r.signal || (!ruleMode && r.mode === 'buffered')) buffered = true;
     const langIdx = r.pattern.split('/').indexOf(':lang');
-    if (langIdx < 0) {
+    if (!ruleMode && langIdx < 0) {
       stream = true;
-    } else if (isLocale(pathname.split('/')[langIdx])) {
+    } else if (!ruleMode && isLocale(pathname.split('/')[langIdx])) {
       stream = true;
       // docAttrs answers from the FIRST matching route alone: its locale, or
       if (first) {
@@ -8109,7 +8307,9 @@ function routeClass(pathname) {
   for (const r of routeHeaders) if (matchRoute(r.pattern, pathname)) { headers = r.headers; break; }
   let cache = null;
   for (const r of routeCaches) if (matchRoute(r.pattern, pathname)) { cache = r; break; }
-  c = { route, stream, buffered, shell, noJs, nonce, headers, cache, lang, dir, slice: route ? (route.slice ?? null) : null };
+  if (cache && ruleTags.length) cache = { ...cache, tags: ruleTags };
+  if (ruleMode === 'csp') nonce = true;
+  c = { route, mode: ruleMode, redirect: ruleRedirect, stream, buffered, shell, noJs, nonce, headers, cache, lang, dir, slice: route ? (route.slice ?? null) : null };
   if (__routeClass.size >= 2000) {
     const oldest = __routeClass.keys().next().value;
     if (oldest !== undefined) __routeClass.delete(oldest);

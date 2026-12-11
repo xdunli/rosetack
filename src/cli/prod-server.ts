@@ -363,6 +363,12 @@ function relTarget(u: string): string {
 
 // The hot cache is a SHARED store, so its key must name the representation exactly: same
 // path, same cookie, same negotiated language.
+function ruleTags(pathname: string): string[] {
+  const fn = (mod as any)?.cacheTagsFor;
+  if (typeof fn !== 'function') return [];
+  try { return fn(pathname) ?? []; } catch { return []; }
+}
+
 function hotKey(pathname: string, cookieHeader: string, dims: string[]): string {
   return pathname + '|' + fnv1a32(cookieHeader + '\u0000' + dims.join('\u0000'));
 }
@@ -442,8 +448,8 @@ async function refetchHot(pathname: string, cookieHeader: string, dims: string[]
     status: response.status,
   });
   // The render's own declarations, on the same bag the tags were collected in.
-  const tags = tagsOfStore(store);
-  if (tags.length) cacheIndex.record(pathname, tags, epoch);
+  const tags = [...tagsOfStore(store), ...ruleTags(pathname.split('?')[0]!)];
+  if (tags.length) cacheIndex.record(pathname, [...new Set(tags)], epoch);
 }
 
 // In-flight warm dedup: a cookieless GET storm against an empty cache used to replay the
@@ -535,7 +541,8 @@ function fillHot(pathname: string, cookieHeader: string, dims: string[], names: 
   if (!cookieHeader && cookies.length) return;
   hotCacheEvict();
   hotCache.set(hotKey(pathname, cookieHeader, dims), { ...memo, headers: head, etag, fetchedAt: Date.now(), status: response.status });
-  if (tags.length) cacheIndex.record(pathname, tags, epoch);
+  const allTags = [...tags, ...ruleTags(pathname.split('?')[0]!)];
+  if (allTags.length) cacheIndex.record(pathname, [...new Set(allTags)], epoch);
 }
 
 const fileCache = new Map<string, { filePath: string; raw: Buffer; br?: Buffer; gzip?: Buffer; compressed: boolean; etag: string; mtimeMs: number; size: number; ino: number; checkedAt: number }>();
@@ -856,6 +863,17 @@ const server = createHttpServer(async (req, res) => {
   try {
     await ready;
     if (handleRevalidate(req, res)) return;
+    const target = (req.url || '/').split('?')[0]!;
+    const ruleRedirect = (mod as any)?.redirectFor?.(target);
+    if (ruleRedirect && req.method !== 'POST') {
+      const location = String(ruleRedirect.to ?? '');
+      res.statusCode = Number(ruleRedirect.status) || 308;
+      res.setHeader('location', location);
+      res.setHeader('content-type', 'text/html; charset=utf-8');
+      res.end(`<!DOCTYPE html><title>Redirecting</title><p>Redirecting to <a href="${location}">${location}</a>.</p>`);
+      writeAccessLine(req, res, 0);
+      return;
+    }
     // An app-declared limit is spent before the action or api handler runs.
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       const overLimit = checkLimit(mod?.routeLimits, mod?.matchRoute, (req.url || '/').split('?')[0]!, clientIp(req.headers, (req.socket as any)?.remoteAddress));

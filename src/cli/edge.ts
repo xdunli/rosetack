@@ -48,6 +48,10 @@ type ServerModule = {
   cspNonce(pathname: string): boolean;
   /** P0-1: the query of the request being rendered, for $query() */
   setQuery(query: Record<string, string>): void;
+  /** route rules: resolved mode, redirect and cache tags for a pathname */
+  renderModeFor?(pathname: string): string | null;
+  redirectFor?(pathname: string): { to: string; status?: number } | null;
+  cacheTagsFor?(pathname: string): string[];
 };
 
 
@@ -252,6 +256,19 @@ export async function createEdgeHandler(
     if (mod.middleware) {
       const mw = await mod.runMiddleware(request);
       if (mw) return hookCtx ? mod.runResponseHooks(hookCtx, mw) : mw;
+    }
+    // Route-rule redirects take priority over rendering. Existing middleware and
+    // render-time redirect() short-circuits above still win (they were declared
+    // by the app); a rule is a config-level default applied before the render.
+    const ruleRedirect = mod.redirectFor?.(pathname);
+    if (ruleRedirect && request.method === 'GET') {
+      return new Response(null, {
+        status: ruleRedirect.status ?? 308,
+        headers: {
+          location: new URL(ruleRedirect.to, request.url).pathname + (new URL(ruleRedirect.to, request.url).search || ''),
+          'cache-control': 'no-store',
+        },
+      });
     }
     // BL: the middleware gate - the door a client-side navigation knocks on, because it
     // renders in the browser where no middleware can run.

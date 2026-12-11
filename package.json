@@ -43,6 +43,7 @@
     "test:pwa": "tsx tests/test-pwa.ts",
     "test:devtools": "tsx tests/test-devtools.ts",
     "test:revalidate": "tsx tests/test-revalidate.ts",
+    "test:route-rules": "tsx tests/test-route-rules.ts",
     "test:images": "tsx tests/test-images.ts",
     "test:data": "tsx tests/test-data.ts && tsc -p tsconfig.data-types.json",
     "roseui": "tsx src/cli/index.ts ui",
