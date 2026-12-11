@@ -963,6 +963,7 @@ Common commands:
 | `npm run roseui` | Generate RoseUI scenes and shells |
 | `npm run benchmark` | Run size and throughput benchmarks |
 | `npm run test:all` | Run all test suites |
+| `rosetack fmt` | Conservatively format `.rose` files ([docs](docs/fmt.md)) |
 
 ## Repository layout
 

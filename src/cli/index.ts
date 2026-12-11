@@ -3513,6 +3513,7 @@ else if (cmd === 'preview') void preview().catch(reportFailure);
 else if (cmd === 'serve') void serve().catch(reportFailure);
 else if (cmd === 'new') void scaffold().catch(reportFailure);
 else if (cmd === 'check') void check().catch(reportFailure);
+else if (cmd === 'fmt') void import('./fmt.js').then((m) => m.fmtCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'export') void exportCmd().catch(reportFailure);
 else if (cmd === 'assets') void assetsCmd().catch(reportFailure);
 else if (cmd === 'version') void versionCmd().catch(reportFailure);
