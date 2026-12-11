@@ -36,9 +36,14 @@ export function parseAcceptEncoding(header: string): Map<string, number> {
 /**
  * Choose the best encoding this server can produce, honouring q-values and
  * the wildcard. `size` participates in the threshold: pass Infinity to
- * negotiate without one.
+ * negotiate without one. `supported` is what the caller can actually encode;
+ * an encoding outside it never wins just because the client ranked it first.
  */
-export function pickContentEncoding(acceptEncoding: string, size = Number.POSITIVE_INFINITY): ContentEncoding | null {
+export function pickContentEncoding(
+  acceptEncoding: string,
+  size = Number.POSITIVE_INFINITY,
+  supported: readonly ContentEncoding[] = PREFERENCE,
+): ContentEncoding | null {
   if (size < COMPRESSION_MIN_BYTES) return null;
   const parsed = parseAcceptEncoding(acceptEncoding);
   if (parsed.size === 0) return null;
@@ -49,7 +54,7 @@ export function pickContentEncoding(acceptEncoding: string, size = Number.POSITI
   };
   let best: ContentEncoding | null = null;
   let bestQ = 0;
-  for (const enc of PREFERENCE) {
+  for (const enc of supported) {
     const q = quality(enc);
     if (q > bestQ) { best = enc; bestQ = q; }
   }

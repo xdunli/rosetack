@@ -3661,6 +3661,9 @@ export function $sse(run: (sse: SSEWriter) => void | Promise<void>, init: SSEIni
     closeHandlers.clear();
     pullWait?.();
     pullWait = null;
+    // The closing paths all end here: settle() is the one place that closes the
+    // controller, so a heartbeat or an abort cannot leave the stream dangling.
+    try { controller?.close(); } catch { /* already closed or cancelled */ }
   };
   const enqueue = (text: string): boolean => {
     if (closed) return false;
@@ -3693,9 +3696,7 @@ export function $sse(run: (sse: SSEWriter) => void | Promise<void>, init: SSEIni
       return enqueue(lines + '\n');
     },
     close() {
-      if (closed) return;
       settle();
-      try { controller?.close(); } catch { /* already closed */ }
     },
     onClose(fn) {
       if (closed) { fn(); return () => {}; }
@@ -3715,7 +3716,10 @@ export function $sse(run: (sse: SSEWriter) => void | Promise<void>, init: SSEIni
       const every = init.heartbeat ?? 15_000;
       if (every > 0) {
         heartbeat = setInterval(() => {
-          if (!writer.comment('hb')) settle();
+          // false means "no buffer room", not "the connection is gone": the
+          // stream is dead only when enqueue throws (handled inside) or the
+          // client cancels. Settling here killed every $sse after one heartbeat.
+          writer.comment('hb');
         }, every);
         (heartbeat as unknown as { unref?: () => void }).unref?.();
       }

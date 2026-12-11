@@ -180,6 +180,16 @@ const gotText = async (url: string, init?: RequestInit) => {
   const stale = await gotText(base + '/client.js', { headers: { range: 'bytes=0-99', 'if-range': 'W/"stale-tag"' } });
   assert(stale.status === 200, `if-range with a stale validator answers whole (got ${stale.status})`);
   assert(ranged.headers.get('content-encoding') === null, `a ranged answer is identity (got ${ranged.headers.get('content-encoding')})`);
+  // A compressed 200 is the encoded representation: it must not advertise
+  // byte offsets, and a 206 must never carry an encoding.
+  const compressedFull = await gotText(base + '/client.js', { headers: { 'accept-encoding': 'gzip' } });
+  assert(compressedFull.headers.get('content-encoding') === 'gzip', `a compressible asset is gzip when asked (got ${compressedFull.headers.get('content-encoding')})`);
+  assert(compressedFull.headers.get('accept-ranges') === null, 'a compressed 200 does not advertise byte ranges');
+  const compressedRange = await gotText(base + '/client.js', { headers: { range: 'bytes=0-99', 'accept-encoding': 'gzip' } });
+  assert(compressedRange.status === 206, `a range still answers 206 when gzip is accepted (got ${compressedRange.status})`);
+  assert(compressedRange.headers.get('content-encoding') === null, 'a 206 never carries a content-encoding');
+  const deflateFirst = await gotText(base + '/client.js', { headers: { 'accept-encoding': 'deflate, gzip;q=0.5' } });
+  assert(deflateFirst.headers.get('content-encoding') === 'gzip', `deflate ranked first does not disable compression (got ${deflateFirst.headers.get('content-encoding')})`);
   // A video is the media case the range exists for: mp4 must be served at all,
   // with the same 206/416 contract as a text asset.
   const clip = Buffer.alloc(4096, 7);
@@ -316,6 +326,9 @@ const gotText = async (url: string, init?: RequestInit) => {
   assert(open.kind === 'ranges' && open.ranges[0]!.start === 500 && open.ranges[0]!.end === 999, 'an open-ended range runs to the end');
   const multi = parseByteRanges('bytes=0-1,4-5', 1000);
   assert(multi.kind === 'ranges' && multi.ranges.length === 2, 'a multi-range request parses every spec');
+  const mixed = parseByteRanges('bytes=0-1,9999-', 1000);
+  assert(mixed.kind === 'ranges' && mixed.ranges.length === 1 && mixed.ranges[0]!.end === 1, 'a mixed range request keeps the satisfiable spec');
+  assert(parseByteRanges('bytes=9999-10000,2000-', 1000).kind === 'invalid', 'a request whose every range is past the end is 416');
   assert(parseByteRanges('bytes=1000-', 1000).kind === 'invalid', 'a range past the end is invalid (416)');
   assert(parseByteRanges('bytes=abc', 1000).kind === 'none', 'a malformed unit falls back to the whole body');
   assert(parseByteRanges('bytes=0-1', 0).kind === 'invalid', 'a range against an empty body is invalid');
@@ -334,6 +347,8 @@ const gotText = async (url: string, init?: RequestInit) => {
   assert(pickContentEncoding('br', 100) === null, 'a tiny body stays identity');
   assert(pickContentEncoding('*', 4096) === 'br', 'the wildcard enables the preferred encoding');
   assert(pickContentEncoding('gzip;q=0', 4096) === null, 'q=0 refuses the only named encoding');
+  assert(pickContentEncoding('deflate, gzip;q=0.5', 4096, ['br', 'gzip']) === 'gzip', 'a server without deflate falls through to gzip');
+  assert(pickContentEncoding('deflate', 4096, ['br', 'gzip']) === null, 'deflate alone is identity, not a silent downgrade');
   assert(isCompressibleContentType('text/html; charset=utf-8') && isCompressibleContentType('application/json'), 'text and JSON are compressible');
   assert(!isCompressibleContentType('image/png'), 'an already-compressed image type is not');
   const h = (init: Record<string, string>) => new Headers(init);
@@ -354,6 +369,14 @@ const gotText = async (url: string, init?: RequestInit) => {
     assert(resolved.timeouts.requestTimeout === 1234, 'the environment overrides a project timeout');
     assert(resolved.timeouts.writeTimeout === 0, 'an explicit 0 disables a timeout');
     assert(resolved.timeouts.headersTimeout === 30_000, 'an unset timeout keeps its safe default');
+    assert(resolveServerOptions({ timeouts: { requestTimeout: 99 } }, { timeouts: { requestTimeout: 5000 } }).timeouts.requestTimeout === 99, 'an explicit option wins over the environment');
+    process.env.ROSETACK_REQUEST_TIMEOUT = '';
+    assert(resolveServerOptions({}, { timeouts: { requestTimeout: 5000 } }).timeouts.requestTimeout === 5000, 'an empty environment value does not shadow the project timeout');
+    process.env.ROSETACK_REQUEST_TIMEOUT = 'not-a-number';
+    assert(resolveServerOptions({}, { timeouts: { requestTimeout: 5000 } }).timeouts.requestTimeout === 5000, 'an invalid environment value does not shadow the project timeout');
+    process.env.ROSETACK_REQUEST_TIMEOUT = '-5';
+    assert(resolveServerOptions({}, { timeouts: { requestTimeout: 5000 } }).timeouts.requestTimeout === 5000, 'a negative environment value is ignored');
+    process.env.ROSETACK_REQUEST_TIMEOUT = '1234';
     process.env.ROSETACK_KEEP_ALIVE_TIMEOUT = '100';
     const clamped = resolveServerOptions({}, {}).timeouts;
     const fake: any = { requestTimeout: 0, headersTimeout: 0, keepAliveTimeout: 0, timeout: 0, connectionsCheckingInterval: 30_000 };
@@ -395,6 +418,11 @@ const gotText = async (url: string, init?: RequestInit) => {
   assert(actual.headers.get('access-control-expose-headers') === 'x-total', 'exposed headers are declared');
   assert((actual.headers.get('vary') || '').toLowerCase().includes('origin'), 'Origin joins Vary');
   assert(await actual.text() === 'body', 'the middleware preserves the response body');
+  const corsCookie = await cors.onResponse!(
+    { request: new Request('https://api.example/x', { headers: { origin: 'https://app.example' } }), state: {} },
+    new Response('body', { status: 200, headers: { 'content-type': 'text/plain', 'set-cookie': 'session=abc; Path=/' } }),
+  ) as Response;
+  assert((corsCookie.headers.getSetCookie?.() ?? []).some((c) => c.startsWith('session=abc')), 'CORS keeps the response set-cookie');
   let refused = false;
   try { corsMiddleware({ origin: '*', credentials: true }); } catch { refused = true; }
   assert(refused, 'credentials with a wildcard origin is a configuration error');
@@ -412,6 +440,10 @@ const gotText = async (url: string, init?: RequestInit) => {
   assert(typeof getCtx.state.__rosetackCsrfToken === 'string', 'a safe request mints a token for the page');
   const issued = await csrf.onResponse!(getCtx, new Response('ok')) as Response;
   assert((issued.headers.getSetCookie?.()[0] || '').includes('csrf='), 'the minted token rides the response cookie');
+  const issuedWithSession = await csrf.onResponse!(getCtx, new Response('ok', { headers: { 'set-cookie': 'session=xyz; Path=/' } })) as Response;
+  const issuedCookies = issuedWithSession.headers.getSetCookie?.() ?? [];
+  assert(issuedCookies.some((c) => c.startsWith('session=xyz')), 'CSRF keeps an existing session cookie');
+  assert(issuedCookies.some((c) => c.startsWith('csrf=')), 'CSRF appends its token next to the session cookie');
   const blocked = await csrf.onRequest!({ request: new Request('http://localhost/', { method: 'POST' }), state: {} }) as Response;
   assert(blocked.status === 403, 'an unsafe request with no token is refused');
   const goodToken = await csrfToken(secret, 'session-a');
@@ -476,6 +508,32 @@ const gotText = async (url: string, init?: RequestInit) => {
   await reader.cancel();
   await new Promise((r) => setTimeout(r, 30));
   assert(writer.closed === true && writer.signal.aborted === true, 'a client disconnect closes the writer and aborts its signal');
+
+  // A heartbeat with no buffer room is backpressure, not a disconnect: the
+  // stream must stay open and a later send must still reach the reader.
+  let busy: any;
+  const backpressured = $sse(async (sse) => {
+    busy = sse;
+    await new Promise<void>((resolve) => sse.onClose(resolve));
+  }, { heartbeat: 5 });
+  const busyReader = backpressured.body!.getReader();
+  // Nothing reads for a while, so the queue fills and every comment() returns false.
+  await new Promise((r) => setTimeout(r, 40));
+  assert(busy.closed === false, 'a heartbeat with no buffer room keeps the stream open');
+  busy.send('after-heartbeat');
+  const decoder = new TextDecoder();
+  let seen = '';
+  const deadline = Date.now() + 1000;
+  while (!seen.includes('after-heartbeat') && Date.now() < deadline) {
+    const chunk = await busyReader.read();
+    if (chunk.done) break;
+    seen += decoder.decode(chunk.value);
+  }
+  assert(seen.includes(': hb'), 'the queued heartbeats are still readable');
+  assert(seen.includes('after-heartbeat'), 'a send after a no-room heartbeat still reaches the reader');
+  await busyReader.cancel();
+  await new Promise((r) => setTimeout(r, 30));
+  assert(busy.closed === true, 'a cancelled stream still closes the writer');
 }
 
 // ------------------------------------------------------------------ Drain semantics
@@ -524,6 +582,35 @@ const gotText = async (url: string, init?: RequestInit) => {
   bigReq.write('abcdef');
   await new Promise((r) => setTimeout(r, 10));
   assert(bigRes.statusCode === 413 && !bigDone, 'a body over the budget is refused with 413 before it buffers');
+
+  // The budget is cumulative across chunks: 1.5 MB crosses 1 MB only after
+  // sixteen 64 KB chunks, never on the first one.
+  const budgetReq = new PassThrough();
+  const budgetRes: any = {
+    headersSent: false, writableEnded: false, destroyed: false, statusCode: 0,
+    setHeader() {}, end(message: string) { this.writableEnded = true; this.message = message; },
+  };
+  let budgetDone = false;
+  readBodyBounded(budgetReq, budgetRes, 5000, 1024 * 1024, () => { budgetDone = true; });
+  const chunk = Buffer.alloc(64 * 1024);
+  let accepted = 0;
+  for (let i = 0; i < 24 && budgetRes.statusCode !== 413; i++) {
+    budgetReq.write(chunk);
+    accepted++;
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  assert(budgetRes.statusCode === 413 && !budgetDone, 'a 1.5 MB body is refused with 413');
+  assert(accepted > 1 && accepted === 17, `the refusal lands at the 1 MB budget, not the first chunk (${accepted} chunks)`);
+
+  const destroyReq = new PassThrough();
+  const destroyRes: any = {
+    headersSent: false, writableEnded: false, destroyed: false, statusCode: 0,
+    setHeader() {}, end(message: string) { this.writableEnded = true; this.message = message; },
+  };
+  readBodyBounded(destroyReq, destroyRes, 1000, 3, () => {}, { destroyOnLimit: true });
+  destroyReq.write('abcdef');
+  await new Promise((r) => setTimeout(r, 10));
+  assert(destroyRes.statusCode === 413 && destroyReq.destroyed, 'destroyOnLimit tears the oversized request down');
 
   const slowReq = new PassThrough();
   const slowRes: any = {

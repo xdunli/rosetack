@@ -44,6 +44,9 @@ function cloneWithHeaders(res: Response, patch: Record<string, string>, vary: st
   if (cookies.length) headers.delete('set-cookie');
   for (const [k, v] of Object.entries(patch)) headers.set(k, v);
   for (const name of vary) appendVary(headers, name);
+  // The delete above only removed the merged value; each cookie goes back
+  // before the caller's own cookies, or CORS/CSRF would drop the session.
+  for (const c of cookies) headers.append('set-cookie', c);
   for (const [k, values] of Object.entries(append)) for (const v of values) headers.append(k, v);
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }

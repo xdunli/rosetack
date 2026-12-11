@@ -16,7 +16,7 @@ import { hotVaryValues } from './hot-vary.js';
 import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
 import { drainServer, onShutdown, runShutdownHooks } from './shutdown.ts';
-import { applyServerTimeouts, createHttpServer, resolveServerOptions, trackResponseWrites } from './server-options.js';
+import { applyServerTimeouts, createHttpServer, readBodyBounded, resolveServerOptions, trackResponseWrites } from './server-options.js';
 import { pickContentEncoding, shouldCompressResponse } from './compression.js';
 import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
@@ -212,8 +212,10 @@ function invalidateHot(): void {
 const gzipFallback: zlib.ZlibOptions = { level: 6 };
 
 function pickEncoding(raw: Buffer, accept: string): 'br' | 'gzip' | null {
-  const enc = pickContentEncoding(accept, raw.length);
-  return enc === 'deflate' ? null : enc;
+  // This server writes brotli and gzip only: a client that ranks deflate
+  // first must fall through to what it also accepts, not to identity.
+  const enc = pickContentEncoding(accept, raw.length, ['br', 'gzip']);
+  return enc === 'br' || enc === 'gzip' ? enc : null;
 }
 
 // Vary is a list header, and two independent parties write it: the server negotiates the
@@ -534,6 +536,8 @@ const envTls = process.env.ROSETACK_TLS_CERT && process.env.ROSETACK_TLS_KEY
 const serverOptions = resolveServerOptions({ https: envTls });
 const timeouts = serverOptions.timeouts;
 const REVALIDATE_TOKEN = process.env.rosetack_REVALIDATE_TOKEN || '';
+/** The same 1 MB byte budget the dev server and `serve` apply to bodies. */
+const MAX_BODY = Number(process.env.rosetack_MAX_BODY) || 1024 * 1024;
 let revalidateMod: any = null;
 
 function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): boolean {
@@ -543,21 +547,8 @@ function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): 
     res.statusCode = 403; res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ error: 'invalid token' })); return true;
   }
-  let body = '';
-  let refused = false;
-  req.on('data', (c) => {
-    if (refused) return;
-    body += c;
-    if (body.length > 1e6) {
-      refused = true;
-      res.statusCode = 413;
-      res.end('Payload too large');
-      req.destroy();
-      return;
-    }
-  });
-  req.on('end', () => {
-    if (refused) return;
+  readBodyBounded(req, res, timeouts.readBodyTimeout, MAX_BODY, (raw) => {
+    const body = raw.toString('utf-8');
     try {
       if (!revalidateMod) revalidateMod = mod;
       const payload = JSON.parse(body || '{}');
@@ -575,7 +566,7 @@ function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): 
     } catch (e: any) {
       res.statusCode = 400; res.end(JSON.stringify({ error: String(e).slice(0, 120) }));
     }
-  });
+  }, { destroyOnLimit: true });
   return true;
 }
 
@@ -744,21 +735,23 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   // scrub, and Safari may refuse to play a file it cannot range at all. Only
   // the identity representation is ranged - a compressed variant has its own
   // length, and a client that asked for gzip did not ask for offsets.
-  res.setHeader('Accept-Ranges', 'bytes');
   if (req.headers.range && ifRangeAllows(req.headers['if-range'], entry.etag, entry.mtimeMs)) {
-    let single: { start: number; end: number } | undefined;
     const parsed = parseByteRanges(String(req.headers.range), entry.raw.length);
     if (parsed.kind === 'invalid') {
       res.statusCode = 416;
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Range', `bytes */${entry.raw.length}`);
       res.setHeader('Content-Length', '0');
       res.end();
       writeAccessLine(req, res, 0);
       return true;
     }
-    if (parsed.kind === 'ranges' && parsed.ranges.length === 1) single = parsed.ranges[0]!;
-    if (single) {
+    if (parsed.kind === 'ranges' && parsed.ranges.length === 1) {
+      const single = parsed.ranges[0]!;
       res.statusCode = 206;
+      // A 206 is the identity slice: an encoding set earlier must not leak in.
+      res.removeHeader('Content-Encoding');
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Range', `bytes ${single.start}-${single.end}/${entry.raw.length}`);
       res.setHeader('Content-Length', String(single.end - single.start + 1));
       const slice = entry.raw.subarray(single.start, single.end + 1);
@@ -767,16 +760,18 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
       return true;
     }
   }
-  res.setHeader('Accept-Ranges', 'bytes');
   const accept = String(req.headers['accept-encoding'] || '');
   const enc = entry.compressed ? pickEncoding(entry.raw, accept) : null;
   if (enc) {
+    // The encoded representation has other offsets: advertising bytes on it
+    // would promise ranges this response cannot answer.
     res.setHeader('Content-Encoding', enc);
     const body = encodedBody(entry, enc);
     res.setHeader('Content-Length', String(body.length));
     res.end(body);
     writeAccessLine(req, res, body.length);
   } else {
+    res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Length', String(entry.raw.length));
     res.end(entry.raw);
     writeAccessLine(req, res, entry.raw.length);

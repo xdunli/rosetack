@@ -18,6 +18,12 @@ import { request } from 'node:http';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { cleanupTmp, rmTree } from './cleanup.mjs';
+import * as dns from 'node:dns';
+
+// The dev/preview/serve servers bind loopback IPv4. On Windows `localhost`
+// resolves to ::1 first, and a connect to an unbound ::1 can hang instead of
+// refusing, which stalls every fetch below. Prefer the address actually bound.
+dns.setDefaultResultOrder('ipv4first');
 
 const REPO = process.cwd();
 const TSX = [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'src/cli/index.ts')];
@@ -36,14 +42,34 @@ function assert(cond, msg) {
  *  The streams decode as utf8 across chunk boundaries: a pipe chunk can end
  *  mid-character (the OS pipe buffer splits a multi-byte glyph), and appending
  *  raw Buffers decodes each chunk alone, so the halves become U+FFFD. */
-function run(args, cwd, env) {
+function run(args, cwd, env, timeoutMs = 15 * 60_000) {
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [...TSX, ...args], { cwd, env: env ? { ...process.env, ...env } : undefined });
     let out = '';
     let err = '';
+    let settled = false;
+    let timer;
+    const finish = (code, why) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // Keep whatever the pipes already delivered: it is the only diagnosis a
+      // crash leaves behind.
+      if (why) err += `\n[test-cli] ${why}`;
+      resolve({ code, out, err });
+    };
     p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
     p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
-    p.on('close', (code) => resolve({ code, out, err }));
+    p.on('close', (code) => finish(code));
+    // A grandchild that inherited the stdio handles keeps 'close' from ever
+    // firing after the child itself died. 'exit' is the truth of the child, so
+    // resolve one second later (enough for the pipes to drain) instead of
+    // hanging the suite on a process that no longer exists.
+    p.on('exit', (code, signal) => setTimeout(() => finish(code ?? (signal ? 1 : 0), `exited (code ${code}, signal ${signal}) without close`), 1000));
+    timer = setTimeout(() => {
+      try { p.kill('SIGKILL'); } catch { /* already gone */ }
+      finish(124, `timed out after ${timeoutMs} ms`);
+    }, timeoutMs);
   });
 }
 
@@ -1098,7 +1124,9 @@ assert(text(vetoed.html).includes('A name is needed.'), 'the failure is visible 
 const { createServer } = await import('node:net');
 const occupied = await takePort(0);
 const squatter = createServer(() => {});
-await new Promise((r) => squatter.listen(occupied, r));
+// Bind the same loopback address the server uses: on Windows a socket on :: does
+// not stop a second bind of 127.0.0.1 on the same port, and the hop would not happen.
+await new Promise((r) => squatter.listen(occupied, '127.0.0.1', r));
 const hopDir = path.join(tmp, 'hop');
 fs.cpSync(path.join(REPO, 'example'), hopDir, { recursive: true });
 try {
@@ -1114,11 +1142,13 @@ try {
     // machine can own the next port too …
     let answered = null;
     for (let i = 0; i < 120; i++) {
-      const m = hopOut.match(/preview at http:\/\/localhost:(\d+)/) ?? hopOut.match(/http:\/\/localhost:(\d+)/);
+      const m = hopOut.match(/preview at http:\/\/(localhost|127\.0\.0\.1):(\d+)/) ?? hopOut.match(/http:\/\/(localhost|127\.0\.0\.1):(\d+)/);
       if (m) {
-        const bound = Number(m[1]);
+        const bound = Number(m[2]);
+        // Fetch the host the banner names: the dev server binds loopback only, and on
+        // Windows `localhost` resolves to ::1 first, where a connect can hang.
         try {
-          if ((await fetch(`http://localhost:${bound}/`)).status === 200) { answered = bound; break; }
+          if ((await fetch(`http://${m[1]}:${bound}/`)).status === 200) { answered = bound; break; }
         } catch {  }
       }
       await new Promise((r) => setTimeout(r, 150));
@@ -1141,9 +1171,12 @@ try {
   const strictDir = path.join(tmp, 'strict-port');
   fs.cpSync(path.join(REPO, 'example'), strictDir, { recursive: true });
   const squatter2 = createServer(() => {});
-  await new Promise((r) => squatter2.listen(occupied, r));
+  // Same loopback address as the server: on Windows a :: socket does not stop a
+  // second bind of 127.0.0.1, and --strict-port would then start instead of failing.
+  await new Promise((r) => squatter2.listen(occupied, '127.0.0.1', r));
+  let strict;
   try {
-    const strict = spawn(process.execPath, [...TSX, 'preview', '--strict-port'], {
+    strict = spawn(process.execPath, [...TSX, 'preview', '--strict-port'], {
       cwd: strictDir,
       env: { ...process.env, PORT: String(occupied) },
     });
@@ -1157,6 +1190,8 @@ try {
     // No second listen to check: the process already EXITED with the strict
     // error - a hop would have kept it alive and listening instead.
   } finally {
+    // Never leave a live server behind if the exit assertion never fired.
+    if (strict && strict.exitCode === null) strict.kill('SIGKILL');
     squatter2.close();
     cleanupTmp(strictDir, 'rosetack-cli-strict-port');
   }
@@ -2109,7 +2144,7 @@ devSrv.stdout.setEncoding('utf8').on('data', (c) => { devOut += c; });
 devSrv.stderr.setEncoding('utf8').on('data', (c) => { devOut += c; });
 const devBase = await new Promise((resolve) => {
   const t = setInterval(() => {
-    const m = /http:\/\/localhost:(\d+)/.exec(devOut);
+    const m = /http:\/\/(?:localhost|127\.0\.0\.1):(\d+)/.exec(devOut);
     if (m) { clearInterval(t); resolve(`http://localhost:${m[1]}`); }
   }, 100);
   setTimeout(() => { clearInterval(t); resolve(null); }, 30000);
@@ -2274,7 +2309,7 @@ bareSrv.stdout.setEncoding('utf8').on('data', (c) => { bareOut += c; });
 bareSrv.stderr.setEncoding('utf8').on('data', (c) => { bareOut += c; });
 const bareBase = await new Promise((resolve) => {
   const t = setInterval(() => {
-    const m = /http:\/\/localhost:(\d+)/.exec(bareOut);
+    const m = /http:\/\/(?:localhost|127\.0\.0\.1):(\d+)/.exec(bareOut);
     if (m) { clearInterval(t); resolve(`http://localhost:${m[1]}`); }
   }, 100);
   setTimeout(() => { clearInterval(t); resolve(null); }, 30000);

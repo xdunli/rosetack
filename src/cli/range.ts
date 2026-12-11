@@ -53,11 +53,16 @@ export function parseByteRanges(header: string, size: number, maxRanges = MAX_BY
     }
     const start = Number(from);
     let end = to ? Number(to) : size - 1;
-    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return { kind: 'invalid' };
-    if (start >= size) return { kind: 'invalid' };
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return { kind: 'invalid' };
+    // A range that starts past the end is unsatisfiable, not malformed: skip
+    // it so a mixed request still answers its valid ranges, and only a request
+    // whose every range is past the end becomes 416.
+    if (start >= size) continue;
+    if (end < start) return { kind: 'invalid' };
     if (end >= size) end = size - 1;
     ranges.push({ start, end });
   }
+  if (ranges.length === 0) return { kind: 'invalid' };
   const total = ranges.reduce((sum, r) => sum + (r.end - r.start + 1), 0);
   if (total > size) return { kind: 'none' };
   return { kind: 'ranges', ranges };

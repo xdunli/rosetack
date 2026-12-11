@@ -70,9 +70,20 @@ function envName(key: string, prefix: string): string {
   return `${prefix}_${key.replace(/[A-Z]/g, (m) => '_' + m.toLowerCase()).toUpperCase()}`;
 }
 
+/** An environment override, or undefined when empty / non-numeric / negative. */
+function envMs(key: string, prefix: string): number | undefined {
+  const raw = process.env[envName(key, prefix)];
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return undefined;
+  return Math.floor(n);
+}
+
 /**
  * Resolve defaults < project config < environment < explicit options.
- * `explicit` is the CLI (or a factory argument) and always wins.
+ * `explicit` is the CLI (or a factory argument) and always wins. An empty or
+ * invalid environment value is treated as unset, so it cannot shadow a
+ * project value with a silent fallback to the default.
  */
 export function resolveServerOptions(
   explicit: ServerOptions = {},
@@ -87,8 +98,7 @@ export function resolveServerOptions(
     'headersTimeout', 'requestTimeout', 'writeTimeout', 'keepAliveTimeout', 'readBodyTimeout', 'shutdownTimeout',
   ];
   for (const key of keys) {
-    const envValue = process.env[envName(key, envPrefix)];
-    const chosen = explicitTimeouts[key] ?? envValue ?? projectTimeouts[key];
+    const chosen = explicitTimeouts[key] ?? envMs(key, envPrefix) ?? projectTimeouts[key];
     timeouts[key] = ms(chosen, SERVER_TIMEOUT_DEFAULTS[key]);
   }
 
@@ -279,11 +289,13 @@ export function readBodyBounded(
   };
   req.on('data', (c: Buffer) => {
     if (finished || refused) return;
-    size += c.length;
-    if (size > maxBytes) {
+    // The budget is cumulative over the whole body: every chunk that fits is
+    // kept, and only the one that would cross the limit is refused.
+    if (size + c.length > maxBytes) {
       refuse(413, `Payload too large (limit ${maxBytes} bytes)`, opts.destroyOnLimit === true);
       return;
     }
+    size += c.length;
     chunks.push(c);
   });
   req.on('end', complete);

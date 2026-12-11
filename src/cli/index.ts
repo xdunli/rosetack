@@ -1026,8 +1026,8 @@ const MAX_BODY = Number(process.env.rosetack_MAX_BODY) || 1024 * 1024;
  * refusal stops buffering immediately, so a client streaming 10 GB gets one
  * small response instead of a 10 GB buffer.
  */
-function readBody(req: any, res: any, onDone: (body: any) => void): void {
-  readBodyBounded(req, res, serverReadBodyTimeout, MAX_BODY, onDone);
+function readBody(req: any, res: any, onDone: (body: any) => void, opts: { destroyOnLimit?: boolean } = {}): void {
+  readBodyBounded(req, res, serverReadBodyTimeout, MAX_BODY, onDone, opts);
 }
 
 /**
@@ -1224,28 +1224,14 @@ function devReload(req: any, res: any): void {
 }
 
 function devSaveState(req: any, res: any): void {
-  let body = '';
-  let refused = false;
-  req.on('data', (c: any) => {
-    if (refused) return;
-    body += c;
-    if (body.length > 1e6) {
-      refused = true;
-      res.statusCode = 413;
-      res.end('Payload too large');
-      req.destroy();
-      return;
-    }
-  });
-  req.on('end', () => {
-    if (refused) return;
+  readBodyBounded(req, res, serverReadBodyTimeout, MAX_BODY, (raw) => {
+    const body = raw.toString('utf-8');
     try {
       JSON.parse(body);
       devResume = body;
-    } catch {  }
-    /* a corrupt snapshot is dropped: the next render is simply fresh */
+    } catch { /* a corrupt snapshot is dropped: the next render is simply fresh */ }
     res.writeHead(204).end();
-  });
+  }, { destroyOnLimit: true });
 }
 
 /** Push the rebuild signal to every open dev tab. */
@@ -1442,9 +1428,8 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         res.statusCode = 403; res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ error: 'invalid token' })); return;
       }
-      let body = '';
-      req.on('data', (c: string | Buffer) => { body += c; if (body.length > 1e6) req.destroy(); });
-      req.on('end', () => {
+      readBodyBounded(req, res, serverReadBodyTimeout, MAX_BODY, (raw) => {
+        const body = raw.toString('utf-8');
         try {
           const payload = JSON.parse(body || '{}');
           if (invalidateHook) invalidateHook();
@@ -1453,7 +1438,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         } catch (e: any) {
           res.statusCode = 400; res.end(JSON.stringify({ error: String(e).slice(0, 120) }));
         }
-      });
+      }, { destroyOnLimit: true });
       return;
     }
     const want = pathnameOf(req.url || '/');
@@ -1674,7 +1659,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
             res.setHeader('Content-Type', 'application/json');
             res.end('{"error":"api handler failed"}');
           }
-        }));
+        }), { destroyOnLimit: true });
         return;
       }
 
@@ -1840,11 +1825,11 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         // A <video>/<audio> seeks by asking for bytes: 206 with Content-Range,
         // and 416 with the size when the offset is past the end. Only the
         // identity representation is sliced - an encoded body has other offsets.
-        res.setHeader('Accept-Ranges', 'bytes');
         if (req.headers.range && ifRangeAllows(req.headers['if-range'], entry.etag, entry.mtimeMs)) {
           const parsed = parseByteRanges(String(req.headers.range), entry.raw.length);
           if (parsed.kind === 'invalid') {
             res.statusCode = 416;
+            res.setHeader('Accept-Ranges', 'bytes');
             res.setHeader('Content-Range', `bytes */${entry.raw.length}`);
             res.setHeader('Content-Length', '0');
             res.end();
@@ -1854,6 +1839,9 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           if (parsed.kind === 'ranges' && parsed.ranges.length === 1) {
             const range = parsed.ranges[0]!;
             res.statusCode = 206;
+            // The slice is identity: never inherit an encoding header.
+            res.removeHeader('Content-Encoding');
+            res.setHeader('Accept-Ranges', 'bytes');
             res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${entry.raw.length}`);
             res.setHeader('Content-Length', String(range.end - range.start + 1));
             res.end(entry.raw.subarray(range.start, range.end + 1));
@@ -1863,9 +1851,11 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         const enc = devMode ? null : entry.compressible ? pickEncoding(req) : null;
         res.statusCode = status;
         if (enc) {
+          // The encoded body has other offsets: do not advertise ranges on it.
           res.setHeader('Content-Encoding', enc);
           res.end(enc === 'deflate' ? compress('deflate', entry.raw) : encodedFile(entry, enc));
         } else {
+          res.setHeader('Accept-Ranges', 'bytes');
           res.end(entry.raw);
         }
         return;
@@ -2018,7 +2008,11 @@ function dataChannelPath(target: string): string {
   return p.replace(/\/+$/, '') || '/';
 }
 
-function listenFree(server: any, port: number, onReady: (port: number) => void): void {
+function listenFree(server: any, port: number, onReady: (port: number, host: string) => void): void {
+  // A bare listen(port) binds every interface. The default is loopback; a
+  // deployment that wants the LAN sets ROSETACK_HOST (the production server
+  // reads the same name), and the banner names the host actually bound.
+  const host = process.env.ROSETACK_HOST || '127.0.0.1';
   const attempt = (p: number): void => {
     const cleanup = (): void => {
       server.removeListener('error', onError);
@@ -2042,11 +2036,11 @@ function listenFree(server: any, port: number, onReady: (port: number) => void):
     };
     const onListening = (): void => {
       cleanup();
-      onReady(p);
+      onReady(p, host);
     };
     server.once('error', onError);
     server.once('listening', onListening);
-    server.listen(p);
+    server.listen(p, host);
   };
   attempt(port);
 }
@@ -2262,8 +2256,8 @@ async function dev(): Promise<void> {
   applyServerTimeouts(server, timeouts);
   installServerLifecycle(server, timeouts.shutdownTimeout, 'dev server', () => runShutdownHooks('dev signal'));
 
-  listenFree(server, PORT, (port) => {
-    console.log(`🌹 ${serverScheme(serverOptions.https)}://localhost:${port}`);
+  listenFree(server, PORT, (port, host) => {
+    console.log(`🌹 ${serverScheme(serverOptions.https)}://${host}:${port}`);
   });
 }
 
@@ -2283,8 +2277,8 @@ async function preview(): Promise<void> {
   applyServerTimeouts(server, timeouts);
   installServerLifecycle(server, timeouts.shutdownTimeout, 'preview server', () => runShutdownHooks('preview signal'));
 
-  listenFree(server, PORT, (port) => {
-    console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} preview at ${serverScheme(serverOptions.https)}://localhost:${port}`);
+  listenFree(server, PORT, (port, host) => {
+    console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} preview at ${serverScheme(serverOptions.https)}://${host}:${port}`);
   });
 }
 
@@ -2489,8 +2483,8 @@ async function serve(): Promise<void> {
     baseHandler(req, res);
   }, serverOptions.https);
   applyServerTimeouts(server, timeouts);
-  listenFree(server, PORT, async (port) => {
-    console.log(`🌹 RoseTack worker ${process.pid} listening on ${serverScheme(serverOptions.https)}://localhost:${port}`);
+  listenFree(server, PORT, async (port, host) => {
+    console.log(`🌹 RoseTack worker ${process.pid} listening on ${serverScheme(serverOptions.https)}://${host}:${port}`);
     for (const p of servicePlugins) {
       try {
         await p.onServe({ port, workers, store: storeBridge });
