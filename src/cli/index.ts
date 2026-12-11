@@ -3441,8 +3441,30 @@ async function routesCmd(): Promise<void> {
     return;
   }
   const routes = data.routes ?? [];
+  // The compiled classes carry the decision the route rules made; the manifest
+  // above only names the page. Reading both keeps `routes` honest about what
+  // the server will actually do for each pattern.
+  let serverMod: any = null;
+  try {
+    const entry = path.join(OUT_DIR, 'server.js');
+    if (fs.existsSync(entry)) serverMod = await import(pathToFileURL(entry).href + `?t=${Date.now()}`);
+  } catch { /* no build: the manifest alone still prints */ }
+  const modeOf = (r: Record<string, unknown>): string => {
+    if (r.api) return 'api';
+    try {
+      const mode = serverMod?.renderModeFor?.(String(r.pattern));
+      if (typeof mode === 'string') return mode;
+    } catch { /* fall through to the manifest */ }
+    if (r.csr === false) return 'zero-js';
+    return r.baked ? 'ssg' : 'ssr';
+  };
+  const tagsOf = (r: Record<string, unknown>): string[] => {
+    try { return (serverMod?.cacheTagsFor?.(String(r.pattern)) ?? []) as string[]; } catch { return []; }
+  };
   console.log(`rosetack routes (${routes.length}${data.bundle ? `, ${data.bundle} bundle` : ''}${data.generatedAt ? `, built ${data.generatedAt}` : ''}):`);
+  console.log(`  ${'MODE'.padEnd(10)} ${'PATTERN'.padEnd(24)} ${'FILE'.padEnd(34)} FLAGS`);
   for (const r of routes) {
+    const tags = tagsOf(r);
     const flags = [
       r.api ? 'api' : r.csr ? 'csr' : 'zero-JS',
       `${Math.round(Number(r.jsBytes ?? 0) / 1024)} KB js`,
@@ -3450,8 +3472,9 @@ async function routesCmd(): Promise<void> {
       r.revalidate !== undefined ? `revalidate:${r.revalidate}s` : '',
       r.limit ? `limit:${(r.limit as { max: number }).max}/${(r.limit as { window: number }).window}s` : '',
       r.layer ? `layer:${r.layer}` : '',
+      tags.length ? `tags:${tags.join(',')}` : '',
     ].filter(Boolean);
-    console.log(`  ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}`);
+    console.log(`  ${modeOf(r).padEnd(10)} ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}`);
   }
 }
 
