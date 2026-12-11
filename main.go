@@ -505,7 +505,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	// (dist/api/<route>.json, written at build time by `prerender = true`)
 	candidates := []string{"dist" + p, "dist" + p + "/index.html", "dist" + p + ".html", "dist" + p + ".json"}
 	// A file in public/ answers at the root as well (see the Node servers).
-	if strings.HasSuffix(p, ".png") || strings.HasSuffix(p, ".svg") || strings.HasSuffix(p, ".ico") || strings.HasSuffix(p, ".webp") || strings.HasSuffix(p, ".jpg") {
+	if strings.HasSuffix(p, ".png") || strings.HasSuffix(p, ".svg") || strings.HasSuffix(p, ".ico") || strings.HasSuffix(p, ".webp") || strings.HasSuffix(p, ".jpg") || strings.HasSuffix(p, ".jpeg") || strings.HasSuffix(p, ".avif") || strings.HasSuffix(p, ".gif") {
 		candidates = append(candidates, "dist/public"+p)
 	}
 	for _, c := range candidates {

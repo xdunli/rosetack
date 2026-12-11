@@ -980,6 +980,8 @@ async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeC
   keep.add(path.join(OUT_DIR, 'broken.json'));
   keep.add(path.join(OUT_DIR, 'headers.json'));
   keep.add(path.join(OUT_DIR, 'package.json'));
+  // The image manifest (dimensions/format/hash per variant) is build metadata too.
+  keep.add(path.join(OUT_DIR, 'images.json'));
   await prunePrerendered(OUT_DIR, keep);
 
   const write = async (routePath: string, file: string, forced = false) => {
@@ -1120,7 +1122,7 @@ function enumerateParams(pattern: string, names: string[], raw: Record<string, u
   });
 }
 
-const ASSET_EXT = new Set(['.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.m4a', '.ogg', '.wav', '.pdf', '.wasm', '.map', '.txt', '.xml', '.webmanifest']);
+const ASSET_EXT = new Set(['.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.avif', '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.m4a', '.ogg', '.wav', '.pdf', '.wasm', '.map', '.txt', '.xml', '.webmanifest']);
 
 function pageHeaders(ssrModule: any, pathname: string, nonce = ''): Record<string, string> {
   const headers: Record<string, string> = {};

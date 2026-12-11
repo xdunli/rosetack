@@ -46,6 +46,8 @@ export type { PluginCapability, PluginContext, PluginMode } from '../cli/plugin-
 export { resolveProjectLayers } from './layers.js';
 export type { ProjectLayers, LayerFile, LayerRoot, LayerSpec } from './layers.js';
 import type { PwaInput } from '../pwa.js';
+import type { ImagesConfig } from '../cli/images.js';
+import { resolveImagesConfig, processPublicImages, detectEncoders, lowerImgTags, type ImageVariant, rewriteImgTags } from '../cli/images.js';
 
 const COMPONENT_RE = /<script>([\s\S]*?)<\/script>/;
 // `<script lang="ts">` and friends are page code too - and used to LEAK into the rendered
@@ -1421,6 +1423,10 @@ export interface rosetackConfig {
    * or 'deno'. Default: auto-detect. `--preset` on the CLI wins over this.
    */
   runtime?: 'node' | 'bun' | 'deno';
+  /** Image optimization for the web build: responsive variants, modern formats,
+   *  content-hashed file names, and compile-time rewriting. Web target only;
+   *  other targets keep the original images untouched. `false` disables it. */
+  images?: ImagesConfig | false;
   /** Files a plugin reads at compile time (injected CSS, font maps...). Their
    *  mtimes join the compile memo key, so editing one recompiles the .rose
    *  files whose compiled output depends on it - BUG.md BB. Glob-less: list
@@ -1478,15 +1484,17 @@ export interface BrotliConfig {
   quality?: number;
 }
 
+// A config module is re-imported on every build so an edit takes effect. A millisecond
+// timestamp alone collided when two loads ran in the same tick (tests, fast rebuilds),
+// so a counter keeps every import URL distinct.
+let __configNonce = 0;
+
 export async function loadConfig(root: string, mode: PluginMode = 'production'): Promise<rosetackConfig> {
-  // Layers: every base layer's rosetack.config.js merges under the project's
-  // own. Named exports are shallow (project wins); plugins concatenate and
-  // dedupe by name (project wins). See docs/layers.md.
+  // Layers + capability checks are shared by every caller; images are read from
+  // the merged config too so a base layer can define the image policy.
   const layers = await resolveProjectLayers(root);
   const merged = mergeLayerConfigs(layers.configs);
   const plugins = ((merged.plugins as Plugin[] | undefined) ?? []).filter((p): p is Plugin => Boolean(p));
-  // Capabilities are validated on the merged list: a plugin inherited from a
-  // layer must declare what it uses, exactly like a project-local one.
   for (const plugin of plugins) assertPluginCapabilities(plugin, { mode });
   return {
     plugins,
@@ -1496,6 +1504,7 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
     brotli: (merged.brotli as BrotliConfig | undefined) ?? undefined,
     csp: (merged.csp as CspConfig | undefined) ?? undefined,
     runtime: (merged.runtime as rosetackConfig['runtime'] | undefined) ?? undefined,
+    images: (merged.images as ImagesConfig | false | undefined) ?? undefined,
     watch: (merged.watch as string[] | undefined) ?? undefined,
     stream: (merged.stream as { shellDelayMs?: number } | undefined) ?? undefined,
     server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,
@@ -2017,6 +2026,8 @@ function __pluginDepsFor(filePath: string): Set<string> {
   return s;
 }
 let __watchList: string[] = [];
+/** Image config + manifest fingerprint: a widths/quality change recompiles pages. */
+let __imagesKey = '';
 const __memoCap = 2000;
 const __regKeyCache = new WeakMap<RoseRegistry, string>();
 const __pluginFpCache = new WeakMap<Plugin[], string>();
@@ -2058,7 +2069,7 @@ function compileMemoKey(
 ): string | null {
   let st: fs.Stats;
   try { st = fs.statSync(filePath); } catch { return null; }
-  const parts = [filePath, resolveFrom, String(st.mtimeMs), String(st.size), publicFingerprint(publicDir), scopeKey, isApi ? '1' : '0', registryKey(registry), pluginFingerprint(plugins)];
+  const parts = [filePath, resolveFrom, String(st.mtimeMs), String(st.size), publicFingerprint(publicDir), scopeKey, isApi ? '1' : '0', registryKey(registry), pluginFingerprint(plugins), __imagesKey];
   // BUG.md BB: files a plugin injected at compile time are part of the compiled result …
   const deps = __pluginDepsFor(filePath);
   for (const dep of deps) {
@@ -2297,6 +2308,7 @@ async function compileComponentMemo(
   plugins: Plugin[],
   registry: RoseRegistry,
   resolveFrom = filePath,
+  imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null,
 ): Promise<CompileResult> {
   const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins, resolveFrom);
   if (key) {
@@ -2308,7 +2320,7 @@ async function compileComponentMemo(
       return { ...disk }; // shallow copy, exactly what an in-process hit returns
     }
   }
-  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry, resolveFrom);
+  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry, resolveFrom, imageCtx);
   if (key) {
     if (__compileMemo.size >= __memoCap) {
       const oldest = __compileMemo.keys().next().value;
@@ -2422,7 +2434,7 @@ function parseLimit(rawScript: string, filePath: string): { window: number; max:
   return { window: win, max: cap };
 }
 
-export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath): Promise<CompileResult> {
+export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath, imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null): Promise<CompileResult> {
   let source = await fs.promises.readFile(filePath, 'utf-8');
   for (const p of plugins) {
     if (!p.transform) continue;
@@ -2711,8 +2723,8 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     ? templateMatch[1]
     : sourceNoBlocks.replace(COMPONENT_RE, '').trim();
   const template = scopedStyle
-    ? injectScopeAttr(inlineImages(rawTemplate, publicDir), scopeKey)
-    : inlineImages(rawTemplate, publicDir);
+    ? injectScopeAttr(inlineImages(rawTemplate, publicDir, imageCtx ? imageCtx.config : null, imageCtx?.manifest, { firstScreenEager: !isComponent, builtinImg: !roseImports.some((r) => r.name === 'Img') }), scopeKey)
+    : inlineImages(rawTemplate, publicDir, imageCtx ? imageCtx.config : null, imageCtx?.manifest, { firstScreenEager: !isComponent, builtinImg: !roseImports.some((r) => r.name === 'Img') });
 
   const decls = extractDecls(script);
   const stateDecls = decls.filter((d) => d.kind === 'state' || d.kind === 'kv' || d.kind === 'persist');
@@ -2917,7 +2929,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   const templateCalled = callifyTemplateExprs(templateExplicit, callifyNames);
   const imgDefaulted = templateCalled
     .replace(/<img\b(?![^>]*?\sloading=)/gi, '<img loading="lazy"')
-    .replace(/<img\b(?![^>]*?\sdecoding=)/gi, '<img decoding="async"')
+    .replace(/<img\b(?![^>]*?\sdecoding=)(?![^>]*?\sloading="eager")/gi, '<img decoding="async"')
   // BUG.md BE: the page path namespaces the handler key, so two pages' inline handlers can
   // no longer overwrite each other in the global registry …
   const moduleId = scopeKey.replace(/[^\w]/g, '_').replace(/^_+|_+$/g, '').slice(-40);
@@ -6189,8 +6201,8 @@ function cachedImageRead(filePath: string): { buffer: Buffer; dims: { width: num
   return { buffer, dims: entry.dims };
 }
 
-function inlineImages(template: string, publicDir: string): string {
-  return template.replace(IMG_RE, (tag) => {
+function inlineImages(template: string, publicDir: string, images: Required<ImagesConfig> | null, manifest: ImageVariant[] | undefined, opts: { firstScreenEager?: boolean; builtinImg?: boolean } = {}): string {
+  let out = template.replace(IMG_RE, (tag) => {
     const src = tag.match(/\bsrc="(\/[^"{}]+)"/);
     if (!src) return tag;
     const ext = path.extname(src[1]).toLowerCase();
@@ -6205,7 +6217,7 @@ function inlineImages(template: string, publicDir: string): string {
     const dims = authorDims ? null : read.dims;
     const withDims = (t: string): string =>
       dims ? t.replace(/<img\b/, `<img width="${dims.width}" height="${dims.height}"`) : t;
-    const inlineMax = ext === '.svg' ? INLINE_SVG_MAX : INLINE_IMG_MAX;
+    const inlineMax = ext === '.svg' ? INLINE_SVG_MAX : (images?.inlineMax ?? INLINE_IMG_MAX);
     if (file.length > inlineMax) {
       const hasSS = /\ssrcset=/.test(tag) || /\ssizes=/.test(tag);
       const variants = hasSS ? [] : listImageVariants(publicDir, rel);
@@ -6218,6 +6230,15 @@ function inlineImages(template: string, publicDir: string): string {
       : `data:${mime};base64,${file.toString('base64')}`;
     return withDims(tag.replace(src[0], `src="${uri}"`));
   });
+  // Compile-time image optimization (web target): srcset/sizes from the build
+  // manifest, width/height, loading/decoding/fetchpriority. Non-web targets and
+  // disabled config keep the tag byte-identical (the <Img> element still lowers).
+  if (images && images.enabled) {
+    out = rewriteImgTags(out, { publicDir, config: images, manifest, firstScreenEager: opts.firstScreenEager, builtinImg: opts.builtinImg });
+  } else if (opts.builtinImg !== false) {
+    out = lowerImgTags(out, true);
+  }
+  return out;
 }
 
 /**
@@ -6742,6 +6763,21 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   }
   const files = entries.map((entry) => entry.abs);
   const rels = entries.map((entry) => entry.rel);
+  // Build-time image optimization: hash + responsive variants for public/
+  // (web target only; non-web exporters never run this pipeline).
+  const imagesCfg = resolveImagesConfig(config.images);
+  let imageManifest: ImageVariant[] | undefined;
+  if (imagesCfg.enabled) {
+    imageManifest = await processPublicImages(root, path.join(outDir, 'public'), imagesCfg, detectEncoders(root));
+  }
+  const imageCtx = imagesCfg.enabled ? { config: imagesCfg, manifest: imageManifest } : null;
+  __imagesKey = imageCtx
+    ? JSON.stringify(imageCtx.config) + '|' + (imageManifest ?? []).map((v) => `${v.url}@${v.width}`).join(',')
+    : '';
+  if (!imageCtx) {
+    // A project that turns the pipeline off must not keep a manifest that claims variants.
+    try { await fs.promises.rm(path.join(outDir, 'images.json'), { force: true }); } catch { /* none */ }
+  }
   // The data layer's connection config is a BUILD input: the server bundle
   // cannot read data.config.ts at runtime, so its JSON-safe half (driver and
   // file) is inlined here. ROSETACK_DB is deliberately not baked - it is a
@@ -6801,7 +6837,7 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   // Windows/AV) and every later call is sub-millisecond.
   const esbuildWarm = esbuild.transform('export default 0', { loader: 'js' }).catch(() => {});
   const compiled = await Promise.all(
-    files.map((f, i) => compileComponentMemo(f, compilePublicDir, scopeKeys[i], infos[i].isApi, plugins, registry, mergedPaths[i]))
+    files.map((f, i) => compileComponentMemo(f, compilePublicDir, scopeKeys[i], infos[i].isApi, plugins, registry, mergedPaths[i], imageCtx))
   );
   await esbuildWarm;
   // The convention, stated where it is decided: the table carries exactly the

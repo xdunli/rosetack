@@ -43,6 +43,7 @@
     "test:pwa": "tsx tests/test-pwa.ts",
     "test:devtools": "tsx tests/test-devtools.ts",
     "test:revalidate": "tsx tests/test-revalidate.ts",
+    "test:images": "tsx tests/test-images.ts",
     "test:data": "tsx tests/test-data.ts && tsc -p tsconfig.data-types.json",
     "roseui": "tsx src/cli/index.ts ui",
     "build:go": "node -e \"const fs=require('fs');if(!fs.existsSync('dist')){console.error('build:go: dist/ missing - run npm run build first');process.exit(1)}\" && go build -o rosetack-server ."
