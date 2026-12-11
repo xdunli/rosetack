@@ -24,6 +24,7 @@
     "test:harness": "tsx tests/test-harness.ts",
     "test:sliced": "tsx tests/test-sliced.ts",
     "test:export": "tsx tests/test-export.ts",
+    "test:conditional": "tsx tests/test-conditional.ts",
     "test:go": "tsx src/cli/index.ts build example && node tests/test-go.mjs",
     "test:pack": "node tests/test-pack.mjs",
     "test:release": "node tests/test-release.mjs",

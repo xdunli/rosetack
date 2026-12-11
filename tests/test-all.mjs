@@ -30,6 +30,7 @@ const allSuites = [
   ['client pipeline', [...TSX, 'tests/test-client.ts']],
   ['cli', ['tests/test-cli.mjs']],
   ['export', [...TSX, 'tests/test-export.ts']],
+  ['conditional', [...TSX, 'tests/test-conditional.ts']],
   // The export suite split by target family (ROSETACK_EXPORT_ONLY). These run
   // only when a group selects them; the plain `export` entry above stays the
   // default all-in-one run so local usage is unchanged.
@@ -72,7 +73,7 @@ const GROUP = process.env.ROSETACK_GROUP || '';
 // together they cover every family in tests/test-export.ts's TARGET_FAMILY.
 const EXPORT_FAMILY_SUITES = ['export-web', 'export-python', 'export-java', 'export-dotnet', 'export-native', 'export-rust', 'export-shells'];
 const GROUP_SUITES = {
-  fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'query-isolation', 'pqc', 'dev-als', 'client pipeline'],
+  fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'query-isolation', 'pqc', 'dev-als', 'client pipeline', 'conditional'],
   export: ['export'],
   'export-web': ['export-web'],
   'export-python': ['export-python'],

@@ -2360,7 +2360,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
 
   // The comment form (`// #ifdef target` ... `// #endif`) reaches the parts a template
   // block cannot: `<script>` and `<style>`.
-  source = resolveCommentBlocks(source, 'web');
+  source = resolveCommentBlocks(source, 'web', [], filePath);
 
   if (isApi) {
     const rawScript = splitScriptBlocks(source).script;
@@ -3095,7 +3095,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   );
   // Conditional compilation FIRST, before `expandIfElse` rewrites every `{:else}` into a
   // nested `{#if}` (which would shred an `{#ifdef}` block and drop both its branches).
-  const platformExpanded = resolveBraceBlocks(useExpanded, 'web');
+  const platformExpanded = resolveBraceBlocks(useExpanded, 'web', [], filePath);
   const classExpanded = expandClassDirectives(platformExpanded, filePath);
   const classMerged = mergeStaticClass(classExpanded);
   const styleExpanded = expandStyleDirectives(classMerged, filePath);

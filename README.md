@@ -198,6 +198,7 @@ Beyond `{#if}` and `{#each}`, the template supports the blocks and directives be
 | `{#defer hold=N}` | Leaves a `.rv-defer-loading` placeholder in the SSR document and swaps the body in after mount; `hold` keeps the placeholder for at least `N` ms |
 | `{#await p}…{:then v}…{:catch e}…{/await}` | Server renders the pending branch; the client flips to the resolved value or the error |
 | `{#key expr}` | Re-creates the body whenever `expr` changes |
+| `{#ifdef web}…{:elif desktop}…{/ifdef}` / `#if web` | Conditional compilation: keeps a branch only on the named targets or families, in template text, script, and style; resolved at compile time. See [docs/conditional-compilation.md](docs/conditional-compilation.md) |
 | `{#boundary}…{:fallback}…{/boundary}` | Catches a throw in the subtree and renders the fallback; `$boundaryError()` reads the error |
 | `{#snippet name(a, b)}` / `{@render name(x, y)}` | Parameterized fragment, inlined at the call site |
 | `{@html expr}` | Trusted-HTML escape hatch (everything else is escaped) |

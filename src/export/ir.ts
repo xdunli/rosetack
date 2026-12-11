@@ -191,7 +191,7 @@ export function parseRose(source: string, file = '<template>', platform?: string
   const warnings: string[] = [];
   // Comments are removed BEFORE the block split: a comment that mentions `<style>` (or
   // quotes a tag) must not be mistaken for the real block …
-  const sourceResolved = resolveCommentBlocks(source, platform ?? 'web', warnings);
+  const sourceResolved = resolveCommentBlocks(source, platform ?? 'web', warnings, file);
   let rest = sourceResolved.replace(/<!--[\s\S]*?-->/g, '');
   const take = (tag: 'script' | 'style' | 'head'): string | null => {
     const re = new RegExp(`<${tag}(\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`);
@@ -258,7 +258,7 @@ export function parseRose(source: string, file = '<template>', platform?: string
   script = script === null ? null : rewriteLocaleHelpers(script);
   // Conditional compilation in the TEMPLATE, resolved as text. The comment
   // form was already applied to the whole source above.
-  rest = resolveBraceBlocks(rest, platform ?? 'web', warnings);
+  rest = resolveBraceBlocks(rest, platform ?? 'web', warnings, file);
   const parsed = parseTemplate(rest, file, warnings, platform);
   // Snippets are the framework's compile-time macros: expanding them here means EVERY
   // emitter (web, mini-program, Dart, ArkTS, Kotlin, Swift, Python) gets them for free …
