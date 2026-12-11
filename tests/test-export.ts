@@ -16473,9 +16473,12 @@ fn console_face_runs() {
       assert(js.includes('console.error'), `${target} mirrors every line to the console (the fallback without the plugin)`);
       assert(js.includes('MAX_LINES = 500'), `${target} bounds the log file`);
     }
-    // The Capacitor shell carries the plugin the file write needs.
-    const capPkg = JSON.parse(readFileSync(join(scratch, 'error-bridge-capacitor', 'capacitor', 'package.json'), 'utf8'));
-    assert(capPkg.dependencies['@capacitor/filesystem'], 'the capacitor shell depends on the Filesystem plugin');
+    // The Capacitor shell carries the plugin the file write needs. Only the
+    // shells family exports it - another family never wrote that tree.
+    if (runsTarget('capacitor')) {
+      const capPkg = JSON.parse(readFileSync(join(scratch, 'error-bridge-capacitor', 'capacitor', 'package.json'), 'utf8'));
+      assert(capPkg.dependencies['@capacitor/filesystem'], 'the capacitor shell depends on the Filesystem plugin');
+    }
   }
 
   // the external-link policy of the WebView shells: A WebView has no second window and no
@@ -18098,7 +18101,7 @@ fn console_face_runs() {
   // the gate's snapshot dir cannot leak into os.tmpdir(). A throw inside the 3-pass loop …
   {
     const appSrc = readFileSync(join(process.cwd(), 'src', 'export', 'rust-app.ts'), 'utf8');
-    assert(/try \{\n  for \(let pass = 0; pass < \(process\.env\.ROSETACK_NO_KERNEL_GATE \|\| snapshotGreen \? 0 : 3\); pass\+\+\) \{/.test(appSrc), 'the snapshot-gate loop runs inside a try block');
+    assert(/try \{\n  for \(let pass = 0; pass < \(process\.env\.ROSETACK_NO_KERNEL_GATE \|\| snapshotGreen \|\| !cargo \? 0 : 3\); pass\+\+\) \{/.test(appSrc), 'the snapshot-gate loop runs inside a try block');
     assert(/\} finally \{\n    if \(gateDir\) fs\.rmSync\(gateDir, \{ recursive: true, force: true \}\);\n  \}/.test(appSrc), 'the gate dir is removed in finally, on every path');
     // A real export through emitKernel: the gate dir lives and dies inside os.tmpdir().
     const proj = join(scratch, 'gate-leak-proj');
