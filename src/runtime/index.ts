@@ -549,6 +549,24 @@ export function rawMark(closes: Close[], fn: Close, arg?: unknown): string {
 }
 
 /**
+ * A client:only island wrapper. The body closure is pushed into the render's
+ * closes array and mounted by wire() on the client - the server output is the
+ * empty wrapper plus the optional <noscript> fallback, so the island's markup
+ * never reaches the SSR document. The index travels in a data attribute.
+ */
+export function onlyIsland(
+  closes: Close[],
+  name: string,
+  fn: (c: Close[], s?: unknown) => unknown,
+  arg?: unknown,
+  fallback = '',
+): string {
+  const i = closes.push((s?: unknown) => ({ html: String(fn(closes, s)), closes })) - 1;
+  return `<div data-rv-island="${esc(name)}" data-rv-island-hydrate="only" data-rv-island-body="${i}">` +
+    (fallback ? `<noscript>${esc(fallback)}</noscript>` : '') + '</div>';
+}
+
+/**
  * A named slot's block. The child rendered its slot content into the
  * render's shared array scoped to the slot object; the block wraps it in
  * markers from the SAME index space, so the ids stay unique across the whole
@@ -575,6 +593,26 @@ const END_RE = /^\u27e6\/([milh]):(\d+)\u27e7$/;
 const wired: WeakSet<Node> = shared('__rosetack_wired', () => new WeakSet());
 
 const pendingIslandObservers: Set<IntersectionObserver> = shared('__rosetack_pendingIslandObservers', () => new Set());
+const pendingIslandMedia: Set<{ mm: MediaQueryList; onChange: (e: MediaQueryListEvent) => void }> = shared('__rosetack_pendingIslandMedia', () => new Set());
+const activeIslands: WeakSet<Element> = shared('__rosetack_activeIslands', () => new WeakSet());
+
+/**
+ * Whether a node inside an island may run its client code. A deferred island
+ * (visible/idle/media) is inert until it fires - including the delegated
+ * click/input/change/submit handlers, which are document-level and would
+ * otherwise bypass the island's schedule. A plain island is always active.
+ */
+export function islandActive(el: Element): boolean {
+  const first = el.closest?.('[data-rv-island]') as Element | null;
+  if (!first) return true;
+  let host: Element | null = first;
+  while (host) {
+    // A plain island is wired with the page; an active ancestor covers its subtree.
+    if (!host.hasAttribute('data-rv-island-hydrate') || activeIslands.has(host)) return true;
+    host = host.parentElement?.closest('[data-rv-island]') ?? null;
+  }
+  return false;
+}
 
 const TPL_CACHE_MAX = 512;
 const tplCache: Map<string, HTMLTemplateElement> = shared('__rosetack_tplCache', () => new Map());
@@ -861,9 +899,39 @@ function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHe
     const islandEls = scan('[data-rv-island]').filter((el) => !(el.parentElement && el.parentElement.closest('[data-rv-island]')));
     islandSkip = islandEls.length > 0;
     for (const isl of islandEls) {
-      const fire = () => wire(isl, closes, scope);
+      const fire = () => { activeIslands.add(isl); return wire(isl, closes, scope); };
       const mode = isl.getAttribute('data-rv-island-hydrate');
-      if (mode === 'visible' && typeof IntersectionObserver !== 'undefined') {
+      if (mode === 'only') {
+        // The SSR document carries no body: mount the registered closure now.
+        activeIslands.add(isl);
+        const bodyIdx = isl.getAttribute('data-rv-island-body');
+        isl.removeAttribute('data-rv-island-body');
+        const body = bodyIdx === null ? undefined : closes[+bodyIdx] as ((s?: unknown) => { html?: string; closes?: Array<unknown> } | null) | undefined;
+        const mounted = body ? body(scope) : null;
+        if (mounted && mounted.html) {
+          isl.insertAdjacentHTML('beforeend', mounted.html);
+          wire(isl, (mounted.closes as Array<unknown>) ?? closes, scope);
+        } else {
+          fire();
+        }
+      } else if (mode === 'media') {
+        // Load once, the first time the query matches - never before.
+        const query = isl.getAttribute('data-rv-island-media') ?? '';
+        const mm = typeof matchMedia === 'function' ? matchMedia(query) : null;
+        if (!mm || mm.matches) {
+          fire();
+        } else {
+          const onChange = (e: MediaQueryListEvent) => {
+            if (!e.matches) return;
+            mm.removeEventListener('change', onChange);
+            pendingIslandMedia.delete(entry);
+            fire();
+          };
+          const entry = { mm, onChange };
+          mm.addEventListener('change', onChange);
+          pendingIslandMedia.add(entry);
+        }
+      } else if (mode === 'visible' && typeof IntersectionObserver !== 'undefined') {
         const io = new IntersectionObserver((entries) => {
           if (entries.some((en) => en.isIntersecting)) {
             io.disconnect();
@@ -1723,6 +1791,8 @@ export function resetEffects(): void {
   cleanups.clear();
   pendingIslandObservers.forEach((io) => io.disconnect());
   pendingIslandObservers.clear();
+  pendingIslandMedia.forEach(({ mm, onChange }) => mm.removeEventListener('change', onChange));
+  pendingIslandMedia.clear();
 }
 
 export function $data<T>(fn: () => T | Promise<T>): Promise<T> {

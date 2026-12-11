@@ -194,7 +194,7 @@ Beyond `{#if}` and `{#each}`, the template supports the blocks and directives be
 
 | Construct | What it does |
 |-----------|--------------|
-| `{#island name="x" hydrate="visible"}` | Hydration boundary: the subtree wires on its own; `hydrate="visible"` or `"idle"` defers that work until it scrolls into view or the browser is idle |
+| `{#island name="x" hydrate="visible"}` | Hydration boundary: the subtree wires on its own; `visible` / `idle` defer until it scrolls into view or the browser is idle, `media` (with `media="(max-width: 600px)"`) loads only when the query matches, `only` skips SSR and mounts on the client (`fallback` is its noscript text); `client:*` aliases work too |
 | `{#defer hold=N}` | Leaves a `.rv-defer-loading` placeholder in the SSR document and swaps the body in after mount; `hold` keeps the placeholder for at least `N` ms |
 | `{#await p}…{:then v}…{:catch e}…{/await}` | Server renders the pending branch; the client flips to the resolved value or the error |
 | `{#key expr}` | Re-creates the body whenever `expr` changes |
@@ -278,6 +278,34 @@ Other state helpers:
 - `let theme = $persist('light')` persists one state key in browser storage;
 - `$setState('key', value)` updates a named signal across component boundaries;
 - `$store()` provides server-side shared state for dynamic runtimes.
+
+### Content collections
+
+Markdown under `src/content/<collection>/` is scanned at build time and read from any page with zero imports:
+
+```rose
+<script>
+  const posts = globalThis.__rosetackContent.list('posts');
+  const post = globalThis.__rosetackContent.get('posts', 'hello');
+</script>
+
+<ul>{#each posts as p}<li>{p.title}</li>{/each}</ul>
+<div>{@html post.html}</div>
+```
+
+`list` returns `{ slug, ...frontmatter }` (date-descending, optional tag filter), `get` adds rendered `html`, `toc`, reading time and excerpt, and `rss` builds a feed. A collection can opt into a chainable schema at `src/content/<collection>/_schema.ts`:
+
+```ts
+import { s } from 'rosetack/content';
+
+export default s.object({
+  title: s.string(),
+  date: s.string().optional(),
+  tags: s.array(s.string()).default([]),
+});
+```
+
+Every entry is validated at build time - a failure names the file, the field and the reason - and the inferred collection types are written to `src/.rosetack/content.ts`, so `list('posts')` is typed in page scripts. `draft: true` skips an entry and the filename is the slug. See `docs/content.md` for the full API.
 
 <div align="center">
 

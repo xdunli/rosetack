@@ -328,8 +328,12 @@ computes `effMarkers = markers && (!islandsMode || islandDepth > 0)`
 The island wrapper itself is emitted at `:5111`-`:5122`:
 
 ```html
-<div data-rv-island="<name>" data-rv-island-hydrate="visible|idle">
+<div data-rv-island="<name>" data-rv-island-hydrate="visible|idle|media|only"
+     data-rv-island-media="<query>" data-rv-island-body="<close index>">
 ```
+
+`media` adds the query, `only` adds the close index of its client-mounted body
+(and no body markup). `docs/islands.md` covers the directives themselves.
 
 This suppression is per template: a layout without islands still emits its own
 markers on an island page.
@@ -580,15 +584,19 @@ Each island is then wired on its own schedule (`:863`-`:881`):
 
 | `data-rv-island-hydrate` | Behavior |
 |--------------------------|----------|
-| `visible` | wire when an `IntersectionObserver` reports it visible (`:866`-`:875`); immediate if the API is missing |
-| `idle` | wire in `requestIdleCallback` (`:876`-`:877`); immediate if the API is missing |
-| absent | wire immediately (`:879`) |
+| `visible` | wire when an `IntersectionObserver` reports it visible; immediate if the API is missing |
+| `idle` | wire in `requestIdleCallback`; immediate if the API is missing |
+| `media` | wire the first time `matchMedia(data-rv-island-media)` matches; immediate if the API is missing. The `change` listener disconnects on the first match |
+| `only` | mount `data-rv-island-body`'s closure now (the SSR document carries no body, just the `<noscript>` fallback) |
+| absent | wire immediately |
 
-Deferred observers are tracked in `pendingIslandObservers` (`:577`) and
-disconnected by `resetEffects` (`:1721`-`:1726`). The example page
-`example/src/pages/island-demo.rose` exercises the immediate path; the
-`visible` / `idle` modes are documented in README.md and implemented only in
-the runtime block above.
+Deferred observers are tracked in `pendingIslandObservers` and media listeners
+in `pendingIslandMedia`, both cleaned up by `resetEffects()` on navigation.
+Until an island fires it is inert even for the delegated
+click/input/change/submit listener: `islandActive(el)` gates the dispatch on
+the nearest island being active (a plain island is always active). The example
+pages `example/src/pages/island-demo.rose` (immediate) and
+`example/src/pages/island-modes.rose` (media + only) exercise the paths.
 
 > Verify from source
 > ```

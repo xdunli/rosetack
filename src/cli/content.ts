@@ -1,10 +1,11 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { isContentSchema, s, Schema } from "./content-schema.js";
 
 export interface ContentEntry {
   slug: string;
-  frontmatter: Record<string, string | string[]>;
+  frontmatter: Record<string, unknown>;
   /** markdown source, unrendered (the page renders it, highlight applies) */
   body: string;
   /** rendered html with heading anchors (T20-free: ids for TOC deep links) */
@@ -116,20 +117,113 @@ export function renderMarkdown(md: string, vars?: Record<string, unknown>): stri
     .replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => blocks[Number(i)]);
 }
 
+/** The schema file a collection opts into: _schema.ts inside it, or a sibling <collection>.schema.ts. */
+function schemaFileFor(contentDir: string, coll: string, dir: string): string | null {
+  const candidates = [
+    path.join(dir, "_schema.ts"),
+    path.join(dir, "_schema.mts"),
+    path.join(dir, "_schema.js"),
+    path.join(dir, "_schema.mjs"),
+    path.join(contentDir, `${coll}.schema.ts`),
+    path.join(contentDir, `${coll}.schema.js`),
+  ];
+  return candidates.find((c) => fs.existsSync(c)) ?? null;
+}
+
+const schemaCache = new Map<string, Schema<unknown>>();
+
+/**
+ * Load one collection's schema. It is a real TS module, so esbuild bundles it
+ * (relative imports included) to CommonJS and the bundle is evaluated with a
+ * require that answers `rosetack/content` with this framework's own builder -
+ * the same module instance, so `instanceof Schema` holds.
+ */
+function loadContentSchema(file: string): Schema<unknown> {
+  // The mtime is part of the key: a dev rebuild after editing _schema.ts must
+  // see the edit, not the first evaluation of the process.
+  const cacheKey = `${file}:${fs.statSync(file).mtimeMs}`;
+  const cached = schemaCache.get(cacheKey);
+  if (cached) return cached;
+  let schema: Schema<unknown> | null = null;
+  try {
+    // esbuild is a build-time dependency only: load it lazily so the edge
+    // runtime bundle (which ships renderMarkdown from this module) never sees
+    // it, nor a node:module import. This path runs on Node at build time.
+    const builtin = (process as NodeJS.Process & { getBuiltinModule?: (id: string) => { createRequire: (url: string) => (id: string) => unknown } }).getBuiltinModule;
+    if (!builtin) throw new Error("needs Node 22.3+ (process.getBuiltinModule)");
+    const req = builtin("module").createRequire(import.meta.url);
+    const esbuild = req("esbuild") as { buildSync: (o: Record<string, unknown>) => { outputFiles?: Array<{ text: string }> } };
+    const built = esbuild.buildSync({
+      entryPoints: [file],
+      bundle: true,
+      write: false,
+      format: "cjs",
+      platform: "node",
+      target: "node22",
+      external: ["rosetack/content", "rosetack"],
+      logLevel: "silent",
+    });
+    const code = built.outputFiles![0]!.text;
+    const mod: { exports: Record<string, unknown> } = { exports: {} };
+    const schemaRequire = builtin("module").createRequire(file);
+    new Function("module", "exports", "require", code)(mod, mod.exports, (id: string) => {
+      if (id === "rosetack/content" || id === "rosetack") return { s, Schema, default: s };
+      return schemaRequire(id);
+    });
+    const exported = (mod.exports as { default?: unknown }).default ?? mod.exports;
+    if (!isContentSchema(exported)) {
+      throw new Error("the default export must be a schema (export default s.object({ ... }))");
+    }
+    schema = exported;
+  } catch (e) {
+    throw new Error(`${file}: content schema failed to load - ${(e as Error).message}`);
+  }
+  schemaCache.set(cacheKey, schema);
+  return schema;
+}
+
+/** Forget loaded schemas (a dev rebuild after editing _schema.ts must see the new file). */
+export function clearContentSchemaCache(): void {
+  schemaCache.clear();
+}
+
+export interface ScanContentOptions {
+  /** What a schema failure does: fail the build (default) or warn and keep the entry as parsed. */
+  schemaErrors?: "throw" | "warn";
+}
+
 /** Scan src/content/<collection>/*.md into entries (slug = filename). */
-export function scanContentDir(contentDir: string): Record<string, ContentEntry[]> {
+export function scanContentDir(contentDir: string, opts: ScanContentOptions = {}): Record<string, ContentEntry[]> {
   const collections: Record<string, ContentEntry[]> = {};
   if (!fs.existsSync(contentDir)) return collections;
+  const onError = opts.schemaErrors ?? (process.env.rosetack_CONTENT_SCHEMA === "warn" ? "warn" : "throw");
+  const schemaErrors: string[] = [];
   for (const coll of fs.readdirSync(contentDir, { withFileTypes: true })) {
     if (!coll.isDirectory()) continue;
     const entries: ContentEntry[] = [];
     const dir = path.join(contentDir, coll.name);
+    const schemaFile = schemaFileFor(contentDir, coll.name, dir);
+    const schema = schemaFile ? loadContentSchema(schemaFile) : null;
     for (const f of fs.readdirSync(dir)) {
       if (!f.endsWith(".md")) continue;
-      const raw = fs.readFileSync(path.join(dir, f), "utf-8");
-            const { frontmatter, body } = parseFrontmatter(raw);
+      const file = path.join(dir, f);
+      const raw = fs.readFileSync(file, "utf-8");
+      const { frontmatter, body } = parseFrontmatter(raw);
       if (String(frontmatter.draft ?? "").toLowerCase() === "true") continue;
       const slug = f.replace(/\.md$/, "");
+      let meta: Record<string, unknown> = frontmatter;
+      if (schema) {
+        const r = schema.parse({ ...frontmatter, slug }, slug);
+        if (r.ok) {
+          const parsed = r.value as Record<string, unknown>;
+          meta = { ...frontmatter, ...parsed };
+        } else {
+          const where = `${path.relative(process.cwd(), file) || file}`;
+          const msg = `${where}: ${r.error}`;
+          if (onError === "throw") schemaErrors.push(msg);
+          else console.warn(`rosetack content schema: ${msg}`);
+        }
+      }
       const html = renderMarkdown(body);
       const words = body.replace(/[#*`\[\]()>-]/g, " ").split(/\s+/).filter(Boolean).length;
       const headings: { level: number; text: string; id: string }[] = [];
@@ -139,12 +233,12 @@ export function scanContentDir(contentDir: string): Record<string, ContentEntry[
         return `<h${lvl} id="${id}">${txt}</h${lvl}>`;
       });
       entries.push({
-        slug, frontmatter,
+        slug, frontmatter: meta,
         body, html: tocHtml,
         readingTime: Math.max(1, Math.round(words / 200)),
         wordCount: words,
         toc: headings,
-        excerpt: String(frontmatter.summary ?? "") || (html.match(/<p>([\s\S]*?)<\/p>/)?.[1] ?? "").replace(/<[^>]+>/g, "").slice(0, 160),
+        excerpt: String(meta.summary ?? "") || (html.match(/<p>([\s\S]*?)<\/p>/)?.[1] ?? "").replace(/<[^>]+>/g, "").slice(0, 160),
       });
     }
     entries.sort((a, b) =>
@@ -152,7 +246,32 @@ export function scanContentDir(contentDir: string): Record<string, ContentEntry[
     );
     collections[coll.name] = entries;
   }
+  if (schemaErrors.length) {
+    throw new Error(`rosetack content schema:\n  ${schemaErrors.join("\n  ")}`);
+  }
   return collections;
+}
+
+/**
+ * The generated TS declarations for every collection schema - a `declare
+ * global` augmentation the compiler writes to src/.rosetack/content.ts. An
+ * empty string when no collection has a schema.
+ */
+export function contentTypeDeclarations(contentDir: string): string {
+  if (!fs.existsSync(contentDir)) return "";
+  const lines: string[] = [];
+  for (const coll of fs.readdirSync(contentDir, { withFileTypes: true })) {
+    if (!coll.isDirectory()) continue;
+    const dir = path.join(contentDir, coll.name);
+    const schemaFile = schemaFileFor(contentDir, coll.name, dir);
+    if (!schemaFile) continue;
+    const schema = loadContentSchema(schemaFile);
+    lines.push(`    ${JSON.stringify(coll.name)}: ${schema.tsType()};`);
+  }
+  if (!lines.length) return "";
+  return "// GENERATED by rosetack build - do not edit.\n" +
+    "declare global {\n  interface RosetackContentCollections {\n" +
+    lines.join("\n") + "\n  }\n}\nexport {};\n";
 }
 
 /** Prev/next navigation within a collection (date-descending order). */

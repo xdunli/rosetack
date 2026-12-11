@@ -71,7 +71,10 @@ Rules the compiler enforces (breaking one fails the build):
   {#key expr}...{/key} (re-creates the
   body whenever expr changes), {#boundary}...{:fallback}...{/boundary} (the
   fallback renders on a throw; {$boundaryError()?.message} reads the caught
-  error),   {#island name="x"}...{/island} (partial hydration) and
+  error),   {#island name="x"}...{/island} (partial hydration; hydrate="visible"
+  | "idle" | "media" with media="(max-width: 600px)" | "only" with an optional
+  fallback="..." noscript text; client:visible / client:idle / client:media /
+  client:only are aliases, and only wins when combined) and
   {#defer}...{/defer} (progressive render; hold=N keeps the skeleton up at
   least N ms), and {#await promise}...{:then value}...{:catch error}...{/await}
   (the server renders the pending branch, the client flips to the resolved

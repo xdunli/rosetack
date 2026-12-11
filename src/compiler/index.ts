@@ -1719,6 +1719,8 @@ function clientEvidence(input: {
   if (/\$action:/.test(template)) add('a form bound to a client dispatch ($action)', usageLoc(filePath, source, /\$action:/, /\son:[a-z]+/));
   if (input.deferCount > 0) add('{#defer} progressive content', usageLoc(filePath, source, /\{#defer\b/));
   if (input.awaitCount > 0) add('{#await} async block', usageLoc(filePath, source, /\{#await\b/));
+  // client:only has no SSR body at all - the document is empty without the bundle.
+  if (/\bonlyIsland\s*\(/.test(input.compiledTemplate)) add('a client:only island', usageLoc(filePath, source, /\{#island\b/));
   const scriptCode = maskCommentsAndStrings(rawScript);
   for (const api of ['onMount', 'onCleanup', 'refresh', 'adopt', '$effect', '$action']) {
     const re = new RegExp(`(?<![\\w$])${reEscape(api)}\\s*\\(`);
@@ -4804,6 +4806,73 @@ function maskHeadComments(head: string): string {
 }
 
 /**
+ * One island opener's directives: {#island name="x" hydrate="media"
+ * media="(max-width: 600px)" fallback="Enable JS"} plus the Astro-style
+ * client:* aliases (client:visible, client:idle, client:media="...",
+ * client:only). Returns [name, mode, media, fallback] or null when the head
+ * is not island directives at all.
+ *
+ * Precedence is explicit: only > media > visible > idle. A directive that
+ * needs a value but has none (hydrate="media" without media=) is a compile
+ * error naming the fix, not a silently-immediate island.
+ */
+function parseIslandHead(head: string): string[] | null {
+  const attrs = new Map<string, string>();
+  const attrRe = /([A-Za-z_][\w:-]*)(?:\s*=\s*"([^"]*)")?/g;
+  let consumed = 0;
+  let m: RegExpExecArray | null;
+  while ((m = attrRe.exec(head))) {
+    if (head.slice(consumed, m.index).trim()) return null;
+    consumed = attrRe.lastIndex;
+    attrs.set(m[1], m[2] ?? 'true');
+  }
+  if (head.slice(consumed).trim()) return null;
+  if (attrs.size === 0 && head.trim()) return null;
+
+  const hydrate = attrs.get('hydrate') ?? '';
+  const known = new Set(['visible', 'idle', 'media', 'only']);
+  if (hydrate && !known.has(hydrate)) {
+    throw new RoseError(
+      'E-TEMPLATE',
+      `{#island ... hydrate="${hydrate}"} is not an island mode`,
+      { file: sourceFilePath, hint: `use hydrate="visible" (scroll into view), "idle" (browser idle), "media" (with media="...") or "only" (client-mounted, no SSR body)` },
+    );
+  }
+  for (const key of attrs.keys()) {
+    if (!key.startsWith('client:')) continue;
+    const mode = key.slice('client:'.length);
+    if (!known.has(mode)) {
+      throw new RoseError(
+        'E-TEMPLATE',
+        `{#island ... ${key}} is not an island directive`,
+        { file: sourceFilePath, hint: `use client:visible, client:idle, client:media="..." or client:only` },
+      );
+    }
+  }
+
+  // A valueless directive parses as "true"; a media query is never that.
+  const mediaRaw = attrs.get('media') ?? attrs.get('client:media') ?? '';
+  const media = mediaRaw === 'true' ? '' : mediaRaw;
+  const wantsMedia = hydrate === 'media' || attrs.has('client:media') || mediaRaw !== '';
+  const wantsOnly = hydrate === 'only' || attrs.has('client:only');
+  // only wins over every other mode; media wins over visible/idle.
+  const mode = wantsOnly ? 'only'
+    : wantsMedia ? 'media'
+      : hydrate === 'idle' || attrs.has('client:idle') ? 'idle'
+        : hydrate === 'visible' || attrs.has('client:visible') ? 'visible'
+          : '';
+  if (mode === 'media' && !media.trim()) {
+    throw new RoseError(
+      'E-TEMPLATE',
+      `{#island ... hydrate="media"} needs a media query`,
+      { file: sourceFilePath, hint: `write media="(max-width: 600px)" (or client:media="...") - the island's JS loads the first time the query matches` },
+    );
+  }
+  const fallback = attrs.get('fallback') ?? attrs.get('noscript') ?? '';
+  return [attrs.get('name') ?? '', mode, media, fallback];
+}
+
+/**
  * The capture groups of one block opener's head (everything between the
  * braces), in the order findBlock's callers destructure them, or null when
  * the head is not a valid opener of this kind (findBlock then moves on to
@@ -4825,10 +4894,7 @@ function parseBlockHead(kind: 'if' | 'each' | 'boundary' | 'island' | 'snippet',
     return m ? [m[1], m[2], m[3] ?? '', m[4] ?? ''] : null;
   }
   if (kind === 'boundary') return [head];
-  if (kind === 'island') {
-    const m = /^\s*(?:name="([^"]*)")?(?:\s*hydrate="([^"]*)")?\s*$/.exec(head);
-    return m ? [m[1] ?? '', m[2] ?? ''] : null;
-  }
+  if (kind === 'island') return parseIslandHead(head);
   const m = /^\s*(\w+)(?:\s*\(([\s\S]+)\))?\s*$/.exec(head);
   return m ? [m[1], m[2] ?? ''] : null;
 }
@@ -5462,16 +5528,27 @@ function compileTemplate(
       const iidExpr = `(${iidBase} + ${JSON.stringify('/c' + tag.start)}${rowExpr ? ` + (${rowExpr})` : ''})`;
       result += `${acc} += ${tag.name}(${closes}, ${childrenArg}, { ${propsObj} }, { ${slotFns.join(', ')} }, ${iidExpr});\n`;
     } else if (earliest.type === 'island') {
-      const [, name, hydrate, content] = earliest.match;
+      const [, name, mode, media, fallback, content] = earliest.match;
       const before = src.slice(cursor, earliest.index);
       if (before) result += emitChunk(before, acc, closes, scope);
-      const hydrateAttr = hydrate === 'visible' || hydrate === 'idle'
-        ? ` data-rv-island-hydrate="${hydrate}"`
-        : '';
-      result += `${acc} += ${JSON.stringify(`<div data-rv-island="${name || ''}"${hydrateAttr}>`)};\n`;
-      const inner = compileTemplate(content.trim(), 'h', '__c', scope, depth + 1, markers, comps, islandDepth + 1, iidBase, rowExpr);
-      result += inner;
-      result += `${acc} += '</div>';\n`;
+      if (mode === 'only') {
+        // client:only - the SSR document carries the wrapper, the noscript
+        // fallback and nothing else; the body is a closure the client mounts.
+        const id = nextId();
+        const inner = compileTemplate(content.trim(), 'h', '__c', '__s', depth + 1, markers, comps, islandDepth + 1, iidBase, rowExpr);
+        result += `const __ib${id} = (__c, __s) => { let h = ''; ${inner} return h; };\n`;
+        result += `${acc} += onlyIsland(${closes}, ${JSON.stringify(name || '')}, __ib${id}, ${scope ?? 'undefined'}, ${JSON.stringify(fallback)});\n`;
+      } else {
+        const hydrateAttr = mode === 'visible' || mode === 'idle'
+          ? ` data-rv-island-hydrate="${mode}"`
+          : mode === 'media'
+            ? ` data-rv-island-hydrate="media" data-rv-island-media="${media}"`
+            : '';
+        result += `${acc} += ${JSON.stringify(`<div data-rv-island="${name || ''}"${hydrateAttr}>`)};\n`;
+        const inner = compileTemplate(content.trim(), 'h', '__c', scope, depth + 1, markers, comps, islandDepth + 1, iidBase, rowExpr);
+        result += inner;
+        result += `${acc} += '</div>';\n`;
+      }
       cursor = earliest.index + earliest.match[0].length;
     } else {
       const [, expr] = earliest.match;
@@ -5965,7 +6042,7 @@ const INLINE_IMG_MAX = 8192;
 const INLINE_SVG_MAX = 16384;
 
 import { readImageSize } from "../cli/image-size";
-import { scanContentDir } from "../cli/content";
+import { scanContentDir, contentTypeDeclarations } from "../cli/content";
 
 /**
  * in public/) become a sorted srcset on the URL-kept <img>. Zero-dependency
@@ -6080,7 +6157,7 @@ function compileSlot(acc: string): string {
   return `${acc} += String(children);\n`;
 }
 
-const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
+const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
 
 /** The data layer is server-only, so it has its own entry (buildDir/data.js)
  *  instead of riding the isomorphic runtime: that keeps $db - and node:sqlite -
@@ -6698,6 +6775,9 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   const contentSrcCands = [path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'content.ts'), path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'cli', 'content.ts')];
   const contentSrc = contentSrcCands.find((c) => fs.existsSync(c)) ?? contentSrcCands[0];
   fs.copyFileSync(contentSrc, path.join(buildDir, 'content-md.ts'));
+  // content.ts imports its schema builder; the copied pair must stay together.
+  const schemaSrc = path.join(path.dirname(contentSrc), 'content-schema.ts');
+  if (fs.existsSync(schemaSrc)) fs.copyFileSync(schemaSrc, path.join(buildDir, 'content-schema.ts'));
 
   const runtimePlugins = plugins.filter((p) => p && (p.onRequest || p.onResponse));
   if (runtimePlugins.length > 0) {
@@ -8310,6 +8390,23 @@ export { installContextStore };
     } catch {
       await fs.promises.writeFile(routesPath, srcLines);
     }
+    // Content collection types from each _schema.ts (a global augmentation, so
+    // pages get __rosetackContent.list('posts') typed without an import).
+    const contentPath = path.join(outDirTs, "content.ts");
+    const contentTypes = contentTypeDeclarations(path.join(root, "src", "content"));
+    try {
+      if (contentTypes) {
+        try {
+          if (await fs.promises.readFile(contentPath, "utf8") !== contentTypes) {
+            await fs.promises.writeFile(contentPath, contentTypes);
+          }
+        } catch {
+          await fs.promises.writeFile(contentPath, contentTypes);
+        }
+      } else {
+        await fs.promises.rm(contentPath, { force: true });
+      }
+    } catch { /* stale declarations are harmless; never fail the build over them */ }
   } catch { /* types are a convenience: never fail the build over them */ }
 
   await fs.promises.writeFile(path.join(buildDir, 'server-entry.js'), serverEntry);
@@ -8422,7 +8519,7 @@ reportVitals();
   const clientEntryFor = (v: { imports: string; routes: string; publish: string; nav: string; notFoundTable: string; errorRender: string; prefetchDoor?: string }): string => `
 ${v.imports}
 ${onErrorBlock}
-import { state, setState, resumeState, clearRequestState, resetEffects, wire, isolateStateAsync, restoreState, setRefreshHook, clearMounts, flushMounts, adoptCleanups, handlers, setActionDispatcher, setLocales, setLocalePacks, ensureLocale, isLocale, localeDir, setPrefetchOverride, serializeState, setFxOwner, resetContainerFx, clearHead, esc, applyStorePatch } from './runtime.js';
+import { state, setState, resumeState, clearRequestState, resetEffects, wire, islandActive, isolateStateAsync, restoreState, setRefreshHook, clearMounts, flushMounts, adoptCleanups, handlers, setActionDispatcher, setLocales, setLocalePacks, ensureLocale, isLocale, localeDir, setPrefetchOverride, serializeState, setFxOwner, resetContainerFx, clearHead, esc, applyStorePatch } from './runtime.js';
 ${v.publish}
 ${compiled.some((c) => c.usesStore) ? `
 // Live store channel: an app that reads a shared $store() keeps one EventSource to
@@ -8677,7 +8774,9 @@ function bindEvents(container) {
       try {
         while (node && container.contains(node) && !inInnerContainer(node)) {
           const fn = node.getAttribute('data-on-' + ev);
-          if (fn) {
+          // A deferred island is inert until it fires; the delegated listener is
+          // document-level and must not bypass the island's schedule.
+          if (fn && islandActive(node)) {
             Object.defineProperty(e, 'currentTarget', { value: node, configurable: true });
             if (fn.startsWith('$action:')) {
               $action(fn.slice(8), e);

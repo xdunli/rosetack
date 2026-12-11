@@ -1633,6 +1633,60 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   document.getElementById('__rosetack_state')?.remove();
 }
 
+// island modes: client:media gates the JS on the query; client:only has no SSR body.
+{
+  document.getElementById('__rosetack_state')?.remove();
+  const modesPage = await renderPage('/island-modes');
+  assert(!modesPage.html.includes('only-island'), 'islands: client:only ships no SSR body');
+  assert(modesPage.html.includes('The widget needs JavaScript'), 'islands: client:only ships its noscript fallback');
+  assert(modesPage.html.includes('data-rv-island-media="(max-width: 600px)"'), 'islands: the media island carries its query');
+  assert(modesPage.html.includes('media-island'), 'islands: an unmatched media island still SSRs its visible content');
+
+  const listeners: Array<(e: { matches: boolean }) => void> = [];
+  const media = {
+    matches: false,
+    addEventListener: (_: string, cb: (e: { matches: boolean }) => void) => listeners.push(cb),
+    removeEventListener: (_: string, cb: (e: { matches: boolean }) => void) => {
+      const i = listeners.indexOf(cb);
+      if (i >= 0) listeners.splice(i, 1);
+    },
+  };
+  (globalThis as any).matchMedia = (q: string) => {
+    assert(q === '(max-width: 600px)', 'islands: matchMedia receives the authored query');
+    return media;
+  };
+
+  const modesState = document.createElement('script');
+  modesState.id = '__rosetack_state';
+  modesState.textContent = modesPage.state;
+  document.body.appendChild(modesState);
+  appEl.innerHTML = modesPage.html;
+  await start(appEl, '/island-modes', true);
+
+  const onlyWrap = () => appEl.querySelector('[data-rv-island="only"]')!;
+  assert(onlyWrap().querySelector('.only-island') !== null, 'islands: client:only mounts its body on the client');
+  const onlyBtn = onlyWrap().querySelector('[data-on-click="bump"]') as any;
+  const onlyBefore = onlyWrap().textContent!;
+  onlyBtn.click();
+  await tick();
+  assert(onlyWrap().textContent !== onlyBefore && onlyWrap().textContent!.includes('1'), 'islands: the mounted only island is interactive');
+
+  const mediaWrap = appEl.querySelector('[data-rv-island="media"]')!;
+  const mediaBtn = mediaWrap.querySelector('[data-on-click="bump"]') as any;
+  const beforeMedia = onlyWrap().textContent!;
+  mediaBtn.click();
+  await tick();
+  assert(onlyWrap().textContent === beforeMedia, 'islands: an unmatched media island loads no JS (the click is inert)');
+  assert(listeners.length === 1, 'islands: an unmatched media island subscribes to the query');
+  listeners[0]!({ matches: true });
+  assert(listeners.length === 0, 'islands: the first match disconnects the listener');
+  mediaBtn.click();
+  await tick();
+  assert(onlyWrap().textContent !== beforeMedia, 'islands: a matched media island wires its JS');
+  delete (globalThis as any).matchMedia;
+  document.getElementById('__rosetack_state')?.remove();
+}
+
 {
   await start(appEl, '/deftest', false);
   assert(appEl.textContent!.includes('骨架之后的内容'), 'T10: split pjax renders the defer page shell');

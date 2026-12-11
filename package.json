@@ -43,6 +43,10 @@
     "rosetack": "dist-cli/rosetack.mjs"
   },
   "exports": {
+    "./content": {
+      "types": "./src/types/content.d.ts",
+      "default": "./dist-cli/content.mjs"
+    },
     "./edge": "./dist-cli/edge.mjs",
     "./runtime": {
       "types": "./src/types/runtime.d.ts",
@@ -84,8 +88,10 @@
     "src/types/compiler.d.ts",
     "src/types/export.d.ts",
     "src/types/pqc.d.ts",
+    "src/types/content.d.ts",
     "src/cli/compression.ts",
     "src/cli/content.ts",
+    "src/cli/content-schema.ts",
     "src/cli/edge.ts",
     "src/cli/hot-vary.ts",
     "src/cli/limit.ts",

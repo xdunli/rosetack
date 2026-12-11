@@ -1,0 +1,28 @@
+<script>
+  let count = $state(0);
+  function bump() { $setState('count', count() + 1); }
+</script>
+
+<head>
+  <title>Island modes - RoseTack</title>
+  <meta name="description" content="client:media and client:only islands: JS loads only when the media query matches, and an only island has no SSR body.">
+</head>
+
+<div class="island-modes">
+  <h1>Island modes</h1>
+  <p class="outside">This paragraph is static: no marker, no JS.</p>
+
+  {#island name="media" hydrate="media" media="(max-width: 600px)"}
+    <div class="media-island">
+      <p>Media island: the JS loads only under 600px.</p>
+      <button on:click={bump}>media bump</button>
+    </div>
+  {/island}
+
+  {#island name="only" hydrate="only" fallback="The widget needs JavaScript"}
+    <div class="only-island">
+      <p>Only island, mounted on the client: {count()}</p>
+      <button on:click={bump}>only bump</button>
+    </div>
+  {/island}
+</div>

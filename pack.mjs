@@ -43,6 +43,7 @@ const entries = [
   ['src/cli/index.ts', `${OUT}/rosetack.mjs`, true],
   ['src/cli/edge.ts', `${OUT}/edge.mjs`, false],
   ['src/cli/test.ts', `${OUT}/test.mjs`, false],
+  ['src/cli/content-schema.ts', `${OUT}/content.mjs`, false],
   ['src/runtime/index.ts', `${OUT}/runtime.mjs`, false],
   ['src/data/index.ts', `${OUT}/data.mjs`, false],
   ['src/compiler/index.ts', `${OUT}/compiler.mjs`, false],

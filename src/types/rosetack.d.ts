@@ -205,6 +205,9 @@ declare var __rosetackKvApi: {
   kvMemo: typeof $kv;
 };
 
+/** Augmented by the generated src/.rosetack/content.ts from each collection's _schema.ts. */
+interface RosetackContentCollections {}
+
 interface rosetackContentEntry {
   slug: string;
   title?: string;
@@ -219,10 +222,17 @@ interface rosetackContentEntry {
   [key: string]: unknown;
 }
 
+// Before any schema is generated the interface is empty: keep the loose string
+// API so a project without schemas still typechecks.
+type rosetackContentCollection = keyof RosetackContentCollections extends never ? string : keyof RosetackContentCollections;
+type rosetackContentMeta<C extends string> = C extends keyof RosetackContentCollections
+  ? { slug: string } & RosetackContentCollections[C]
+  : { slug: string } & Record<string, unknown>;
+
 declare var __rosetackContent: {
-  list(coll: string, filter?: { tag: string }): Array<Record<string, unknown>>;
-  rss(coll: string, opts: { title: string; origin: string; description: string }): string;
-  get(coll: string, slug: string, vars?: Record<string, string>): rosetackContentEntry | null;
+  list<C extends rosetackContentCollection>(coll: C, filter?: { tag: string }): Array<rosetackContentMeta<C>>;
+  rss(coll: rosetackContentCollection, opts: { title: string; origin: string; description: string }): string;
+  get<C extends rosetackContentCollection>(coll: C, slug: string, vars?: Record<string, string>): (rosetackContentMeta<C> & rosetackContentEntry) | null;
 };
 
 declare var __rosetackExtras: {
