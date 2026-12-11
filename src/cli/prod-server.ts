@@ -21,7 +21,7 @@ import { pickContentEncoding, shouldCompressResponse } from './compression.js';
 import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
 import { CacheIndex, installRevalidateHost } from './cache-index.js';
-import { KeyedInflight } from './coalesce.js';
+import { KeyedInflight, coalesceTimeout, isCoalesceTimeout, type CoalesceScope } from './coalesce.js';
 
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
 const brotliFast = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } };
@@ -206,9 +206,79 @@ if (shouldWarm) ready.then(async (h) => {
 }).catch((e) => console.error('[rosetack] warm loop aborted:', (e as Error)?.stack ?? e));
 
 const hotCache = new Map<string, { raw: Buffer; br?: Buffer; gzip?: Buffer; headers: Record<string, string | string[]>; etag: string; fetchedAt: number; status?: number; refreshing?: boolean }>();
-// Same-request coalescing: a cold key under a burst renders once. Keyed like the
-// hot cache (pathname + variance), so two different representations never merge.
-const inflightRenders = new KeyedInflight<{ response: Response; store: Record<string, unknown> }>();
+
+/** One edge render, buffered so every coalesced waiter can replay it. A Response
+ *  body is single-use, so the shared object can never be the Response itself. */
+interface RenderedBuffer {
+  kind: 'buffer';
+  status: number;
+  /** The app's response headers, framing/Date/encoding excluded. */
+  head: Record<string, string | string[]>;
+  setCookies: string[];
+  raw: Buffer | null;
+  /** The encoded variants, memoized once for every waiter. */
+  memo: { raw: Buffer; br?: Buffer; gzip?: Buffer } | null;
+  etag: string;
+  /** The render's own cache tags (rule tags are added by fillHot). */
+  tags: string[];
+  /** Safe to hand to another anonymous request: no Set-Cookie, no nonce. */
+  shared: boolean;
+}
+interface RenderedStream {
+  kind: 'stream';
+  status: number;
+  response: Response;
+  shared: false;
+}
+type Rendered = RenderedBuffer | RenderedStream;
+
+/** A header writer for a buffered render's header snapshot. */
+function headToHeaders(head: Record<string, string | string[]>): Headers {
+  const out = new Headers();
+  for (const [k, v] of Object.entries(head)) {
+    if (Array.isArray(v)) for (const one of v) out.append(k, one);
+    else out.set(k, v);
+  }
+  return out;
+}
+
+/**
+ * The coalescing key: the full request target (path + query), the cookie and the
+ * negotiated dimensions. The hot cache drops the query on purpose (tag
+ * invalidation matches on the pathname), but a render may read it through
+ * `$query()`, so two different query strings are two different renders.
+ */
+function coalesceKey(target: string, cookieHeader: string, dims: string[]): string {
+  return target + '|' + fnv1a32(cookieHeader + '\u0000' + dims.join('\u0000'));
+}
+
+/**
+ * One same-request-coalescing registry for this process. The key is the hot
+ * cache's representation key (pathname, cookie, negotiated dimensions) plus the
+ * query string: the hot key deliberately drops the query for invalidation
+ * matching, but a render may read it through $query(), so two different query
+ * strings are two different representations here.
+ *
+ * Visibility is deliberately small: an opt-in dev log (ROSETACK_COALESCE_LOG=1)
+ * plus counters on the registry itself for a DevTools-style probe. No header,
+ * no new route, no public API.
+ *
+ * Built on first use, not at module load: a timeout in `dist/.env` is only on
+ * process.env after the env loader below has run (it runs near the server
+ * construction, well before the first request can reach this).
+ */
+let inflightRendersCell: KeyedInflight<Rendered> | null = null;
+function inflightRenders(): KeyedInflight<Rendered> {
+  if (!inflightRendersCell) {
+    const log = process.env.ROSETACK_COALESCE_LOG === '1';
+    inflightRendersCell = new KeyedInflight<Rendered>({
+      timeoutMs: coalesceTimeout(),
+      onJoin: (key) => { if (log) console.log('[rosetack] coalesce join', key); },
+      onTimeout: (key) => { if (log) console.warn('[rosetack] coalesce timeout', key); },
+    });
+  }
+  return inflightRendersCell;
+}
 const HOT_CACHE_MAX = 300;
 function hotCacheEvict(): void {
   while (hotCache.size >= HOT_CACHE_MAX) {
@@ -388,10 +458,24 @@ function hotVaryNames(target: string): string[] {
   return mod?.hotVaryFor?.(target.split('?')[0]!) ?? [];
 }
 
+/** A read-only header view over a buffered header snapshot (or a live Headers). */
+interface HeaderBag {
+  get(name: string): string | null;
+}
+function headerBag(head: Record<string, string | string[]>): HeaderBag {
+  return {
+    get(name: string): string | null {
+      const v = head[name.toLowerCase()];
+      if (v === undefined) return null;
+      return Array.isArray(v) ? v.join(', ') : v;
+    },
+  };
+}
+
 // A response that declares it must not be STORED by a shared cache - or that varies on a
 // dimension the key does not carry …
-function refusesStore(response: Response, carried: string[] = []): boolean {
-  const cc = (response.headers.get('cache-control') || '').toLowerCase();
+function refusesStore(response: HeaderBag, carried: string[] = []): boolean {
+  const cc = (response.get('cache-control') || '').toLowerCase();
   for (const part of cc.split(',')) {
     const eq = part.indexOf('=');
     const name = (eq < 0 ? part : part.slice(0, eq)).trim();
@@ -401,7 +485,7 @@ function refusesStore(response: Response, carried: string[] = []): boolean {
     if (name === 'no-store' || name === 'private' || name === 'no-cache' || name === 'must-revalidate') return true;
     if (name === 'max-age' && value !== '' && Number(value) === 0) return true;
   }
-  const vary = response.headers.get('vary');
+  const vary = response.get('vary');
   if (vary) {
     for (const dim of vary.split(',')) {
       const d = dim.trim().toLowerCase();
@@ -428,7 +512,7 @@ async function refetchHot(pathname: string, cookieHeader: string, dims: string[]
   const response = await runIsolatedIn(store, () => handle!(new Request('http://localhost' + pathname, { headers })));
   const csp = response.headers.get('content-security-policy') || '';
   const key = hotKey(pathname, cookieHeader, dims);
-  if (!cacheable(response.status) || csp.includes('nonce-') || refusesStore(response, names)) {
+  if (!cacheable(response.status) || csp.includes('nonce-') || refusesStore(response.headers, names)) {
     hotCache.delete(key);
     return;
   }
@@ -461,20 +545,26 @@ async function refetchHot(pathname: string, cookieHeader: string, dims: string[]
   if (tags.length) cacheIndex.record(pathname, [...new Set(tags)], epoch);
 }
 
-// In-flight warm dedup: a cookieless GET storm against an empty cache used to replay the
-// whole warmList per request (the re-warm trigger has no in-flight set) …
-const warming = new Set<string>();
+// The warm/ISR rebuild lane shares the same registry contract as the request
+// path, but with no waiter bound: a background refresh has no client waiting on
+// it, so it must not be abandoned halfway. Keyed by the hot representation key
+// (the warm render is synthetic: no query, and its dims are the entry's), with
+// the generation/epoch as the join generation: a request that started after an
+// invalidation never rides a warm render that started before it, while the old
+// render may still finish - its write-back is refused by refetchHot's own check.
+const inflightWarms = new KeyedInflight<void>({ timeoutMs: 0 });
 function warmHot(pathname: string, cookieHeader: string, dims: string[], names: string[]): void {
   const wkey = hotKey(pathname, cookieHeader, dims);
-  if (warming.has(wkey)) return;
-  warming.add(wkey);
-  refetchHot(pathname, cookieHeader, dims, names)
+  void inflightWarms.run(
+    `warm:${wkey}`,
+    () => refetchHot(pathname, cookieHeader, dims, names),
+    { generation: `${hotGen}:${cacheIndex.currentEpoch()}` },
+  )
     .catch(() => {
       const e = hotCache.get(wkey);
       if (e) { e.refreshing = false; e.fetchedAt = Date.now() - HOT_TTL + 2000; }
     })
     .finally(() => {
-      warming.delete(wkey);
       const e = hotCache.get(wkey);
       if (e) e.refreshing = false;
     });
@@ -528,28 +618,41 @@ function cacheable(status: number): boolean {
   return status === 200 || status === 404;
 }
 
-function fillHot(pathname: string, cookieHeader: string, dims: string[], names: string[], response: Response, memo: { raw: Buffer; br?: Buffer; gzip?: Buffer }, etag: string, gen: number, epoch: number, tags: string[]): void {
-  // The render behind this response may predate an invalidation that landed while it ran
-  // (the request path awaits the body and the compression before storing).
+function fillHot(
+  pathname: string,
+  cookieHeader: string,
+  dims: string[],
+  names: string[],
+  status: number,
+  head: Record<string, string | string[]>,
+  setCookies: string[],
+  memo: { raw: Buffer; br?: Buffer; gzip?: Buffer },
+  etag: string,
+  gen: number,
+  epoch: number,
+  tags: string[],
+): void {
+  // The render behind these bytes may predate an invalidation that landed while it ran.
   if (gen !== hotGen || epoch !== cacheIndex.currentEpoch()) return;
-  if (!cacheable(response.status)) return;
-  const csp = response.headers.get('content-security-policy') || '';
+  if (!cacheable(status)) return;
+  const bag = headerBag(head);
+  const csp = bag.get('content-security-policy') || '';
   if (csp.includes('nonce-')) return;
   // The declared cacheability contract (BUG.md AB): a response that says it must not be
   // stored, or that varies on a dimension the key does not carry …
-  if (refusesStore(response, names)) return;
-  if (response.status === 404 && hotCache.size >= HOT_CACHE_MAX) return;
-  // set-cookie is a list header: forEach delivers it per value, so a plain object
-  // assignment keeps only the last one.
-  const head: Record<string, string | string[]> = {};
-  const cookies = response.headers.getSetCookie?.() ?? [];
-  response.headers.forEach((v, k) => { if (k !== 'content-length' && k !== 'date' && k !== 'content-encoding') { if (cookies.length && k.toLowerCase() === 'set-cookie') return; head[k] = v; } });
-  if (cookies.length) head['set-cookie'] = cookies;
+  if (refusesStore(bag, names)) return;
+  if (status === 404 && hotCache.size >= HOT_CACHE_MAX) return;
   // AC (BUG.md): a Set-Cookie replayed from the anonymous (empty-cookie) key is a
   // cross-visitor leak - session fixation, or a shared, readable CSRF token.
-  if (!cookieHeader && cookies.length) return;
+  if (!cookieHeader && setCookies.length) return;
   hotCacheEvict();
-  hotCache.set(hotKey(pathname, cookieHeader, dims), { ...memo, headers: head, etag, fetchedAt: Date.now(), status: response.status });
+  hotCache.set(hotKey(pathname, cookieHeader, dims), {
+    ...memo,
+    headers: head,
+    etag,
+    fetchedAt: Date.now(),
+    status,
+  });
   const allTags = [...tags, ...ruleTags(pathname.split('?')[0]!)];
   if (allTags.length) cacheIndex.record(pathname, [...new Set(allTags)], epoch);
 }
@@ -951,47 +1054,123 @@ const server = createHttpServer(async (req, res) => {
     // render with a Cookie carries a session, and its store belongs to that one
     // visitor. A burst of crawlers or a launch storm is exactly the anonymous
     // case, and that is where N renders for one key hurt.
-    const renderOnce = (): Promise<{ response: Response; store: Record<string, unknown> }> =>
-      runIsolatedIn(renderStore, async () => ({ response: await handle!(withPeer(new Request(url, init))), store: { ...renderStore } }));
-    let response: Response;
-    try {
-      if (replayable && req.method === 'GET' && !cookieHeader) {
-        const shared = await inflightRenders.run(hotKey(hotTarget, cookieHeader, dims), renderOnce);
-        response = shared.response;
-      } else {
-        response = (await renderOnce()).response;
+    //
+    // The shared value is a BUFFERED render (a Response body is single-use), and
+    // every render runs in its own store: a joiner never sees the owner's render
+    // context. The real cache is filled by the OWNER of the in-flight entry,
+    // inside its own render, BEFORE the promise resolves: a joiner can never
+    // fill, and a timed-out (abandoned) task never writes back.
+    const coalesceGen = `${reqGen}:${reqEpoch}`;
+    /** Buffered form of one Response: everything a waiter needs to replay it. */
+    const bufferOf = async (response: Response, tags: string[], shared: boolean): Promise<Rendered> => {
+      const setCookies = response.headers.getSetCookie?.() ?? [];
+      const head: Record<string, string | string[]> = {};
+      response.headers.forEach((v, k) => {
+        const name = k.toLowerCase();
+        if (name === 'content-length' || name === 'date' || name === 'content-encoding') return;
+        if (setCookies.length && name === 'set-cookie') return;
+        head[name] = v;
+      });
+      const raw = response.body ? Buffer.from(await response.arrayBuffer()) : null;
+      return {
+        kind: 'buffer',
+        status: response.status,
+        head,
+        setCookies,
+        raw,
+        memo: raw ? { raw } : null,
+        etag: raw ? responseEtag(response, raw) : '',
+        tags,
+        shared,
+      };
+    };
+    /** A render that belongs to this request alone (cookie/HEAD/POST, or a join
+     *  whose owner's result turned out private). Never fills the cache here. */
+    const plainRender = async (): Promise<Rendered> => {
+      const response = await runIsolatedIn(renderStore, () => handle!(withPeer(new Request(url, init))));
+      if (isEventStream(response)) return { kind: 'stream', status: response.status, response, shared: false };
+      return bufferOf(response, tagsOfStore(renderStore), false);
+    };
+    /** The shared task: no Set-Cookie, no CSP nonce, no event stream may cross
+     *  requests. The fill happens only for the entry's owner, before it settles.
+     *  A failure rejects every waiter - no retry inside the shared task, because
+     *  a retry storm is exactly what coalescing exists to absorb; the next
+     *  request after the slot is cleared starts a fresh render. */
+    const sharedRender = async (scope: CoalesceScope): Promise<Rendered> => {
+      const store: Record<string, unknown> = {};
+      const response = await runIsolatedIn(store, () => handle!(withPeer(new Request(url, init))));
+      if (isEventStream(response)) return { kind: 'stream', status: response.status, response, shared: false };
+      const setCookies = response.headers.getSetCookie?.() ?? [];
+      const csp = response.headers.get('content-security-policy') || '';
+      // A CSP nonce is minted per response, and an anonymous Set-Cookie is a
+      // per-visitor artefact: neither may be replayed to another request.
+      const shared = setCookies.length === 0 && !csp.includes('nonce-');
+      const result = await bufferOf(response, tagsOfStore(store), shared);
+      if (scope.isCurrent() && !scope.wasAbandoned() && shared && result.kind === 'buffer' && result.raw && req.method === 'GET') {
+        // The generation/epoch captured by the owner's request: an invalidation
+        // that landed while the render ran refuses this write, exactly as before.
+        fillHot(hotTarget, cookieHeader, dims, names, result.status, result.head, result.setCookies, result.memo!, result.etag, reqGen, reqEpoch, result.tags);
       }
+      return result;
+    };
+    let rendered: Rendered;
+      if (replayable && req.method === 'GET' && !cookieHeader) {
+      try {
+        const owned = inflightRenders().runWithOwner(coalesceKey(hotTarget, cookieHeader, dims), sharedRender, { generation: coalesceGen });
+        if (owned.owner) {
+          rendered = await owned.promise;
+      } else {
+          const candidate = await owned.promise;
+          // A joiner may only replay a shareable result. The owner's private
+          // result (a Set-Cookie, a nonce, a stream) is consumed by its owner;
+          // this request renders its own copy.
+          rendered = candidate.kind === 'buffer' && candidate.shared ? candidate : await plainRender();
+      }
+      } catch (err) {
+        // A shared render that rejects reaches every waiter. A timeout is not
+        // retried: the task already had its whole budget - the request takes the
+        // ordinary 500 error path.
+        if (!isCoalesceTimeout(err)) console.warn('[rosetack] coalesced render failed:', (err as Error)?.message ?? err);
+        throw err;
+      }
+    } else {
+      try {
+        rendered = await plainRender();
     } catch (err) {
       if (!replayable) throw err;
       console.warn('[rosetack] render failed, retrying once:', (err as Error)?.message ?? err);
       await new Promise((r) => setTimeout(r, 200));
-      response = (await renderOnce()).response;
+        rendered = await plainRender();
     }
+    }
+    if (rendered.kind === 'stream') {
+      const response = rendered.response;
     res.statusCode = response.status;
-    // set-cookie is a list header: forEach delivers it per value and setHeader replaces, so
-    // a multi-cookie response (session + csrf, say) would keep only the last one.
+      // set-cookie is a list header: forEach delivers it per value and setHeader replaces.
     const setCookies = response.headers.getSetCookie?.() ?? [];
     response.headers.forEach((v, k) => { if (setCookies.length && k.toLowerCase() === 'set-cookie') return; res.setHeader(k, v); });
     if (setCookies.length) res.setHeader('set-cookie', setCookies);
+    cacheState(res, 'MISS');
+    addVary(res, 'Accept-Encoding');
+      const bytes = await pipeWebResponse(req, res, response, timeouts.writeTimeout);
+      writeAccessLine(req, res, bytes);
+      return;
+    }
+    res.statusCode = rendered.status;
+    for (const [k, v] of Object.entries(rendered.head)) res.setHeader(k, v);
+    if (rendered.setCookies.length) res.setHeader('set-cookie', rendered.setCookies);
     // The bytes below were just rendered by handle(), not read from hotCache.
     cacheState(res, 'MISS');
     // The bytes below are content-negotiated on Accept-Encoding, so a cache must know the
     // response varies by it.
     addVary(res, 'Accept-Encoding');
-    if (isEventStream(response)) {
-      const bytes = await pipeWebResponse(req, res, response, timeouts.writeTimeout);
-      writeAccessLine(req, res, bytes);
-      return;
-    }
     const accept = String(req.headers['accept-encoding'] ?? '');
-    const raw = response.body ? Buffer.from(await response.arrayBuffer()) : null;
-    if (raw) {
+    if (rendered.raw) {
       // AM (BUG.md): the validator is no longer HTML-only. A feed, a sitemap, a manifest
       // and a JSON API are documents a client revalidates too …
-      const etag = responseEtag(response, raw);
       // RFC 9110: a 304 must carry the validators a 200 would have carried.
-      res.setHeader('ETag', etag);
-      if (req.method === 'GET' && ifNoneMatch(req.headers['if-none-match'], etag)) {
+      res.setHeader('ETag', rendered.etag);
+      if (req.method === 'GET' && ifNoneMatch(req.headers['if-none-match'], rendered.etag)) {
         res.statusCode = 304;
         res.end();
         writeAccessLine(req, res, 0);
@@ -999,18 +1178,22 @@ const server = createHttpServer(async (req, res) => {
       }
       // Any compressible type is negotiated here, not only HTML; the size
       // threshold, q-values, event streams, ranges, and no-transform decide.
-      const memo: { raw: Buffer; br?: Buffer; gzip?: Buffer } = { raw };
-      const enc = shouldCompressResponse({ method: req.method, status: response.status, headers: response.headers, acceptEncoding: accept, bodyLength: raw.length })
-        ? pickEncoding(raw, accept)
+      const memo = rendered.memo ?? { raw: rendered.raw };
+      const enc = shouldCompressResponse({ method: req.method, status: rendered.status, headers: headToHeaders(rendered.head), acceptEncoding: accept, bodyLength: rendered.raw.length })
+        ? pickEncoding(rendered.raw, accept)
         : null;
-      const body = enc ? await encodedBodyAsync(memo, enc) : raw;
+      const body = enc ? await encodedBodyAsync(memo, enc) : rendered.raw;
       // The bytes are fully buffered, so the length is known: without it Node frames
       // the response as chunked, which reads as a stream on the wire.
       if (enc) {
         res.setHeader('Content-Encoding', enc);
       }
       res.setHeader('Content-Length', String(body.length));
-      if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, memo, etag, reqGen, reqEpoch, tagsOfStore(renderStore));
+      // A coalesced owner already filled the hot cache inside its shared render;
+      // a private render (cookie/HEAD/POST/retry) fills from its own bytes here.
+      if (!rendered.shared && req.method === 'GET') {
+        fillHot(hotTarget, cookieHeader, dims, names, rendered.status, rendered.head, rendered.setCookies, memo, rendered.etag, reqGen, reqEpoch, rendered.tags);
+      }
       res.end(body);
       writeAccessLine(req, res, body.length);
     } else {

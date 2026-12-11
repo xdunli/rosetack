@@ -592,7 +592,7 @@ Inside the window the file is read from disk. After expiry, the next request imm
 
 On-demand invalidation by tag or path (`revalidateTag`, `revalidatePath`, `POST /__rosetack/revalidate`) is covered in [docs/cache-invalidation.md](docs/cache-invalidation.md): pages declare `export const tags = ['posts', 'post:' + id]`, the build and the ISR/hot caches index path → tags under `dist/.rosetack/cache-index.json`, and one call drops every matching document so its next GET re-renders.
 
-A burst of identical cold requests renders once: the production server coalesces in-flight renders per representation key, shares failures with every waiter instead of replaying them from a cache, and never coalesces a request that carries a session. See [docs/request-coalescing.md](docs/request-coalescing.md).
+A burst of identical cold requests renders once: the production server coalesces in-flight renders per representation key plus query (never a session-carrying request), every waiter replays the same buffered bytes, failures reject every waiter and clear the slot at once, the 30 s waiter bound is measured from the render's start (`ROSETACK_COALESCE_TIMEOUT_MS`), and a request that saw an invalidation never rides a render started before it. See [docs/request-coalescing.md](docs/request-coalescing.md).
 
 <div align="center">
 

@@ -23,6 +23,7 @@ import { createEdgeHandler } from './edge.js';
 import { drainServer, runShutdownHooks } from './shutdown.js';
 import { requestOrigin } from './origin.js';
 import { hotVaryValues } from './hot-vary.js';
+import { KeyedInflight, type CoalesceScope } from './coalesce.js';
 import { watchTree } from './watch.js';
 import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
@@ -1145,12 +1146,22 @@ function nonceFor(ssrModule: any, pathname: string): string {
   return ssrModule.cspNonce?.(pathname) ? mintNonce() : '';
 }
 
-const isrBusy = new Set<string>();
+/**
+ * ISR background rebuild: one render per (route, generation). The in-flight
+ * registry replaces the old isrBusy set, so a burst of stale requests rides one
+ * rebuild instead of the first one winning and every other request re-queueing
+ * after it settles. No waiter bound applies (`timeoutMs: 0`): the rebuild is
+ * not a request, and a half-budgeted rebuild would write a late file.
+ *
+ * The generation participating in joining is the cache epoch: a request that
+ * saw an invalidation never joins a rebuild started before it. An abandoned
+ * old task may still finish; every write below re-checks the epoch first, so
+ * its bytes can never replace the post-invalidation file.
+ */
+const inflightIsr = new KeyedInflight<void>({ timeoutMs: 0 });
 function revalidateInBackground(routePath: string, filePath: string): void {
-  if (isrBusy.has(filePath)) return;
-  isrBusy.add(filePath);
   const epoch = cacheIndex.currentEpoch();
-  void (async () => {
+  void inflightIsr.run(`isr:${filePath}`, async (scope) => {
     try {
       const ssrModule = await loadServer();
       installContextStore(ssrModule);
@@ -1161,13 +1172,13 @@ function revalidateInBackground(routePath: string, filePath: string): void {
         if (page.status === 200) {
           // A revalidateTag/revalidatePath that landed while this render ran owns
           // the file now: its next request must rebuild, not adopt these bytes.
-          if (epoch !== cacheIndex.currentEpoch()) {
+          if (!scope.isCurrent() || scope.wasAbandoned() || epoch !== cacheIndex.currentEpoch()) {
             console.log(`rosetack: dropped a stale background render of ${routePath} (invalidated mid-render)`);
             return;
           }
           const html = getHtmlShell(page.html, page.state, page.head, page.csr !== false, page.lang, page.dir, '', page.shell !== false, ssrModule.sliceKeyFor?.(routePath) ?? null, (await loadConfig(SRC_DIR)).viewport ?? '');
           // The shell build awaits; an invalidation may have landed in that window.
-          if (epoch !== cacheIndex.currentEpoch()) {
+          if (!scope.isCurrent() || scope.wasAbandoned() || epoch !== cacheIndex.currentEpoch()) {
             console.log(`rosetack: dropped a stale background render of ${routePath} (invalidated before write)`);
             return;
           }
@@ -1187,10 +1198,8 @@ function revalidateInBackground(routePath: string, filePath: string): void {
       });
     } catch (err) {
       console.error('rosetack: background revalidation failed for', routePath, err instanceof Error ? err.message : err);
-    } finally {
-      isrBusy.delete(filePath);
     }
-  })();
+  }, { generation: epoch });
 }
 
 /** A request body is bounded. 1 MB holds any form and any JSON API call a
