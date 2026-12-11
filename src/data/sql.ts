@@ -31,29 +31,56 @@ export function columnSqlType(kind: ColumnKind): string {
 
 function defaultSql(value: unknown): string {
   if (value === null || value === undefined) return 'NULL';
-  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new Error(`data: a default must be a finite number, got ${value}`);
+    return String(value);
+  }
+  if (typeof value === 'bigint') throw new Error('data: a default must not be a BigInt - use a number or a string literal');
+  if (typeof value === 'function') throw new Error('data: a default must be a value, not a function - pass the result (e.g. Date.now())');
   if (typeof value === 'boolean') return value ? '1' : '0';
   if (value instanceof Date) return String(value.getTime());
   if (typeof value === 'object') return quoteLiteral(JSON.stringify(value));
   return quoteLiteral(String(value));
 }
 
+/** The SQL literal a column definition's default renders to (null: none). */
+export function defaultSqlOf(column: ColumnDefinition): string | null {
+  return column.defaultValue === undefined ? null : defaultSql(column.defaultValue);
+}
+
 function quoteLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-/** One column definition line, for CREATE TABLE (and ALTER TABLE ADD COLUMN). */
-export function columnSql(column: ColumnDefinition, opts: { forAlter?: boolean } = {}): string {
+/**
+ * One column definition line, for CREATE TABLE (and ALTER TABLE ADD COLUMN).
+ *
+ * `AUTOINCREMENT` is only emitted for `.autoIncrement()`: a plain
+ * `INTEGER PRIMARY KEY` already assigns max(rowid) + 1, while AUTOINCREMENT
+ * keeps a monotonic `sqlite_sequence` counter that never reuses an id (see
+ * the driver notes in docs/data-layer.md).
+ *
+ * For an ALTER, SQLite refuses UNIQUE columns outright, and a NOT NULL
+ * column without a default when the table has rows. `columnSql` keeps a safe
+ * NOT NULL DEFAULT; `generateMigration` refuses what is left.
+ */
+export function columnSql(column: ColumnDefinition, opts: { forAlter?: boolean; compositeMember?: boolean } = {}): string {
   const parts = [quoteIdent(column.name), columnSqlType(column.kind)];
-  const singlePk = column.primaryKey && !opts.forAlter;
+  // A member of a table-level PRIMARY KEY carries no per-column PRIMARY KEY.
+  const singlePk = column.primaryKey && !opts.forAlter && !opts.compositeMember;
   if (singlePk) {
+    // AUTOINCREMENT must directly follow PRIMARY KEY (NOT NULL after it).
     parts.push('PRIMARY KEY');
-    if (column.autoIncrement || column.kind === 'integer') parts.push('AUTOINCREMENT');
+    if (column.autoIncrement) parts.push('AUTOINCREMENT');
+    parts.push('NOT NULL');
   } else if (column.notNull) {
     parts.push('NOT NULL');
   }
   if (column.unique && !opts.forAlter) parts.push('UNIQUE');
-  if (column.defaultValue !== undefined && !opts.forAlter) parts.push(`DEFAULT ${defaultSql(column.defaultValue)}`);
+  // ALTER TABLE ADD COLUMN cannot carry UNIQUE or PRIMARY KEY, but it CAN (and
+  // for a NOT NULL column on a non-empty table must) carry a DEFAULT - dropping
+  // it would turn a valid migration into one SQLite always refuses.
+  if (column.defaultValue !== undefined) parts.push(`DEFAULT ${defaultSql(column.defaultValue)}`);
   if (column.references) parts.push(`REFERENCES ${quoteIdent(column.references.table)} (${quoteIdent(column.references.column)})`);
   return parts.join(' ');
 }
@@ -64,7 +91,9 @@ export function tableSql(definition: TableDefinition, opts: { ifNotExists?: bool
   const columns = Object.values(definition.columns);
   const compositePk = definition.primaryKey.length > 1;
   const lines = columns.map((column) => {
-    if (compositePk && column.primaryKey) return `${quoteIdent(column.name)} ${columnSqlType(column.kind)} NOT NULL`;
+    // A member of the table-level PRIMARY KEY below: NOT NULL (it is a PK),
+    // DEFAULT and REFERENCES stay on the line, but no per-column PRIMARY KEY.
+    if (compositePk && column.primaryKey) return columnSql(column, { compositeMember: true });
     return columnSql(column);
   });
   if (compositePk) lines.push(`PRIMARY KEY (${definition.primaryKey.map(quoteIdent).join(', ')})`);
@@ -198,13 +227,22 @@ export function compileLimit(limit: number | undefined, offset: number | undefin
 
 /**
  * Split a migration file into statements: semicolons inside strings, quoted
- * identifiers and comments never split. Comments are dropped, whitespace-only
- * fragments skipped.
+ * identifiers and comments never split, and neither do the semicolons of a
+ * `CREATE TRIGGER ... BEGIN ... END;` body (a trigger is one statement to
+ * SQLite). Comments are dropped, whitespace-only fragments skipped.
  */
 export function splitStatements(sql: string): string[] {
   const out: string[] = [];
   let current = '';
   let i = 0;
+  // The trigger body depth: 1 after BEGIN of a CREATE TRIGGER, closed by END.
+  let triggerBody = 0;
+  const wordAt = (word: string): boolean => {
+    if (sql.slice(i, i + word.length).toUpperCase() !== word) return false;
+    const before = i === 0 ? ' ' : sql[i - 1];
+    const after = sql[i + word.length] ?? ' ';
+    return !/[A-Za-z0-9_$]/.test(before) && !/[A-Za-z0-9_$]/.test(after);
+  };
   while (i < sql.length) {
     const ch = sql[i];
     const next = sql[i + 1];
@@ -240,10 +278,37 @@ export function splitStatements(sql: string): string[] {
       continue;
     }
     if (ch === ';') {
+      if (triggerBody > 0) { current += ch; i++; continue; }
       if (current.trim()) out.push(current.trim());
       current = '';
       i++;
       continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      if (wordAt('BEGIN')) {
+        // CREATE TRIGGER ... BEGIN: every following semicolon is body text
+        // until the matching END. A CASE ... END inside the body is balanced
+        // by counting BEGIN/END pairs.
+        if (triggerBody > 0) triggerBody++;
+        else if (/^\s*CREATE\s+(?:TEMP\s+|TEMPORARY\s+)?TRIGGER\b/i.test(current)) triggerBody = 1;
+        current += sql.slice(i, i + 5);
+        i += 5;
+        continue;
+      }
+      if (wordAt('END') && triggerBody > 0) {
+        triggerBody--;
+        current += sql.slice(i, i + 3);
+        i += 3;
+        continue;
+      }
+      if (wordAt('CASE') && triggerBody > 0) {
+        // A CASE expression's END must not close the trigger body; count it
+        // as a nested block by remembering it on the same counter.
+        triggerBody++;
+        current += sql.slice(i, i + 4);
+        i += 4;
+        continue;
+      }
     }
     current += ch;
     i++;
