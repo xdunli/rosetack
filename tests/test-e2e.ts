@@ -257,8 +257,9 @@ const signForm = document.querySelector('form')!;
 const signInput = signForm.querySelector('input')! as any;
 signInput.value = 'JS User';
 signForm.dispatchEvent(new dom.window.Event('submit', { bubbles: true, cancelable: true }));
-await tick();
-await tick();
+// A form POST is a network round trip, not a microtask: two fixed ticks flake
+// under load. Wait for the adopted text, then assert it.
+await waitFor(() => document.body.textContent!.includes('JS User') || document.body.textContent!.includes('guestbook is full'));
 assert(document.body.textContent!.includes('JS User') || document.body.textContent!.includes('guestbook is full'), 'the intercepted POST adopted the server response in place (the new signature, or the demo cap)');
 assert(dom.window.location.pathname === '/sign', 'the form submit did not navigate');
 assert(document.querySelector('ul')!.textContent!.includes('Ada Lovelace'), 'the adopted list keeps the existing signatures');
@@ -271,8 +272,12 @@ assert(!!likeBtn, 'the home page serves the $action:like button');
 const likesBefore = Number(document.body.textContent!.match(/🌹 (\d+) likes/)![1]);
 const postsBefore = (dom.window as any).__postCount();
 likeBtn.click();
-await tick();
-await tick();
+// The action is a request: wait until its value is adopted instead of assuming
+// two ticks are enough on a busy machine.
+await waitFor(() => {
+  const m = document.body.textContent!.match(/🌹 (\d+) likes/);
+  return !!m && Number(m[1]) > likesBefore;
+});
 const likesAfter = Number(document.body.textContent!.match(/🌹 (\d+) likes/)![1]);
 assert((dom.window as any).__postCount() === postsBefore + 1, 'the action cost exactly one request');
 assert(likesAfter > likesBefore, `the click ran the server action and adopted its value (${likesBefore} -> ${likesAfter})`);
