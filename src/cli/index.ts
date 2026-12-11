@@ -24,6 +24,7 @@ import { createEdgeHandler } from './edge.js';
 import { drainServer, runShutdownHooks } from './shutdown.js';
 import { requestOrigin } from './origin.js';
 import { hotVaryValues } from './hot-vary.js';
+import { earlyHintLinks as earlyHintLinksOf } from './early-hints.js';
 import { KeyedInflight, type CoalesceScope } from './coalesce.js';
 import { watchTree } from './watch.js';
 import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
@@ -2982,23 +2983,7 @@ async function serve(): Promise<void> {
   }).catch(() => {});
   const baseHandler = withAccessLog(serveStatic(OUT_DIR, true), `w${process.pid}`);
   const earlyHintLinks: string[] = (() => {
-    try {
-      const html = fs.readFileSync(path.join(OUT_DIR, 'index.html'), 'utf8');
-      const links: string[] = [];
-      for (const m of html.matchAll(/<script[^>]+src="([^"]+)"/g)) {
-        const v = `<${m[1]}>; rel=preload; as=script`;
-        if (!links.includes(v)) links.push(v);
-      }
-      for (const m of html.matchAll(/<link[^>]+rel="stylesheet"[^>]*>/g)) {
-        const href = /href="([^"]+)"/.exec(m[0])?.[1];
-        if (href) { const v = `<${href}>; rel=preload; as=style`; if (!links.includes(v)) links.push(v); }
-      }
-      for (const m of html.matchAll(/<link[^>]+href="([^"]+)"[^>]+rel="stylesheet"[^>]*>/g)) {
-        const v = `<${m[1]}>; rel=preload; as=style`;
-        if (!links.includes(v)) links.push(v);
-      }
-      return links;
-    } catch { return []; }
+    try { return earlyHintLinksOf(fs.readFileSync(path.join(OUT_DIR, 'index.html'), 'utf8')); } catch { return []; }
   })();
   let dynRouteSet: Set<string> | null = null;
   const dynRoutesOf = (): Set<string> => {

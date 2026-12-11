@@ -13,6 +13,7 @@ import { fnv1a32 } from '../hash.js';
 import { createEdgeHandler } from './edge.ts';
 import { requestOrigin } from './origin.ts';
 import { hotVaryValues } from './hot-vary.js';
+import { earlyHintLinks as earlyHintLinksOf } from './early-hints.js';
 import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
 import { drainServer, onShutdown, runShutdownHooks } from './shutdown.ts';
@@ -131,23 +132,7 @@ function isBakedAssetPath(pathname: string): boolean {
 
 // B8: 103 Early Hints.
 const earlyHintLinks: string[] = (() => {
-  try {
-    const html = fs.readFileSync(path.join(dist, 'index.html'), 'utf8');
-    const links: string[] = [];
-    for (const m of html.matchAll(/<script[^>]+src="([^"]+)"/g)) {
-      const v = `<${m[1]}>; rel=preload; as=script`;
-      if (!links.includes(v)) links.push(v);
-    }
-    for (const m of html.matchAll(/<link[^>]+rel="stylesheet"[^>]*>/g)) {
-      const href = /href="([^"]+)"/.exec(m[0])?.[1];
-      if (href) { const v = `<${href}>; rel=preload; as=style`; if (!links.includes(v)) links.push(v); }
-    }
-    for (const m of html.matchAll(/<link[^>]+href="([^"]+)"[^>]+rel="stylesheet"[^>]*>/g)) {
-      const v = `<${m[1]}>; rel=preload; as=style`;
-      if (!links.includes(v)) links.push(v);
-    }
-    return links;
-  } catch { return []; }
+  try { return earlyHintLinksOf(fs.readFileSync(path.join(dist, 'index.html'), 'utf8')); } catch { return []; }
 })();
 
 const ready = createEdgeHandler(dist, { rateLimit: false }).then(async (h) => {
