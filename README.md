@@ -987,6 +987,7 @@ Common commands:
 | `rosetack fmt` | Conservatively format `.rose` files ([docs](docs/fmt.md)) |
 | `rosetack doc` | Generate API docs for pages, components and the runtime ([docs](docs/doc-command.md)) |
 | `rosetack routes` | Print each route's compiled render mode, flags and cache tags; `--json` for machine output, `--diff` as a CI gate ([docs](docs/cli-routes.md)) |
+| `rosetack check` | Type-check page/component scripts against the project's own TypeScript, and flag template identifiers nothing declares ([docs](docs/check.md)) |
 
 ## Repository layout
 
