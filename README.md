@@ -986,6 +986,7 @@ Common commands:
 | `npm run test:all` | Run all test suites |
 | `rosetack fmt` | Conservatively format `.rose` files ([docs](docs/fmt.md)) |
 | `rosetack doc` | Generate API docs for pages, components and the runtime ([docs](docs/doc-command.md)) |
+| `rosetack routes` | Print each route's compiled render mode, flags and cache tags; `--json` for machine output, `--diff` as a CI gate ([docs](docs/cli-routes.md)) |
 
 ## Repository layout
 
