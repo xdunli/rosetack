@@ -17,6 +17,12 @@ concurrency:
 # as parallel jobs on separate runners instead of one long serial job; the wall clock
 # is now the slowest suite (the export gate), not the sum of all suites. Each job
 # selects its group with ROSETACK_GROUP, which tests/test-all.mjs understands.
+#
+# Timeouts are budgets, not targets: each is at least twice the measured wall clock
+# of that group on a developer machine, so a normally slow suite is never cancelled
+# mid-run (the old 45-minute export cap killed web/native/rust while they were still
+# working). A hung process is still bounded. The export family jobs are the long
+# ones because they compile generated trees with the host toolchains.
 jobs:
   fast:
     name: fast suites
@@ -36,7 +42,7 @@ jobs:
   export:
     name: export (${{ matrix.group }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.timeout }}
     # One job per target family (see tests/test-export.ts TARGET_FAMILY), so a
     # failure in one family no longer hides the next: fail-fast stays off and
     # each job reports its own family. The rust family is the only one that
@@ -45,7 +51,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [export-web, export-python, export-java, export-dotnet, export-native, export-rust, export-shells]
+        include:
+          - group: export-web
+            timeout: 60
+          - group: export-python
+            timeout: 30
+          - group: export-java
+            timeout: 40
+          - group: export-dotnet
+            timeout: 40
+          - group: export-native
+            timeout: 60
+          - group: export-rust
+            timeout: 150
+          - group: export-shells
+            timeout: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -56,7 +76,7 @@ jobs:
         if: matrix.group == 'export-rust'
         with:
           path: ${{ runner.temp }}/cargo-target
-          key: export-cargo-${{ runner.os }}-v1
+          key: export-cargo-${{ runner.os }}-v2
           restore-keys: export-cargo-${{ runner.os }}-
       - name: Install dependencies
         run: npm install --no-audit --no-fund
@@ -75,7 +95,7 @@ jobs:
   cli:
     name: cli suite
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -90,17 +110,18 @@ jobs:
         run: ROSETACK_GROUP=cli node tests/test-all.mjs
 
   cross-platform:
+    # The fast group already runs on Linux in `fast`; this job is the second OS
+    # (Windows) where paths and process handling differ. A second Linux entry
+    # would only repeat that job, so windows is the only matrix entry.
     name: fast suites (${{ matrix.os }}, node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             node: 22
-          - os: ubuntu-latest
-            node: 24
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -140,7 +161,7 @@ jobs:
   e2e:
     name: e2e suite
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

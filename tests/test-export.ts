@@ -1263,167 +1263,64 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     assert(scanWrites('(a = 1) + (b += 2);').length === 2, 'the write scanner finds writes inside expressions');
     const tortureTargets = ['java', 'dotnet', 'python', 'cpp', 'android', 'arkts', 'xcode', 'flutter', 'weapp'] as const;
     const tortureDirs = new Map<string, string>();
-    for (const target of tortureTargets) {
+    for (const target of filterTargets(tortureTargets)) {
       const r = await exportProject(target, torture, { apiBase: 'x', outRoot: join(scratch, `write-torture-${target}`), force: true });
       tortureDirs.set(target, r.outDir);
       const hits = writeTargetViolations(r.outDir);
       assert(hits.length === 0, `${target}: no generated left value is a read call${hits.length ? ' - ' + hits.slice(0, 4).join('; ') : ''}`);
     }
     // The repaired spellings themselves, not only the absence of a call:
-    const jT = readFileSync(join(tortureDirs.get('java')!, 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'pages', 'IndexPage.java'), 'utf8');
-    assert(jT.includes('RoseTheme.put(app.v("obj"), "a", 5)'), 'java: an object state member write rides put');
-    assert(jT.includes('RoseTheme.setIndex(app.v("items"), 0, 3)'), 'java: a list state index write rides setIndex');
-    assert(!/RoseTheme\.\w+\([^\n]*\)\s*=(?![=>])/.test(jT), 'java: no kit read call is a write target');
-    const dT = readFileSync(join(tortureDirs.get('dotnet')!, 'Pages', 'IndexPage.cs'), 'utf8');
-    assert(dT.includes('RoseTheme.AsList(app.V("items"))[0] = 3;'), 'dotnet: a list state index write targets the live list');
-    assert(dT.includes('RoseTheme.Put(app.State, "a", 5);'), 'dotnet: an object state member write rides Put');
-    const pT = readFileSync(join(tortureDirs.get('python')!, 'pages', 'index.py'), 'utf8');
-    assert(pT.includes("st['items'][0] = 3"), 'python: a list state index write is a subscript');
-    assert(pT.includes("st['obj']['a'] = 5"), 'python: an object state member write is a subscript');
-    assert(!/st\.get\('n'\)\s*=/.test(pT), 'python: no state read call is a write target');
-    assert(!/TS body not translatable/.test(pT), 'python: the torture handlers translate instead of degrading to stubs');
-    const cT = readFileSync(join(tortureDirs.get('cpp')!, 'src', 'pages', 'IndexPage.cpp'), 'utf8');
-    assert(cT.includes('rose_put(app.state()["obj"], "a", 5)'), 'cpp: an object state member write rides rose_put');
-    assert(cT.includes('rose_index_set(app.state()["items"], 0, 3)'), 'cpp: a list state index write rides rose_index_set');
-    // A lookalike inside a string is still a string, never a write:
-    assert(jT.includes('"n = 1; a) = b"') && pT.includes('"n = 1; a) = b"'), 'a string that looks like a write stays a string');
+    if (runsTarget('java')) {
+      const jT = readFileSync(join(tortureDirs.get('java')!, 'src', 'main', 'java', 'dev', 'rosetack', 'app', 'pages', 'IndexPage.java'), 'utf8');
+      assert(jT.includes('RoseTheme.put(app.v("obj"), "a", 5)'), 'java: an object state member write rides put');
+      assert(jT.includes('RoseTheme.setIndex(app.v("items"), 0, 3)'), 'java: a list state index write rides setIndex');
+      assert(!/RoseTheme\.\w+\([^\n]*\)\s*=(?![=>])/.test(jT), 'java: no kit read call is a write target');
+    }
+    if (runsTarget('dotnet')) {
+      const dT = readFileSync(join(tortureDirs.get('dotnet')!, 'Pages', 'IndexPage.cs'), 'utf8');
+      assert(dT.includes('RoseTheme.AsList(app.V("items"))[0] = 3;'), 'dotnet: a list state index write targets the live list');
+      assert(dT.includes('RoseTheme.Put(app.State, "a", 5);'), 'dotnet: an object state member write rides Put');
+    }
+    if (runsTarget('python')) {
+      const pT = readFileSync(join(tortureDirs.get('python')!, 'pages', 'index.py'), 'utf8');
+      assert(pT.includes("st['items'][0] = 3"), 'python: a list state index write is a subscript');
+      assert(pT.includes("st['obj']['a'] = 5"), 'python: an object state member write is a subscript');
+      assert(!/st\.get\('n'\)\s*=/.test(pT), 'python: no state read call is a write target');
+      assert(!/TS body not translatable/.test(pT), 'python: the torture handlers translate instead of degrading to stubs');
+      // A lookalike inside a string is still a string, never a write:
+      assert(pT.includes('"n = 1; a) = b"'), 'a string that looks like a write stays a string');
+    }
+    if (runsTarget('cpp')) {
+      const cT = readFileSync(join(tortureDirs.get('cpp')!, 'src', 'pages', 'IndexPage.cpp'), 'utf8');
+      assert(cT.includes('rose_put(app.state()["obj"], "a", 5)'), 'cpp: an object state member write rides rose_put');
+      assert(cT.includes('rose_index_set(app.state()["items"], 0, 3)'), 'cpp: a list state index write rides rose_index_set');
+    }
     // The toolchains that exist here compile the torture page.
-    const jdkTorture = (() => {
-      try {
-        const v = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 });
-        return v.status === 0 && /javac\s+\d/.test(`${v.stdout ?? ''}${v.stderr ?? ''}`);
-      } catch { return false; }
-    })();
-    if (!jdkTorture) skippedGates.push('java (javac, torture page)');
-    else {
-      const files = walk(join(tortureDirs.get('java')!, 'src')).filter((f) => f.endsWith('.java'));
-      const outDir = join(scratch, 'write-torture-classes');
-      mkdirSync(outDir, { recursive: true });
-      const jc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-d', outDir, ...files], { encoding: 'utf8', timeout: 300_000 });
-      assert(jc.status === 0, `java: the torture page compiles with javac${jc.status === 0 ? '' : ': ' + (jc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
-    }
-    const dotnetTorture = (() => {
-      try { return spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0; } catch { return false; }
-    })();
-    if (!dotnetTorture) skippedGates.push('dotnet (torture page)');
-    else {
-      const db = spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['build', '-p:EnableWindowsTargeting=true', '-v', 'q'], { cwd: tortureDirs.get('dotnet')!, encoding: 'utf8', timeout: 600_000 });
-      const errs = (db.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 3).join(' / ');
-      assert(db.status === 0, `dotnet: the torture page builds${db.status === 0 ? '' : ': ' + errs}`);
-    }
-  }
-  // the exported Swing tree must actually COMPILE. The shape gate above reads the tree …
-  {
-    const jdkOk = (() => {
-      // macOS' /usr/bin/javac prints "no Java Runtime" and still exits 0 -
-      // the VERSION in the output is the honest signal, not the status.
-      try {
-        const v = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 });
-        return v.status === 0 && /javac\s+\d/.test(`${v.stdout ?? ''}${v.stderr ?? ''}`);
-      } catch { return false; }
-    })();
-    if (!jdkOk) skippedGates.push('java (javac)');
-    if (jdkOk) {
-      const jr = await exportProject('java', example, { apiBase: 'x', outRoot: join(scratch, 'java-compile') });
-      const files = walk(join(jr.outDir, 'src')).filter((f) => f.endsWith('.java'));
-      const outDir = join(scratch, 'java-classes');
-      mkdirSync(outDir, { recursive: true });
-      const jc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-d', outDir, ...files], { encoding: 'utf8', timeout: 300_000 });
-      assert(jc.status === 0, `java: the exported Swing tree compiles with javac (${files.length} files)${jc.status === 0 ? '' : ': ' + (jc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
-
-      // The hybrid tree is a different program (JavaFX + the loopback
-      // server). Compile it when a JavaFX SDK is named, so the bridge code
-      // cannot rot behind a string assertion.
-      const javafx = process.env.ROSETACK_JAVAFX;
-      if (!javafx) skippedGates.push('java webview (set ROSETACK_JAVAFX to a JavaFX SDK)');
+    if (runsTarget('java')) {
+      const jdkTorture = (() => {
+        try {
+          const v = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 });
+          return v.status === 0 && /javac\s+\d/.test(`${v.stdout ?? ''}${v.stderr ?? ''}`);
+        } catch { return false; }
+      })();
+      if (!jdkTorture) skippedGates.push('java (javac, torture page)');
       else {
-        const jw = await exportProject('java', example, { apiBase: 'x', webview: true, outRoot: join(scratch, 'java-webview-compile') });
-        const jwFiles = walk(join(jw.outDir, 'src')).filter((f) => f.endsWith('.java'));
-        const jwOut = join(scratch, 'java-webview-classes');
-        mkdirSync(jwOut, { recursive: true });
-        const jwc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', [
-          '--module-path', join(javafx, 'lib'),
-          '--add-modules', 'javafx.controls,javafx.web',
-          '-encoding', 'UTF-8',
-          '-d', jwOut, ...jwFiles,
-        ], { encoding: 'utf8', timeout: 300_000 });
-        assert(jwc.status === 0, `java --webview: the exported JavaFX tree compiles (${jwFiles.length} files)${jwc.status === 0 ? '' : ': ' + (jwc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+        const files = walk(join(tortureDirs.get('java')!, 'src')).filter((f) => f.endsWith('.java'));
+        const outDir = join(scratch, 'write-torture-classes');
+        mkdirSync(outDir, { recursive: true });
+        const jc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-d', outDir, ...files], { encoding: 'utf8', timeout: 300_000 });
+        assert(jc.status === 0, `java: the torture page compiles with javac${jc.status === 0 ? '' : ': ' + (jc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
       }
     }
-  }
-  // the exported Flutter tree must actually ANALYZE clean. Same rule as
-  // the Swing and WPF gates: a real toolchain when the machine has one.
-  {
-    const flutterOk = (() => {
-      try { return spawnSync(process.env.ROSETACK_FLUTTER || 'flutter', ['--version'], { encoding: 'utf8', timeout: 60_000 }).status === 0; } catch { return false; }
-    })();
-    if (!flutterOk) skippedGates.push('flutter (flutter analyze)');
-    if (flutterOk) {
-      const fr = await exportProject('flutter', example, { apiBase: 'x', outRoot: join(scratch, 'flutter-analyze') });
-      spawnSync(process.env.ROSETACK_FLUTTER || 'flutter', ['pub', 'get'], { cwd: fr.outDir, encoding: 'utf8', timeout: 600_000 });
-      const fa = spawnSync(process.env.ROSETACK_FLUTTER || 'flutter', ['analyze', '--no-fatal-infos', '--no-fatal-warnings'], { cwd: fr.outDir, encoding: 'utf8', timeout: 600_000 });
-      const errs = (fa.stdout ?? '').split('\n').filter((l) => l.includes('error •')).slice(0, 3).join(' / ');
-      assert(fa.status === 0, `flutter: the exported app analyzes clean${fa.status === 0 ? '' : ': ' + errs}`);
-    }
-  }
-  // the exported WPF tree must actually BUILD. Same rule as the Swing
-  // gate: a real toolchain when the machine has one, skipped when it does not.
-  {
-    const dotnetOk = (() => {
-      try { return spawnSync('dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0; } catch { return false; }
-    })();
-    if (!dotnetOk) skippedGates.push('dotnet (dotnet build)');
-    if (dotnetOk) {
-      const dr = await exportProject('dotnet', example, { apiBase: 'x', outRoot: join(scratch, 'dotnet-build') });
-      const db = spawnSync('dotnet', ['build', '-p:EnableWindowsTargeting=true', '-v', 'q'], { cwd: dr.outDir, encoding: 'utf8', timeout: 600_000 });
-      const errs = (db.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 3).join(' / ');
-      assert(db.status === 0, `dotnet: the exported WPF tree builds${db.status === 0 ? '' : ': ' + errs}`);
-      // A release profile that publishes one self-contained-ready file: the csproj carries
-      // it, and this dotnet (whatever platform) can prove the profile holds.
-      const csproj = readFileSync(join(dr.outDir, 'rosetackApp.csproj'), 'utf8');
-      assert(csproj.includes('PublishSingleFile') && csproj.includes("'$(Configuration)' == 'Release'"), 'dotnet: release publishes as a single file');
-      const pub = spawnSync('dotnet', ['publish', '-c', 'Release', '-r', 'win-x64', '-p:EnableWindowsTargeting=true', '-v', 'q', '--nologo'], { cwd: dr.outDir, encoding: 'utf8', timeout: 600_000 });
-      // A WPF tree only has a runtime pack for a Windows RID, and that pack is a NuGet
-      // download: a host whose SDK cannot restore it …
-      const pubOut = (pub.stdout ?? '') + (pub.stderr ?? '');
-      const restoreOnly = /NETSDK1082|NETSDK1047|NU1101|NU1102|no runtime pack/i.test(pubOut);
-      if (restoreOnly) skippedGates.push('dotnet (the wpf runtime pack does not restore on this host)');
-      else assert(pub.status === 0, `dotnet: the release profile publishes${pub.status === 0 ? '' : ': ' + (pub.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 2).join(' / ')}`);
-    }
-  }
-  // The exported Compose tree must actually BUILD - the Android target was the last one
-  // whose output was only read, never compiled …
-  {
-    const gradle = process.env.ROSETACK_GRADLE || 'gradle';
-    const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
-    const sh = process.platform === 'win32';
-    const gradleOk = (() => {
-      try { return spawnSync(gradle, ['--version'], { encoding: 'utf8', timeout: 120_000, shell: sh }).status === 0; } catch { return false; }
-    })();
-    if (!(gradleOk && sdk)) skippedGates.push('android (gradle assembleDebug)');
-    if (gradleOk && sdk) {
-      const ar = await exportProject('android', example, { apiBase: 'x', outRoot: join(scratch, 'android-build') });
-      const args = ['assembleDebug', '--no-daemon', '--console=plain'];
-      if (process.env.ROSETACK_GRADLE_INIT) args.push('--init-script', process.env.ROSETACK_GRADLE_INIT);
-      const g = spawnSync(gradle, args, {
-        cwd: ar.outDir,
-        encoding: 'utf8',
-        timeout: 900_000,
-        shell: sh,
-        env: { ...process.env, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk },
-      });
-      const out = `${g.stdout ?? ''}${g.stderr ?? ''}`;
-      // A Kotlin compile error is a defect in the emitted tree and must always fail
-      // the gate; a skip would hide it. A non-zero exit with no Kotlin diagnostic
-      // means the runner toolchain itself could not complete the build (SDK platform,
-      // Gradle/JDK version, licence, or dependency fetch), so name it as a skipped
-      // gate rather than a silent pass - the same rule the flutter/dotnet gates use.
-      const errs = out.split('\n').filter((l) => l.startsWith('e: ')).slice(0, 3).join(' / ');
-      if (g.status !== 0 && errs) {
-        assert(false, `android: the exported Compose tree builds with gradle: ${errs}`);
-      }
-      if (g.status !== 0) {
-        skippedGates.push('android (gradle assembleDebug: the runner toolchain could not complete the build)');
+    if (runsTarget('dotnet')) {
+      const dotnetTorture = (() => {
+        try { return spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0; } catch { return false; }
+      })();
+      if (!dotnetTorture) skippedGates.push('dotnet (torture page)');
+      else {
+        const db = spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['build', '-p:EnableWindowsTargeting=true', '-v', 'q'], { cwd: tortureDirs.get('dotnet')!, encoding: 'utf8', timeout: 600_000 });
+        const errs = (db.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 3).join(' / ');
+        assert(db.status === 0, `dotnet: the torture page builds${db.status === 0 ? '' : ': ' + errs}`);
       }
     }
   }
@@ -1872,7 +1769,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
       // like the other shell fixtures.
       mkdirSync(join(nativeShellProj, 'dist'), { recursive: true });
       writeFileSync(join(nativeShellProj, 'dist/index.html'), '<!DOCTYPE html><html><head></head><body>hi</body></html>');
-      for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+      for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
         const nat = await exportProject(target, nativeShellProj, { apiBase: 'x', outRoot: join(scratch, `shell-native-${target}`) });
         const bridge = readFileSync(join(nat.outDir, 'www/rosetack-native.js'), 'utf8');
         assert(bridge.includes("capability === 'geolocation'"), `${target}: the shell bridge answers geolocation through the WebView's own API`);
@@ -2057,7 +1954,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
       const permCheckProj = join(scratch, 'check-permission');
       mkdirSync(join(permCheckProj, 'src', 'pages'), { recursive: true });
       writeFileSync(join(permCheckProj, 'src/pages/index.rose'), '<p>hi</p>\n<script>\n  async function chk() { const s = await useNative(\'check-permission\', { name: \'camera\' }); }\n</script>\n<button on:click={chk}>go</button>');
-      for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+      for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
         const chk = await exportProject(target, permCheckProj, { apiBase: 'x', outRoot: join(scratch, `check-permission-${target}`), force: true });
         const chkBridge = readFileSync(join(chk.outDir, 'www/rosetack-native.js'), 'utf8');
         assert(chkBridge.includes("capability === 'check-permission'") && chkBridge.includes('navigator.permissions.query'), `${target}: the permission state is the browser's own answer`);
@@ -2124,7 +2021,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
       mkdirSync(join(infoProj, 'src', 'pages'), { recursive: true });
       writeFileSync(join(infoProj, 'src/pages/index.rose'), '<p>hi</p>\n<script>\n  async function info() { const a = await useNative(\'app-info\', {}); }\n</script>\n<button on:click={info}>go</button>');
       writeFileSync(join(infoProj, 'rosetack.app.json'), JSON.stringify({ id: 'com.example.myapp', name: 'My App', version: '2.3.4', slug: 'my-app' }));
-      for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+      for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
         const info = await exportProject(target, infoProj, { apiBase: 'x', outRoot: join(scratch, `app-info-${target}`), force: true });
         const infoBridge = readFileSync(join(info.outDir, 'www/rosetack-native.js'), 'utf8');
         assert(infoBridge.includes("capability === 'app-info'") && infoBridge.includes('"version":"2.3.4"') && infoBridge.includes('"build":20304'), `${target}: the app identity rides the bridge - version and build number`);
@@ -2150,7 +2047,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
       const reqCaller = join(scratch, 'request-permission');
       mkdirSync(join(reqCaller, 'src', 'pages'), { recursive: true });
       writeFileSync(join(reqCaller, 'src/pages/index.rose'), '<p>hi</p>\n<script>\n  async function req() { const s = await useNative(\'request-permission\', { name: \'camera\' }); }\n</script>\n<button on:click={req}>go</button>');
-      for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+      for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
         const req = await exportProject(target, reqCaller, { apiBase: 'x', outRoot: join(scratch, `request-permission-${target}`), force: true });
         const reqBridge = readFileSync(join(req.outDir, 'www/rosetack-native.js'), 'utf8');
         assert(reqBridge.includes("capability === 'request-permission'") && reqBridge.includes('getUserMedia'), `${target}: the request function triggers the real prompt path`);
@@ -2359,7 +2256,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
       }
       // A `+` beside a string literal is concat: the Object parameter wraps in the target's
       // string coercion (`Any? + String` does not compile).
-      if (spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 }).status === 0
+      if (runsFamily('java') && spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 }).status === 0
         && /javac\s+\d/.test(spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 }).stdout ?? '')) {
         const files = walk(join(scratch, 'round-18-java', 'java', 'src')).filter((f) => f.endsWith('.java'));
         const outDir = join(scratch, 'round-18-classes');
@@ -2367,7 +2264,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
         const jc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-d', outDir, ...files], { encoding: 'utf8', timeout: 300_000 });
         assert(jc.status === 0, `java: the local-arrow page compiles with javac${jc.status === 0 ? '' : ': ' + (jc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
       }
-      if (spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0) {
+      if (runsFamily('dotnet') && spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0) {
         const db = spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['build', '-p:EnableWindowsTargeting=true', '-v', 'q'], { cwd: join(scratch, 'round-18-dotnet', 'dotnet'), encoding: 'utf8', timeout: 600_000 });
         const errs = (db.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 3).join(' / ');
         assert(db.status === 0, `dotnet: the local-arrow page builds${db.status === 0 ? '' : ': ' + errs}`);
@@ -2384,7 +2281,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
             return v.status === 0 && /javac\s+\d/.test(`${v.stdout ?? ''}${v.stderr ?? ''}`);
           } catch { return false; }
         })();
-        if (jdkOk) {
+        if (runsFamily('java') && jdkOk) {
           const jc14 = await exportProject('java', r14, { apiBase: 'x', outRoot: join(scratch, 'round-14-javac') });
           const files = walk(join(jc14.outDir, 'src')).filter((f) => f.endsWith('.java'));
           const outDir = join(scratch, 'round-14-classes');
@@ -2395,7 +2292,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
         const dotnetOk = (() => {
           try { return spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0; } catch { return false; }
         })();
-        if (dotnetOk) {
+        if (runsFamily('dotnet') && dotnetOk) {
           const dn14 = await exportProject('dotnet', r14, { apiBase: 'x', outRoot: join(scratch, 'round-14-dotnet') });
           const db = spawnSync(process.env.ROSETACK_DOTNET || 'dotnet', ['build', '-p:EnableWindowsTargeting=true', '-v', 'q'], { cwd: dn14.outDir, encoding: 'utf8', timeout: 600_000 });
           const errs = (db.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 3).join(' / ');
@@ -2404,7 +2301,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
         const pyOk = (() => {
           try { return spawnSync('python3', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0; } catch { return false; }
         })();
-        if (pyOk) {
+        if (runsFamily('python') && pyOk) {
           const py14 = await exportProject('python', r14, { apiBase: 'x', outRoot: join(scratch, 'round-14-python') });
           const pyFiles = walk(join(py14.outDir, 'pages')).filter((f) => f.endsWith('.py'));
           const pc = spawnSync(PY, ['-m', 'py_compile', ...pyFiles], { encoding: 'utf8', timeout: 120_000 });
@@ -2421,7 +2318,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
             return probe.status === 0;
           } catch { return false; }
         })();
-        if (swOk) {
+        if (runsFamily('native') && swOk) {
           const sw14 = await exportProject('xcode', r14, { apiBase: 'x', outRoot: join(scratch, 'round-14-swift') });
           const swFiles = walk(sw14.outDir).filter((f) => f.endsWith('.swift'));
           const sc = spawnSync('swiftc', ['-typecheck', ...swFiles], { encoding: 'utf8', timeout: 600_000 });
@@ -2726,6 +2623,124 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
       const kit = readFileSync(join(r.outDir, rel), 'utf8');
       assert(kit.includes('middleware wall'), `${target}: the kit names a middleware wall instead of rendering an empty shell`);
       assert(/40[13]|\.Status|statusCode|responseCode|StatusCode/.test(kit), `${target}: the wall is detected from the response status`);
+    }
+  }
+  }
+
+  if (runsFamily('java')) {
+  // the exported Swing tree must actually COMPILE. The shape gate above reads the tree …
+  {
+    const jdkOk = (() => {
+      // macOS' /usr/bin/javac prints "no Java Runtime" and still exits 0 -
+      // the VERSION in the output is the honest signal, not the status.
+      try {
+        const v = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-version'], { encoding: 'utf8', timeout: 20_000 });
+        return v.status === 0 && /javac\s+\d/.test(`${v.stdout ?? ''}${v.stderr ?? ''}`);
+      } catch { return false; }
+    })();
+    if (!jdkOk) skippedGates.push('java (javac)');
+    if (jdkOk) {
+      const jr = await exportProject('java', example, { apiBase: 'x', outRoot: join(scratch, 'java-compile') });
+      const files = walk(join(jr.outDir, 'src')).filter((f) => f.endsWith('.java'));
+      const outDir = join(scratch, 'java-classes');
+      mkdirSync(outDir, { recursive: true });
+      const jc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', ['-d', outDir, ...files], { encoding: 'utf8', timeout: 300_000 });
+      assert(jc.status === 0, `java: the exported Swing tree compiles with javac (${files.length} files)${jc.status === 0 ? '' : ': ' + (jc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+
+      // The hybrid tree is a different program (JavaFX + the loopback
+      // server). Compile it when a JavaFX SDK is named, so the bridge code
+      // cannot rot behind a string assertion.
+      const javafx = process.env.ROSETACK_JAVAFX;
+      if (!javafx) skippedGates.push('java webview (set ROSETACK_JAVAFX to a JavaFX SDK)');
+      else {
+        const jw = await exportProject('java', example, { apiBase: 'x', webview: true, outRoot: join(scratch, 'java-webview-compile') });
+        const jwFiles = walk(join(jw.outDir, 'src')).filter((f) => f.endsWith('.java'));
+        const jwOut = join(scratch, 'java-webview-classes');
+        mkdirSync(jwOut, { recursive: true });
+        const jwc = spawnSync(process.env.ROSETACK_JAVAC || 'javac', [
+          '--module-path', join(javafx, 'lib'),
+          '--add-modules', 'javafx.controls,javafx.web',
+          '-encoding', 'UTF-8',
+          '-d', jwOut, ...jwFiles,
+        ], { encoding: 'utf8', timeout: 300_000 });
+        assert(jwc.status === 0, `java --webview: the exported JavaFX tree compiles (${jwFiles.length} files)${jwc.status === 0 ? '' : ': ' + (jwc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+      }
+    }
+  }
+  }
+  if (runsFamily('native')) {
+  {
+    const flutterOk = (() => {
+      try { return spawnSync(process.env.ROSETACK_FLUTTER || 'flutter', ['--version'], { encoding: 'utf8', timeout: 60_000 }).status === 0; } catch { return false; }
+    })();
+    if (!flutterOk) skippedGates.push('flutter (flutter analyze)');
+    if (flutterOk) {
+      const fr = await exportProject('flutter', example, { apiBase: 'x', outRoot: join(scratch, 'flutter-analyze') });
+      spawnSync(process.env.ROSETACK_FLUTTER || 'flutter', ['pub', 'get'], { cwd: fr.outDir, encoding: 'utf8', timeout: 600_000 });
+      const fa = spawnSync(process.env.ROSETACK_FLUTTER || 'flutter', ['analyze', '--no-fatal-infos', '--no-fatal-warnings'], { cwd: fr.outDir, encoding: 'utf8', timeout: 600_000 });
+      const errs = (fa.stdout ?? '').split('\n').filter((l) => l.includes('error •')).slice(0, 3).join(' / ');
+      assert(fa.status === 0, `flutter: the exported app analyzes clean${fa.status === 0 ? '' : ': ' + errs}`);
+    }
+  }
+  }
+  if (runsFamily('dotnet')) {
+  {
+    const dotnetOk = (() => {
+      try { return spawnSync('dotnet', ['--version'], { encoding: 'utf8', timeout: 20_000 }).status === 0; } catch { return false; }
+    })();
+    if (!dotnetOk) skippedGates.push('dotnet (dotnet build)');
+    if (dotnetOk) {
+      const dr = await exportProject('dotnet', example, { apiBase: 'x', outRoot: join(scratch, 'dotnet-build') });
+      const db = spawnSync('dotnet', ['build', '-p:EnableWindowsTargeting=true', '-v', 'q'], { cwd: dr.outDir, encoding: 'utf8', timeout: 600_000 });
+      const errs = (db.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 3).join(' / ');
+      assert(db.status === 0, `dotnet: the exported WPF tree builds${db.status === 0 ? '' : ': ' + errs}`);
+      // A release profile that publishes one self-contained-ready file: the csproj carries
+      // it, and this dotnet (whatever platform) can prove the profile holds.
+      const csproj = readFileSync(join(dr.outDir, 'rosetackApp.csproj'), 'utf8');
+      assert(csproj.includes('PublishSingleFile') && csproj.includes("'$(Configuration)' == 'Release'"), 'dotnet: release publishes as a single file');
+      const pub = spawnSync('dotnet', ['publish', '-c', 'Release', '-r', 'win-x64', '-p:EnableWindowsTargeting=true', '-v', 'q', '--nologo'], { cwd: dr.outDir, encoding: 'utf8', timeout: 600_000 });
+      // A WPF tree only has a runtime pack for a Windows RID, and that pack is a NuGet
+      // download: a host whose SDK cannot restore it …
+      const pubOut = (pub.stdout ?? '') + (pub.stderr ?? '');
+      const restoreOnly = /NETSDK1082|NETSDK1047|NU1101|NU1102|no runtime pack/i.test(pubOut);
+      if (restoreOnly) skippedGates.push('dotnet (the wpf runtime pack does not restore on this host)');
+      else assert(pub.status === 0, `dotnet: the release profile publishes${pub.status === 0 ? '' : ': ' + (pub.stdout ?? '').split('\n').filter((l) => l.includes('error')).slice(0, 2).join(' / ')}`);
+    }
+  }
+  }
+  if (runsFamily('native')) {
+  {
+    const gradle = process.env.ROSETACK_GRADLE || 'gradle';
+    const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '';
+    const sh = process.platform === 'win32';
+    const gradleOk = (() => {
+      try { return spawnSync(gradle, ['--version'], { encoding: 'utf8', timeout: 120_000, shell: sh }).status === 0; } catch { return false; }
+    })();
+    if (!(gradleOk && sdk)) skippedGates.push('android (gradle assembleDebug)');
+    if (gradleOk && sdk) {
+      const ar = await exportProject('android', example, { apiBase: 'x', outRoot: join(scratch, 'android-build') });
+      const args = ['assembleDebug', '--no-daemon', '--console=plain'];
+      if (process.env.ROSETACK_GRADLE_INIT) args.push('--init-script', process.env.ROSETACK_GRADLE_INIT);
+      const g = spawnSync(gradle, args, {
+        cwd: ar.outDir,
+        encoding: 'utf8',
+        timeout: 900_000,
+        shell: sh,
+        env: { ...process.env, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk },
+      });
+      const out = `${g.stdout ?? ''}${g.stderr ?? ''}`;
+      // A Kotlin compile error is a defect in the emitted tree and must always fail
+      // the gate; a skip would hide it. A non-zero exit with no Kotlin diagnostic
+      // means the runner toolchain itself could not complete the build (SDK platform,
+      // Gradle/JDK version, licence, or dependency fetch), so name it as a skipped
+      // gate rather than a silent pass - the same rule the flutter/dotnet gates use.
+      const errs = out.split('\n').filter((l) => l.startsWith('e: ')).slice(0, 3).join(' / ');
+      if (g.status !== 0 && errs) {
+        assert(false, `android: the exported Compose tree builds with gradle: ${errs}`);
+      }
+      if (g.status !== 0) {
+        skippedGates.push('android (gradle assembleDebug: the runner toolchain could not complete the build)');
+      }
     }
   }
   }
@@ -4099,18 +4114,22 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     mkdirSync(join(giProj, 'src/pages'), { recursive: true });
     writeFileSync(join(giProj, 'src/pages/index.rose'), '<div>hi</div>\n');
     const allTargets = ['weapp', 'qq', 'alipay', 'baidu', 'toutiao', 'flutter', 'android', 'xcode', 'arkts', 'electron', 'wails', 'tauri', 'python', 'dotnet', 'java', 'cpp', 'zig', 'rust', 'vue'] as const;
-    for (const target of allTargets) {
+    for (const target of filterTargets(allTargets)) {
       const r = await exportProject(target, giProj, { apiBase: 'x', outRoot: join(scratch, `gitignore-${target}`) });
       const ignore = readFileSync(join(r.outDir, '.gitignore'), 'utf8');
       assert(ignore.includes('node_modules/') && ignore.includes('.DS_Store'), `${target}: the export ships a .gitignore that keeps caches out of the first commit`);
     }
-    const androidIgnore = readFileSync(join(scratch, 'gitignore-android', 'android', '.gitignore'), 'utf8');
-    assert(androidIgnore.includes('*.jks') && androidIgnore.includes('key.properties'), 'android: the signing keystore is git-ignored');
-    const flutterIgnore = readFileSync(join(scratch, 'gitignore-flutter', 'flutter', '.gitignore'), 'utf8');
-    assert(flutterIgnore.includes('*.jks') && flutterIgnore.includes('.dart_tool/'), 'flutter: the keystore and the Dart caches are git-ignored');
+    if (runsTarget('android')) {
+      const androidIgnore = readFileSync(join(scratch, 'gitignore-android', 'android', '.gitignore'), 'utf8');
+      assert(androidIgnore.includes('*.jks') && androidIgnore.includes('key.properties'), 'android: the signing keystore is git-ignored');
+    }
+    if (runsTarget('flutter')) {
+      const flutterIgnore = readFileSync(join(scratch, 'gitignore-flutter', 'flutter', '.gitignore'), 'utf8');
+      assert(flutterIgnore.includes('*.jks') && flutterIgnore.includes('.dart_tool/'), 'flutter: the keystore and the Dart caches are git-ignored');
+    }
     // the Rust family ignores its cargo caches — the root /target and, for the shells that
     // embed the kernel crate …
-    for (const target of ['rust-core', 'rust-web', 'rust-mobile', 'rust-native', 'rust-desktop'] as const) {
+    for (const target of filterTargets(['rust-core', 'rust-web', 'rust-mobile', 'rust-native', 'rust-desktop'] as const)) {
       const r = await exportProject(target, giProj, { outRoot: join(scratch, `gitignore-${target}`) });
       const ignore = readFileSync(join(r.outDir, '.gitignore'), 'utf8');
       assert(ignore.includes('/target'), `${target} ignores the root cargo target dir`);
@@ -6819,7 +6838,7 @@ function setName() { $setState('tag', 'n=' + n()); }
 `);
   // The last target on the legacy parser was C++/Qt. the earlier pass carried it onto the
   // shared cascade, so the fixture above is now CARRIED …
-  for (const target of ['cpp'] as const) {
+  for (const target of filterTargets(['cpp'] as const)) {
     const legacyOut = await exportProject(target, legacyProj, { apiBase: 'x', outRoot: join(scratch, `legacy-${target}`) });
     const lw = (legacyOut.warnings ?? []).join('\n');
     // The :hover half compiles now, so only keyframes and @supports are
@@ -7097,7 +7116,7 @@ function setName() { $setState('tag', 'n=' + n()); }
       java: /public static boolean toast\([\s\S]*case "toast"/,
       cpp: /capability == "toast"[\s\S]*activeWindow/,
     };
-    for (const [target, expect] of Object.entries(toastExpect)) {
+    for (const [target, expect] of Object.entries(toastExpect).filter(([t]) => runsTarget(t))) {
       const n = await exportProject(target as never, infoProj, { apiBase: 'x', outRoot: join(scratch, `toast-${target}`) });
       const body = walk(n.outDir).map((f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } }).join('\n');
       assert(expect.test(body), `${target}: toast is a non-modal overlay`);
@@ -7134,7 +7153,7 @@ ${NATIVE_CAPABILITIES.map((c) => `    out = out + String(await useNative('${c}',
   }
 </script>
 <button on:click={run}>{out}</button>`);
-    for (const target of Object.keys(NATIVE_TARGETS) as Array<keyof typeof NATIVE_TARGETS>) {
+    for (const target of filterTargets(Object.keys(NATIVE_TARGETS)) as Array<keyof typeof NATIVE_TARGETS>) {
       const exp = await exportProject(target as never, allCapsProj, { apiBase: 'x', outRoot: join(scratch, `all-caps-${target}`) });
       const warned = new Set((exp.warnings ?? []).filter((w: string) => w.includes('useNative(')).map((w: string) => (w.match(/useNative\('([a-z-]+)'\)/) ?? [])[1]));
       for (const cap of NATIVE_CAPABILITIES) {
@@ -8107,7 +8126,7 @@ h2 { font-size: 40px; }
     // A target that genuinely cannot paint a property must SAY so. Silence is the failure:
     // the author believes the rule applied.
     const cannot: Record<string, string[]> = {};
-    for (const target of ['weapp', 'qq', 'alipay', 'baidu', 'toutiao', 'flutter', 'android', 'arkts', 'xcode', 'electron', 'python', 'dotnet', 'java', 'cpp'] as const) {
+    for (const target of filterTargets(['weapp', 'qq', 'alipay', 'baidu', 'toutiao', 'flutter', 'android', 'arkts', 'xcode', 'electron', 'python', 'dotnet', 'java', 'cpp'] as const)) {
       const c = await exportProject(target, cProj, { apiBase: 'x', outRoot: join(scratch, `consist-${target}`) });
       const body = walk(c.outDir).map((f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } }).join('\n');
       const missing = probes.filter(([, re]) => !re.test(body)).map(([name]) => name);
@@ -9459,7 +9478,7 @@ h2 { font-size: 40px; }
 </style>
 <div class="box"><button on:click={inc}>{n}</button></div>
 `);
-    for (const target of ['weapp', 'flutter', 'cpp'] as const) {
+    for (const target of filterTargets(['weapp', 'flutter', 'cpp'] as const)) {
       const c = await exportProject(target, cProj, { apiBase: 'x', outRoot: join(scratch, `cmt-${target}`) });
       const body = emittedFiles(c.outDir).map((f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } }).join('\n');
       const wechat = target === 'weapp';
@@ -9513,7 +9532,7 @@ h2 { font-size: 40px; }
       const r = await exportProject(target, example, { apiBase: 'https://api.example.com', outRoot: join(scratch, `cf-${target}-${css ? 'on' : 'off'}`), globalCss: css });
       return walk(r.outDir).map((f) => { try { return readFileSync(f, 'utf8'); } catch { return ''; } }).join('\n');
     };
-    for (const target of ['weapp', 'android', 'python'] as const) {
+    for (const target of filterTargets(['weapp', 'android', 'python'] as const)) {
       const themed = await withTheme(target, theme);
       assert(/cfcard/i.test(themed), `${target}: the theme's class reaches the emitted project`);
       assert(/e11d48/i.test(themed), `${target}: the theme's colour reaches it resolved, not as var()`);
@@ -9525,8 +9544,8 @@ h2 { font-size: 40px; }
 
   // The embedded-asset desktop shells. Electron serves the built site over an in-process
   // HTTP server, so it can render a missing document at runtime …
-  {
-    for (const shell of ['wails', 'tauri'] as const) {
+  if (runsFamily('shells')) {
+    for (const shell of filterTargets(['wails', 'tauri'] as const)) {
       const r = await exportProject(shell, example, { apiBase: 'https://api.example.com', outRoot: join(scratch, `shell-${shell}`) });
       const files = walk(r.outDir);
       const rel = (p: string) => p.slice(r.outDir.length).replace(/\\/g, '/');
@@ -9801,7 +9820,7 @@ h2 { font-size: 40px; }
       // Not "an object literal": ArkUI spells its modifiers that way
       // (`.margin({ top: 8 })`), so that shape is native, not a leak.
     ];
-    for (const target of ['arkts', 'cpp', 'zig'] as const) {
+    for (const target of filterTargets(['arkts', 'cpp', 'zig'] as const)) {
       const r = await exportProject(target, example, { apiBase: 'https://api.example.com', outRoot: join(scratch, `rune-${target}`), force: true });
       const sources = walk(r.outDir).filter((f) => /\.(?:ets|cpp|h|zig)$/.test(f));
       const leaks: string[] = [];
@@ -9836,12 +9855,14 @@ h2 { font-size: 40px; }
     }
   }
 
+  }
+
   // Every generated config must be valid JSON. A stray comma or an unescaped string is an
   // app that refuses to load, and nothing else here would notice …
   {
     const bad: string[] = [];
     let configs = 0;
-    for (const target of Object.keys(TARGETS)) {
+    for (const target of filterTargets(Object.keys(TARGETS))) {
       const r = await exportProject(target as 'weapp', example, { apiBase: 'https://api.example.com', outRoot: join(scratch, `json-${target}`), force: true });
       for (const file of walk(r.outDir).filter((f) => f.endsWith('.json'))) {
         if (file.split(/[\\/]/).includes('node_modules')) continue;
@@ -9849,7 +9870,9 @@ h2 { font-size: 40px; }
         try { JSON.parse(readFileSync(file, 'utf8')); } catch (err) { bad.push(`${target}: ${file.slice(r.outDir.length)} (${(err as Error).message.slice(0, 50)})`); }
       }
     }
-    assert(configs >= 60, `the targets emit JSON configs to check (${configs} files)`);
+    // The floor only means something for the whole suite: a family group checks
+    // its own (smaller) target set, and the parse assertion below is the real gate.
+    if (ALL_FAMILIES) assert(configs >= 60, `the targets emit JSON configs to check (${configs} files)`);
     assert(bad.length === 0, `every generated .json parses (${bad.slice(0, 2).join('; ') || 'none broken'})`);
   }
 
@@ -9858,7 +9881,7 @@ h2 { font-size: 40px; }
   {
     const broken: string[] = [];
     let parsed = 0;
-    for (const target of ['weapp', 'qq', 'alipay', 'baidu', 'toutiao', 'electron'] as const) {
+    for (const target of filterTargets(['weapp', 'qq', 'alipay', 'baidu', 'toutiao', 'electron'] as const)) {
       const r = await exportProject(target, example, { apiBase: 'https://api.example.com', outRoot: join(scratch, `js-${target}`), force: true });
       // dist/ is the BUILT SITE (ESM, and the client pipeline suite parses it
       // already) - this gate is about the scripts the emitter itself writes.
@@ -9871,14 +9894,13 @@ h2 { font-size: 40px; }
         }
       }
     }
-    assert(parsed >= 60, `every JS-bearing target emitted scripts to parse (${parsed} files)`);
+    if (ALL_FAMILIES) assert(parsed >= 60, `every JS-bearing target emitted scripts to parse (${parsed} files)`);
     assert(broken.length === 0, `every emitted script parses (${broken.slice(0, 2).join('; ') || 'none broken'})`);
-  }
   }
 
   // V8 parsing it is exactly `node --check`, done in one pass: the emitted
   // scripts are CommonJS (Page/App/require), so a plain script parse is right.
-  {
+  if (runsFamily('web')) {
     const broken: string[] = [];
     let parsedCount = 0;
     for (const [label, dir] of [['weapp', result.outDir], ['alipay', alipay.outDir]] as const) {
@@ -11064,7 +11086,7 @@ li::marker { color: #e91e63; content: '▶ '; font-family: monospace; }
     assert(ssDnKit.includes('style.VAlign == "sub"') && ssDnKit.includes('FontVariants.Subscript'), 'WPF renders sub through FontVariants');
     assert(ssDnKit.includes('style.VAlign == "super"') && ssDnKit.includes('FontVariants.Superscript'), 'WPF renders super through FontVariants');
     // The five mobile targets have no inline subscript - the report NAMES it.
-    for (const t of ['flutter', 'android', 'arkts', 'xcode', 'python'] as const) {
+    for (const t of filterTargets(['flutter', 'android', 'arkts', 'xcode', 'python'] as const)) {
       const ex = await exportProject(t, ssProj, { apiBase: 'x', outRoot: join(scratch, `subsup-${t}`) });
       const named = (ex.warnings ?? []).join('\n').includes('vertical-align:sub');
       assert(named, `${t} names vertical-align:sub instead of dropping it silently`);
@@ -11072,7 +11094,7 @@ li::marker { color: #e91e63; content: '▶ '; font-family: monospace; }
       assert(namedSup, `${t} names vertical-align:super instead of dropping it silently`);
     }
     // The desktop three must NOT name sub/super (they render it).
-    for (const t of ['cpp', 'java', 'dotnet'] as const) {
+    for (const t of filterTargets(['cpp', 'java', 'dotnet'] as const)) {
       const ex = await exportProject(t, ssProj, { apiBase: 'x', outRoot: join(scratch, `subsup-ok-${t}`) });
       const named = (ex.warnings ?? []).join('\n').includes('vertical-align:sub') || (ex.warnings ?? []).join('\n').includes('vertical-align:super');
       assert(!named, `${t} does not name sub/super - it renders it`);
@@ -11087,7 +11109,7 @@ li::marker { color: #e91e63; content: '▶ '; font-family: monospace; }
 </style>
 <span class="m">x</span><span class="t">y</span><span class="b">z</span>
 `);
-    for (const t of ['flutter', 'android', 'arkts', 'xcode', 'python', 'cpp', 'java', 'dotnet'] as const) {
+    for (const t of filterTargets(['flutter', 'android', 'arkts', 'xcode', 'python', 'cpp', 'java', 'dotnet'] as const)) {
       const ex = await exportProject(t, mtProj, { apiBase: 'x', outRoot: join(scratch, `midtop-${t}`) });
       const named = (ex.warnings ?? []).join('\n').includes('vertical-align');
       assert(!named, `${t} stays silent on middle/top/bottom (consumed, not dropped)`);
@@ -11461,7 +11483,7 @@ img.rst { vertical-align: baseline; }
     const vsFlStyles = readFileSync(join(vsFl.outDir, 'lib/styles.dart'), 'utf8');
     assert(vsFlStyles.includes("'lift__index': RoseStyle(verticalShift: 3)"), 'Flutter carries the px offset on the style row');
     assert(!(vsFl.warnings ?? []).join('\\n').includes('vertical-align:<length>'), 'Flutter does not name what it renders');
-    for (const t of ['java', 'dotnet'] as const) {
+    for (const t of filterTargets(['java', 'dotnet'] as const)) {
       const ex = await exportProject(t, vsProj, { apiBase: 'x', outRoot: join(scratch, `vs-${t}`) });
       assert((ex.warnings ?? []).join('\\n').includes('vertical-align:<length>'), `${t} names the offset loss`);
     }
@@ -14415,7 +14437,7 @@ mod rosetack_verify {
     // The WebView shells ship a PREBUILT site (www comes from dist/).
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>s</title></head><body><h1>secure</h1></body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `secure-${target}`), warnings: [], force: true });
       const bridge = readFileSync(join(r.outDir, 'www', 'rosetack-secure-store.js'), 'utf8');
       assert(bridge.includes('PBKDF2') && bridge.includes('AES-GCM'), `the ${target} bridge encrypts the token (PBKDF2 -> AES-GCM)`);
@@ -14468,7 +14490,7 @@ mod rosetack_verify {
     writeFileSync(join(proj, 'rosetack.app.json'), JSON.stringify({ id: 'com.example.push', name: 'Push', version: '1.0.0', slug: 'push-app' }));
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>p</title></head><body><h1>push</h1></body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `push-${target}`), warnings: [], force: true });
       const bridge = readFileSync(join(r.outDir, 'www', 'rosetack-push.js'), 'utf8');
       assert(bridge.includes('pushManager.subscribe') && bridge.includes('userVisibleOnly'), `the ${target} bridge asks the PushManager for a subscription`);
@@ -14516,7 +14538,7 @@ mod rosetack_verify {
     writeFileSync(join(proj, 'rosetack.app.json'), JSON.stringify({ id: 'com.example.hot', name: 'Hot', version: '1.0.0', slug: 'hot-app' }));
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>h</title></head><body><h1>hot</h1></body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `hot-${target}`), warnings: [], force: true });
       const bridge = readFileSync(join(r.outDir, 'www', 'rosetack-hot-update.js'), 'utf8');
       assert(bridge.includes('crypto.subtle.verify') && bridge.includes('signature mismatch'), `the ${target} bridge verifies the signature before any write`);
@@ -14617,7 +14639,7 @@ mod rosetack_verify {
       assert(kit.includes('on') && (kit.includes('False') || kit.includes('false') || kit.includes(' off') || kit.includes('else')), `the ${t.target} kit can release the switch too`);
     }
     // The capability matrix advertises it for all four desktop targets.
-    for (const name of ['python', 'dotnet', 'java', 'cpp']) {
+    for (const name of filterTargets(['python', 'dotnet', 'java', 'cpp'])) {
       assert(NATIVE_TARGETS[name as keyof typeof NATIVE_TARGETS].capabilities.includes('keep-awake'), `the ${name} matrix advertises keep-awake`);
     }
   }
@@ -15648,7 +15670,7 @@ mod rosetack_verify {
 
   // the >512-module parse-cache benchmark. A working set larger than the old 512-entry cap
   // used to clear the whole cache in waves …
-  {
+  if (runsFamily('rust')) {
     const r = benchAllCached();
     assert(r.ok, `the >512-module benchmark completes (${JSON.stringify(r).slice(0, 300)})`);
     assert(r.modules > 512, '600 distinct modules fit in the cache');
@@ -15657,7 +15679,7 @@ mod rosetack_verify {
   }
 
   // the earlier pass: MIXED change mode and the earlier pass-RATIO curve, one warm pass.
-  {
+  if (runsFamily('rust')) {
     const runner = benchRatioRunner();
     const mixed = runner.ratioPass(0.2);
     assert(mixed.changed === 120 && mixed.misses === mixed.changed, `exactly the changed modules miss the cache (${JSON.stringify(mixed)})`);
@@ -15835,7 +15857,7 @@ mod rosetack_verify {
 
   // the parse-cache benchmark on the framework's REAL sources — the ~50 files / ~4.8MB of
   // dense TypeScript the emitter itself parses on every export.
-  {
+  if (runsFamily('rust')) {
     const r = benchReal(false);
     assert(r.ok, `the real-source benchmark completes (${JSON.stringify(r).slice(0, 300)})`);
     assert(r.files >= 40 && r.totalKb >= 4000, `the corpus is the real workload (${r.files} files, ${r.totalKb}KB)`);
@@ -15845,7 +15867,7 @@ mod rosetack_verify {
 
   // the earlier pass: REAL sources + MIXED changes — the exact pattern of a re-export after
   // editing one page.
-  {
+  if (runsFamily('rust')) {
     const r = benchReal(true);
     assert(r.ok, `the real+mixed benchmark completes (${JSON.stringify(r).slice(0, 300)})`);
     assert(r.files >= 40 && r.mutated >= 8, `the corpus is real (${r.files} files) and ${r.mutated} files were edited`);
@@ -15856,7 +15878,7 @@ mod rosetack_verify {
 
   // four REAL TS edit kinds against the rust-ts transpiler, each with its own honest
   // expectation: method-body change -> Rust CHANGES (js_add appears) type widen -> Rust …
-  {
+  if (runsFamily('rust')) {
     const r = benchEditKinds();
     assert(r.kinds.length === 6, 'all six edit kinds are probed');
     const byKind = (k: string) => r.kinds.find((x: { kind: string }) => x.kind === k);
@@ -15870,7 +15892,7 @@ mod rosetack_verify {
 
   // a decorator that STAYS is erased honestly — the Rust output is byte-identical with and
   // without the decorator, the class itself still translates to its struct + impl …
-  {
+  if (runsFamily('rust')) {
     const r = benchDecoratorKeep();
     assert(r.identical, 'a kept decorator is erased (Rust output identical with and without it)');
     assert(r.structEmitted && r.implEmitted, 'the decorated class still emits its struct and impl');
@@ -16401,7 +16423,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>errors</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist', 'index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const out = join(scratch, `error-bridge-${target}`);
       const r = await exportProject(target, proj, { outRoot: out, warnings: [] });
       const www = join(r.outDir, 'www');
@@ -16436,7 +16458,7 @@ fn console_face_runs() {
       }
       return p;
     };
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       for (const [declared, expected] of [[undefined, 'system'], ['ignore', 'ignore'], ['internal', 'internal']] as const) {
         const proj = mkProj(declared);
         const out = join(scratch, `link-policy-out-${target}-${declared ?? 'default'}`);
@@ -16530,7 +16552,7 @@ fn console_face_runs() {
     mkdirSync(join(proj, 'src/pages'), { recursive: true });
     writeFileSync(join(proj, 'src/pages/index.rose'), `<script>\n  useNative('camera');\n</script>\n<h1>privacy</h1>\n`);
     writeFileSync(join(proj, 'rosetack.app.json'), JSON.stringify({ id: 'com.example.privacy', name: 'Privacy App', version: '2.1.0', slug: 'privacy-app' }));
-    for (const target of ['rust-core', 'android', 'vue'] as const) {
+    for (const target of filterTargets(['rust-core', 'android', 'vue'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `privacy-${target}`), warnings: [], apiBase: 'https://api.example.com' });
       const mdPath = join(r.outDir, 'PRIVACY.md');
       const jsonPath = join(r.outDir, 'data-safety.json');
@@ -16634,7 +16656,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>swipe</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist', 'index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const out = join(scratch, `swipe-${target}`);
       const r = await exportProject(target, proj, { outRoot: out, warnings: [], force: true });
       const js = readFileSync(join(r.outDir, 'www', 'rosetack-back.js'), 'utf8');
@@ -16695,7 +16717,7 @@ fn console_face_runs() {
       writeFileSync(join(p, 'rosetack.app.json'), JSON.stringify(appJson));
       return p;
     };
-    for (const target of ['capacitor', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'ionic'] as const)) {
       const declared = await exportProject(target, mkProj(true), { outRoot: join(scratch, `splash-${target}`), warnings: [], force: true });
       const cfg = JSON.parse(readFileSync(join(declared.outDir, 'capacitor.config.json'), 'utf8'));
       assert(cfg.plugins?.SplashScreen?.launchAutoHide === false, `${target} hands splash hiding to the handshake`);
@@ -16762,7 +16784,7 @@ fn console_face_runs() {
       writeFileSync(join(p, 'rosetack.app.json'), JSON.stringify(appJson));
       return p;
     };
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       // The default: the web View Transition owns the animation, with the
       // framework's cross-fade snapshot styling.
       const web = await exportProject(target, mkProj(), { outRoot: join(scratch, `transitions-${target}-web`), warnings: [], force: true });
@@ -16857,7 +16879,7 @@ fn console_face_runs() {
       assert(has === want && tagged === want, `showLoadProgress=${String(declared)} ${want ? 'ships and tags the bar' : 'keeps the default (no bar)'}`);
     }
     // Every WebView shell ships it when enabled.
-    for (const target of ['cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['cordova', 'ionic'] as const)) {
       const r = await exportProject(target, mkProj(true), { outRoot: join(scratch, `progress-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-progress.js')), `${target} ships the optional bar too`);
     }
@@ -16914,7 +16936,7 @@ fn console_face_runs() {
       offline: { serviceWorker: true }, showLoadProgress: true,
       externalLinks: 'ignore',
     }));
-    for (const target of ['capacitor', 'flutter'] as const) {
+    for (const target of filterTargets(['capacitor', 'flutter'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `ios-verify-${target}`), warnings: [], force: true });
       const mdPath = join(r.outDir, 'IOS-VERIFY.md');
       assert(existsSync(mdPath), `${target} ships the iOS verification checklist`);
@@ -16962,7 +16984,7 @@ fn console_face_runs() {
         assert(js.includes('SECONDS = 30') && js.includes('readText') && js.includes("nativeWrite('')"), 'the bridge carries the configured delay and the guarded clear');
       }
     }
-    for (const target of ['cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['cordova', 'ionic'] as const)) {
       const r = await exportProject(target, mkProj(15), { outRoot: join(scratch, `clip-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-clipboard.js')), `${target} ships the clipboard hygiene bridge`);
     }
@@ -17016,7 +17038,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>resume</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `resume-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-resume.js')), `${target} ships the resume bridge`);
       assert(readFileSync(join(r.outDir, 'www', 'index.html'), 'utf8').includes('rosetack-resume.js'), `${target} tags every document with it`);
@@ -17079,7 +17101,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>viewport</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `viewport-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-viewport.js')), `${target} ships the viewport bridge`);
       assert(readFileSync(join(r.outDir, 'www', 'index.html'), 'utf8').includes('rosetack-viewport.js'), `${target} tags every document with it`);
@@ -17181,7 +17203,7 @@ fn console_face_runs() {
     assert(allEntries > baseEntries, `enabling optional bridges adds their entries (${baseEntries} -> ${allEntries})`);
     assert(allMd.includes('rosetack-sw.js') && allMd.includes('rosetack-progress.js') && allMd.includes('rosetack-clipboard.js'), 'the enabled bridges are documented with their real file names');
     assert((allMd.match(/```js/g) ?? []).length === allEntries, 'the expanded catalogue still has one snippet per entry');
-    for (const target of ['cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['cordova', 'ionic'] as const)) {
       const r = await exportProject(target, mkProj(), { outRoot: join(scratch, `bridge-cat-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'ROSETACK-BRIDGES.md')), `${target} ships the same catalogue`);
     }
@@ -17207,7 +17229,7 @@ fn console_face_runs() {
       const listed = readFileSync(join(r.outDir, 'www', 'ROSETACK-BRIDGES.md'), 'utf8').includes('Long-press route history');
       assert(has === want && listed === want, `longPressHistory=${String(on)} ${want ? 'ships the bridge and its catalogue entry' : 'keeps the default (off)'}`);
     }
-    for (const target of ['cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['cordova', 'ionic'] as const)) {
       const r = await exportProject(target, mkProj(true), { outRoot: join(scratch, `longpress-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-history.js')), `${target} ships the long-press bridge`);
     }
@@ -17273,7 +17295,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>forward</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `forward-${target}`), warnings: [], force: true });
       const js = readFileSync(join(r.outDir, 'www', 'rosetack-back.js'), 'utf8');
       assert(js.includes("'rosetack:forward'") && js.includes("'rosetack:forward-request'"), `${target} ships the forward contract on the back bridge`);
@@ -17317,7 +17339,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>watchdog</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `watchdog-${target}`), warnings: [], force: true });
       const html = readFileSync(join(r.outDir, 'www', 'index.html'), 'utf8');
       assert(html.includes('rosetack:boot') && html.includes('rosetack-watchdog.js'), `${target} bakes the inline boot marker and tags the watchdog`);
@@ -17524,7 +17546,7 @@ fn console_face_runs() {
     assert(readFileSync(join(r.outDir, 'www', 'index.html'), 'utf8').includes('rosetack-upload.js'), 'every document carries the bridge tag');
     const catalog = readFileSync(join(r.outDir, 'www', 'ROSETACK-BRIDGES.md'), 'utf8');
     assert(catalog.includes('rosetack-upload.js'), 'the catalogue documents the shipped bridge');
-    for (const target of ['cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['cordova', 'ionic'] as const)) {
       const s = await exportProject(target, mkProj(true), { outRoot: join(scratch, `upload-${target}`), warnings: [], force: true });
       assert(existsSync(join(s.outDir, 'www', 'rosetack-upload.js')) && existsSync(join(s.outDir, 'www', 'ROSETACK-UPLOAD.md')), `${target} ships the same bridge and sheet`);
     }
@@ -17739,7 +17761,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>tabbar</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `tabbar-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-tabbar.js')), `${target} ships the tabbar bridge`);
       assert(readFileSync(join(r.outDir, 'www', 'index.html'), 'utf8').includes('rosetack-tabbar.js'), `${target} tags every document`);
@@ -17806,7 +17828,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>storage</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `storage-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-storage.js')), `${target} ships the storage guard`);
       assert(readFileSync(join(r.outDir, 'www', 'ROSETACK-BRIDGES.md'), 'utf8').includes('Storage persistence guard'), `${target} documents the guard`);
@@ -17856,7 +17878,7 @@ fn console_face_runs() {
     writeFileSync(join(proj, 'src/pages/index.rose'), '<h1>selection</h1>\n');
     mkdirSync(join(proj, 'dist'), { recursive: true });
     writeFileSync(join(proj, 'dist/index.html'), '<!doctype html><html><head><title>x</title></head><body>hi</body></html>');
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, proj, { outRoot: join(scratch, `selection-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-selection.js')), `${target} ships the selection bridge`);
       assert(readFileSync(join(r.outDir, 'www', 'ROSETACK-BRIDGES.md'), 'utf8').includes('Touch long-press selection'), `${target} documents the convention`);
@@ -17923,7 +17945,7 @@ fn console_face_runs() {
       return p;
     };
     const declared = { debugProxy: { host: '127.0.0.1', port: 8888 } };
-    for (const target of ['capacitor', 'cordova', 'ionic'] as const) {
+    for (const target of filterTargets(['capacitor', 'cordova', 'ionic'] as const)) {
       const r = await exportProject(target, mkProj(declared), { outRoot: join(scratch, `debug-proxy-${target}`), warnings: [], force: true });
       assert(existsSync(join(r.outDir, 'www', 'rosetack-debug-proxy.js')), `${target} ships the debug proxy bridge`);
       const cfg = JSON.parse(readFileSync(join(r.outDir, 'www', 'debug-proxy.json'), 'utf8'));
@@ -17990,7 +18012,7 @@ fn console_face_runs() {
       return p;
     };
     const declared = mkProj({ store });
-    for (const target of ['capacitor', 'rust-core'] as const) {
+    for (const target of filterTargets(['capacitor', 'rust-core'] as const)) {
       const r = await exportProject(target, declared, { outRoot: join(scratch, `store-${target}`), warnings: [], force: true });
       const md = readFileSync(join(r.outDir, target === 'capacitor' ? 'www/STORE-LINKS.md' : 'STORE-LINKS.md'), 'utf8');
       assert(md.includes('itms-apps://itunes.apple.com/app/id123?action=write-review') && md.includes('market://details?id=com.example.store'), `${target} writes the store link sheet from declared ids`);

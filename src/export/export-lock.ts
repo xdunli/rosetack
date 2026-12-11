@@ -18,9 +18,12 @@ interface LockOwner {
   token: string;
 }
 
-const LOCK_PATH = path.join(os.homedir(), '.rosetack-export.lock');
+const LOCK_PATH = process.env.ROSETACK_EXPORT_LOCK || path.join(os.homedir(), '.rosetack-export.lock');
 const STALE_AFTER_MS = 30 * 60 * 1000;
 const WAIT_TIMEOUT_MS = 30 * 60 * 1000;
+/** A held lock refreshes its mtime this often, so the file's age is a true
+ *  liveness signal even when the holder's pid has been reused by the OS. */
+const HEARTBEAT_MS = 60 * 1000;
 const localTails = new Map<string, Promise<void>>();
 
 /** Optional, env-gated lock trace: exact acquire/release timestamps for the
@@ -35,9 +38,18 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function ownerAlive(owner: LockOwner): boolean {
-  if (Date.now() - owner.started > STALE_AFTER_MS) return false;
+function ownerAlive(owner: LockOwner | null): boolean {
+  // A lock with no usable pid (an older build's format, or a half-written
+  // file) says nothing about a holder: the caller decides from the file age.
+  if (!owner || !Number.isFinite(owner.pid) || owner.pid <= 0) return false;
   try { process.kill(owner.pid, 0); return true; } catch { return false; }
+}
+
+/** Age of the lock file in ms, Infinity when it is gone. A live holder keeps
+ *  it fresh with a heartbeat, so an old mtime means the holder is dead even
+ *  when its pid now belongs to an unrelated live process. */
+function lockAge(): number {
+  try { return Date.now() - fs.statSync(LOCK_PATH).mtimeMs; } catch { return Infinity; }
 }
 
 function readOwner(): LockOwner | null {
@@ -56,11 +68,15 @@ function acquire(owner: LockOwner): void {
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       const current = readOwner();
-      if (!current || !ownerAlive(current)) {
+      const age = lockAge();
+      // A lock older than STALE_AFTER_MS is not a running export, whatever its
+      // pid says: the holder's pid can be recycled by the OS, and
+      // process.kill(pid, 0) then reports an unrelated live process. The holder
+      // refreshes mtime while it runs, so age is the honest signal. It also
+      // covers locks written by older builds without a `started` stamp.
+      if (age > STALE_AFTER_MS || !ownerAlive(current)) {
         // A freshly created lock may be mid-write. Only clear a lock whose
         // owner is genuinely gone; otherwise let the caller poll.
-        let age = Infinity;
-        try { age = Date.now() - fs.statSync(LOCK_PATH).mtimeMs; } catch { /* gone */ }
         if (age < 5_000) throw Object.assign(new Error('locked'), { code: 'ROSETACK_EXPORT_BUSY' });
         try { fs.rmSync(LOCK_PATH, { force: true }); } catch { /* another writer won */ }
         continue;
@@ -83,8 +99,15 @@ async function withFileLock<T>(owner: LockOwner, fn: () => Promise<T>): Promise<
     }
   }
   trace('acquire', owner);
+  // Keep the lock fresh while it is held: a waiter may otherwise decide an
+  // hour-long export is a dead holder's leftover and steal it.
+  const heartbeat = setInterval(() => {
+    try { const now = new Date(); fs.utimesSync(LOCK_PATH, now, now); } catch { /* gone: the next waiter takes over */ }
+  }, HEARTBEAT_MS);
+  heartbeat.unref?.();
   try { return await fn(); }
   finally {
+    clearInterval(heartbeat);
     trace('release', owner);
     const current = readOwner();
     if (!current || current.token === owner.token) {
