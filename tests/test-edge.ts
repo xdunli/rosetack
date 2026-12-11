@@ -322,7 +322,7 @@ await likePass({}, 'a POST with neither Origin nor Sec-Fetch-Site passes (not CS
   const cfgProj = join(scratch, 'csp-config-proj');
   mkdirSync(join(scratch, 'cfgbuild'), { recursive: true });
   mkdirSync(join(cfgProj, 'src/pages'), { recursive: true });
-  writeFileSync(join(cfgProj, 'rosetack.config.js'), `export default [{ name: 'noop', transform: (c) => c }];
+  writeFileSync(join(cfgProj, 'rosetack.config.js'), `export default [{ name: 'noop', capabilities: ['compiler:transform'], transform: (c) => c }];
 export const csp = { connectSrc: 'http: https://models.local', imgSrc: 'https://img.local' };`);
   writeFileSync(join(cfgProj, 'src/pages/index.rose'), `<script>
   export const csp = { nonce: true };

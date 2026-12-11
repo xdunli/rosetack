@@ -24,6 +24,7 @@ const CHANNEL = 'rosetack_store';
 export default [
   {
     name: 'pg-store',
+    capabilities: ['hooks:serve'],
     async onServe({ store }) {
       const url = process.env.DATABASE_URL;
       if (!url) {

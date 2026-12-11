@@ -35,8 +35,12 @@ import { rmTreeParallel, sweepStaleBuildDirs } from './rm-fast.js';
 import { fnv1a32 } from '../hash.js';
 import { resolveBraceBlocks, resolveCommentBlocks } from '../platform-blocks.js';
 import { loadDataConfig, runtimeDataConfig } from '../data/config.js';
+import { assertPluginCapabilities, createPluginContext, PluginCapabilityError } from '../cli/plugin-caps.js';
+import type { PluginCapability, PluginContext, PluginMode } from '../cli/plugin-caps.js';
 export { RoseError, lineOf, lineAt, errorInfo, codeFrame } from './errors.js';
 export type { RoseErrorInfo } from './errors.js';
+export { PLUGIN_CAPABILITIES } from '../cli/plugin-caps.js';
+export type { PluginCapability, PluginContext, PluginMode } from '../cli/plugin-caps.js';
 import type { PwaInput } from '../pwa.js';
 
 const COMPONENT_RE = /<script>([\s\S]*?)<\/script>/;
@@ -1355,19 +1359,24 @@ export interface StoreBridge {
 
 export interface Plugin {
   name: string;
+  /** What this plugin may use: fs:read, fs:write, net, compiler:transform, hooks:build, hooks:serve, hooks:request.
+   *  Least privilege is the default - no field means no capabilities, and an undeclared API throws. */
+  capabilities?: PluginCapability[];
   /** Return `{ code, deps }` to declare the files this transform reads (a
    *  compile-time `fs.readFileSync` of injected CSS, for instance): the memo
    *  key folds each dep's mtime, so editing a dep recompiles the .rose that
    *  pulled it in - BUG.md BB. A bare string return keeps the old contract. */
-  transform?(code: string, filePath: string): string | Promise<string> | { code: string; deps?: string[] } | Promise<{ code: string; deps?: string[] }>;
+  transform?(code: string, filePath: string, ctx: PluginContext): string | Promise<string> | { code: string; deps?: string[] } | Promise<{ code: string; deps?: string[] }>;
+  /** Once per build, after the config loads and before compilation: generate assets, warm a cache... */
+  onBuild?(info: { root: string; outDir: string; mode: PluginMode }, ctx: PluginContext): void | Promise<void>;
   /** Before routing and middleware. Return a Response to short-circuit (auth wall, rate limit, maintenance page). */
-  onRequest?(ctx: RequestHookContext): Response | void | Promise<Response | void>;
+  onRequest?(ctx: RequestHookContext, pluginCtx: PluginContext): Response | void | Promise<Response | void>;
   /** After the response exists, before it is sent. Return a Response to replace it. */
-  onResponse?(ctx: RequestHookContext, res: Response): Response | void | Promise<Response | void>;
+  onResponse?(ctx: RequestHookContext, res: Response, pluginCtx: PluginContext): Response | void | Promise<Response | void>;
   /** Worker start: open a connection pool, warm a cache, install a cross-machine store driver. */
-  onServe?(meta: { port: number; workers: number; store: StoreBridge }): void | Promise<void>;
+  onServe?(meta: { port: number; workers: number; store: StoreBridge }, ctx: PluginContext): void | Promise<void>;
   /** Worker drain, before exit: close the pool. */
-  onShutdown?(): void | Promise<void>;
+  onShutdown?(ctx: PluginContext): void | Promise<void>;
 }
 
 
@@ -1448,12 +1457,14 @@ export interface BrotliConfig {
   quality?: number;
 }
 
-export async function loadConfig(root: string): Promise<rosetackConfig> {
+export async function loadConfig(root: string, mode: PluginMode = 'production'): Promise<rosetackConfig> {
   const file = path.join(root, 'rosetack.config.js');
   if (!fs.existsSync(file)) return { plugins: [], i18n: {} };
   const mod = await import(pathToFileURL(file).href + `?t=${Date.now()}`);
+  const plugins = ((mod.default as Plugin[] | undefined) ?? []).filter((p): p is Plugin => Boolean(p));
+  for (const plugin of plugins) assertPluginCapabilities(plugin, { mode });
   return {
-    plugins: (mod.default as Plugin[] | undefined) ?? [],
+    plugins,
     i18n: (mod.i18n as I18nConfig | undefined) ?? {},
     site: typeof mod.site === 'string' ? mod.site : typeof mod.siteUrl === 'string' ? mod.siteUrl : undefined,
     pwa: (mod.pwa as PwaInput | undefined) ?? undefined,
@@ -1466,8 +1477,8 @@ export async function loadConfig(root: string): Promise<rosetackConfig> {
 }
 
 /** The plugins alone (the serve command's lifecycle hooks). */
-export async function loadPlugins(root: string): Promise<Plugin[]> {
-  return (await loadConfig(root)).plugins;
+export async function loadPlugins(root: string, mode: PluginMode = 'production'): Promise<Plugin[]> {
+  return (await loadConfig(root, mode)).plugins;
 }
 
 /**
@@ -2345,13 +2356,21 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   for (const p of plugins) {
     if (!p.transform) continue;
     try {
-      const out = await p.transform(source, filePath);
+      // The transform only ever sees the APIs its plugin declared.
+      const ctx = createPluginContext(p);
+      const out = await p.transform(source, filePath, ctx);
       if (typeof out === 'string') source = out;
       else {
         source = out.code;
         for (const dep of out.deps ?? []) __pluginDepsFor(filePath).add(dep);
       }
     } catch (err) {
+      if (err instanceof PluginCapabilityError) {
+        throw new RoseError('E-PLUGIN', err.message, {
+          file: filePath,
+          hint: `declare the missing capability on the "${p.name}" plugin in rosetack.config.js`,
+        });
+      }
       throw new RoseError(
         'E-PLUGIN',
         `plugin ${p.name} failed on ${path.basename(filePath)}: ${err instanceof Error ? err.message : String(err)}`,
@@ -6552,7 +6571,7 @@ export async function assertEmittedJsParseable(outDir: string, warnings: string[
   for (const file of (await walk(outDir)).sort()) await assertJsParseable(file);
 }
 
-export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean; sourcemap?: boolean; cache?: boolean; cacheDir?: string } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
+export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean; sourcemap?: boolean; cache?: boolean; cacheDir?: string; mode?: PluginMode } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
   // The scans below return paths joined onto `root`, and every import is resolved with
   // `path.resolve` (absolute).
   const root = path.resolve(rootArg);
@@ -6612,7 +6631,18 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
     files.length = 0;
     files.push(...kept);
   }
-  const config = await loadConfig(root);
+  const mode: PluginMode = opts.mode ?? 'production';
+  let config: rosetackConfig;
+  try {
+    config = await loadConfig(root, mode);
+  } catch (err) {
+    if (err instanceof PluginCapabilityError) {
+      throw new RoseError('E-PLUGIN', err.message, {
+        hint: 'declare the capability on that plugin in rosetack.config.js; docs/plugin-capabilities.md lists every capability and the API it unlocks',
+      });
+    }
+    throw err;
+  }
   // The data layer's connection config is a BUILD input: the server bundle
   // cannot read data.config.ts at runtime, so its JSON-safe half (driver and
   // file) is inlined here. ROSETACK_DB is deliberately not baked - it is a
@@ -6631,6 +6661,23 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   const streamShellDelayDefault = Number.isFinite(configShellDelay) && configShellDelay >= 0 ? configShellDelay : 60;
   __watchList = (config.watch ?? []).map((w) => path.isAbsolute(w) ? w : path.join(root, w));
   const plugins = config.plugins;
+  // The build hook: once per build, after the config loads and before compilation.
+  // It runs with the same capability-scoped context every other hook gets.
+  for (const p of plugins) {
+    if (!p.onBuild) continue;
+    try {
+      await p.onBuild({ root, outDir, mode }, createPluginContext(p, { mode }));
+    } catch (err) {
+      if (err instanceof PluginCapabilityError) {
+        throw new RoseError('E-PLUGIN', err.message, { hint: `declare the missing capability on the "${p.name}" plugin in rosetack.config.js` });
+      }
+      throw new RoseError(
+        'E-PLUGIN',
+        `plugin ${p.name} onBuild failed: ${err instanceof Error ? err.message : String(err)}`,
+        { hint: 'the error above came from inside the plugin - fix its onBuild() (or remove the plugin from rosetack.config.js)' },
+      );
+    }
+  }
   const scopeKeys = files.map((f, i) => {
     const base = infos[i].isComponent ? path.join(root, 'src') : path.join(root, 'src', 'pages');
     return path.relative(base, f).replace(/\\/g, '/').replace(/\.rose$/, '');
@@ -6780,14 +6827,24 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
 
   const runtimePlugins = plugins.filter((p) => p && (p.onRequest || p.onResponse));
   if (runtimePlugins.length > 0) {
+    // The bundled server enforces the same capability rules as the build: the
+    // helper is copied next to the generated entry instead of imported from
+    // the framework install (the config is never bundled, but this is).
+    const pluginCapsSrc = [
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'plugin-caps.ts'),
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src', 'cli', 'plugin-caps.ts'),
+    ].find((c) => fs.existsSync(c));
+    if (!pluginCapsSrc) throw new RoseError('E-INTERNAL', 'rosetack: src/cli/plugin-caps.ts was not found next to the compiler', { hint: 'the published package ships src/ beside dist-cli/ - reinstall it' });
+    fs.copyFileSync(pluginCapsSrc, path.join(buildDir, 'plugin-caps.ts'));
     const configRel = path.relative(buildDir, path.join(root, 'rosetack.config.js')).replace(/\\/g, '/');
     await fs.promises.writeFile(path.join(buildDir, 'plugins.js'), `
 import config from ${JSON.stringify(configRel)};
+import { createPluginContext } from './plugin-caps.ts';
 
 const list = Array.isArray(config) ? config : [];
 export const hooks = list
   .filter((p) => p && (p.onRequest || p.onResponse))
-  .map((p) => ({ name: p.name, onRequest: p.onRequest ? p.onRequest.bind(p) : null, onResponse: p.onResponse ? p.onResponse.bind(p) : null }));
+  .map((p) => ({ name: p.name, ctx: createPluginContext(p, { mode: '${mode}' }), onRequest: p.onRequest ? p.onRequest.bind(p) : null, onResponse: p.onResponse ? p.onResponse.bind(p) : null }));
 
 export const hasRequestHooks = hooks.some((p) => p.onRequest);
 export const hasResponseHooks = hooks.some((p) => p.onResponse);
@@ -7242,7 +7299,7 @@ export async function runRequestHooks(ctx) {
   for (const p of __pluginHooks) {
     if (!p.onRequest) continue;
     try {
-      const r = await p.onRequest(ctx);
+      const r = await p.onRequest(ctx, p.ctx);
       if (r instanceof Response) return r;
     } catch (err) {
       console.error('rosetack: plugin', p.name, 'onRequest failed:', err instanceof Error ? err.message : err);
@@ -7256,7 +7313,7 @@ export async function runResponseHooks(ctx, res) {
   for (const p of __pluginHooks) {
     if (!p.onResponse) continue;
     try {
-      const r = await p.onResponse(ctx, out);
+      const r = await p.onResponse(ctx, out, p.ctx);
       if (r instanceof Response) out = r;
     } catch (err) {
       console.error('rosetack: plugin', p.name, 'onResponse failed:', err instanceof Error ? err.message : err);

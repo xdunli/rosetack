@@ -1,12 +1,14 @@
 export default [
   {
     name: 'thorn',
+    capabilities: ['compiler:transform'],
     transform(code) {
       return code.replaceAll('@thorn', '\u{1F339}');
     },
   },
   {
     name: 'document-marker',
+    capabilities: ['hooks:request'],
     async onResponse(ctx, res) {
       const type = res.headers.get('content-type') || '';
       if (!type.includes('text/html')) return;

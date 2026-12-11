@@ -22,12 +22,29 @@ export interface CompileResult {
   usesContext?: boolean;
 }
 
+export type PluginCapability = 'fs:read' | 'fs:write' | 'net' | 'compiler:transform' | 'hooks:build' | 'hooks:serve' | 'hooks:request';
+export type PluginMode = 'development' | 'production';
+
+export interface PluginContext {
+  readonly name: string;
+  readonly capabilities: readonly PluginCapability[];
+  /** Capability-scoped node:fs: read methods need fs:read, write methods fs:write. */
+  readonly fs: Record<string, any>;
+  /** Outbound network. Only usable when the plugin declares `net`. */
+  readonly fetch: typeof fetch;
+}
+
 export interface Plugin {
   name: string;
-  transform?: (code: string, filePath: string) => string | Promise<string> | { code: string; deps?: string[] } | Promise<{ code: string; deps?: string[] }>;
+  /** Least privilege by default: no field means no capabilities. */
+  capabilities?: PluginCapability[];
+  transform?: (code: string, filePath: string, ctx: PluginContext) => string | Promise<string> | { code: string; deps?: string[] } | Promise<{ code: string; deps?: string[] }>;
+  onBuild?: (info: { root: string; outDir: string; mode: PluginMode }, ctx: PluginContext) => void | Promise<void>;
   deps?: string[];
-  onRequest?: (request: Request) => Response | void | Promise<Response | void>;
-  onServe?: (app: { store: unknown }) => void;
+  onRequest?: (ctx: { request: Request; url: URL; method: string; pathname: string; state: Record<string, unknown> }, pluginCtx: PluginContext) => Response | void | Promise<Response | void>;
+  onResponse?: (ctx: { request: Request; url: URL; method: string; pathname: string; state: Record<string, unknown> }, res: Response, pluginCtx: PluginContext) => Response | void | Promise<Response | void>;
+  onServe?: (app: { port: number; workers: number; store: unknown }, ctx: PluginContext) => void | Promise<void>;
+  onShutdown?: (ctx: PluginContext) => void | Promise<void>;
 }
 
 export declare function compileComponent(
@@ -39,8 +56,8 @@ export declare function compileComponent(
   registry?: Map<string, unknown>,
 ): Promise<CompileResult>;
 
-export declare function loadConfig(root: string): Promise<{ plugins?: Plugin[]; watch?: string[]; [k: string]: unknown }>;
-export declare function loadPlugins(root: string): Promise<Plugin[]>;
+export declare function loadConfig(root: string, mode?: PluginMode): Promise<{ plugins?: Plugin[]; watch?: string[]; [k: string]: unknown }>;
+export declare function loadPlugins(root: string, mode?: PluginMode): Promise<Plugin[]>;
 export declare function scanRoseFiles(root: string): Promise<string[]>;
 export declare function scanComponentFiles(root: string): Promise<string[]>;
 export declare function scopeCss(css: string, key: string, rootSel?: string): string;

@@ -1025,10 +1025,10 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   writeFileSync(pluginFile, '<script>\nlet p = $data(async () => "x");\n</script>\n<p>{p()}</p>');
   let boomMsg = '';
   try {
-    await compileComponent(pluginFile, '', 'test', false, [{ name: 'boom', transform: () => { throw new Error('nope'); } }]);
+    await compileComponent(pluginFile, '', 'test', false, [{ name: 'boom', capabilities: ['compiler:transform'], transform: () => { throw new Error('nope'); } }]);
   } catch (err) { boomMsg = (err as Error).message; }
   assert(boomMsg.includes('plugin boom failed on rosetack-plugin.rose'), `a throwing plugin fails the build naming itself and the file (got: ${boomMsg})`);
-  const withPlugin = await compileComponent(pluginFile, '', 'test', false, [{ name: 'upper', transform: (code: string) => code.replaceAll('"x"', '"X"') }]);
+  const withPlugin = await compileComponent(pluginFile, '', 'test', false, [{ name: 'upper', capabilities: ['compiler:transform'], transform: (code: string) => code.replaceAll('"x"', '"X"') }]);
   assert(withPlugin.ssr.includes('"X"'), 'a plugin transform rewrites the source the compiler parses');
   unlinkSync(pluginFile);
 }

@@ -27,6 +27,7 @@ import { applyServerTimeouts, createHttpServer, readBodyBounded, resolveServerOp
 import { pickContentEncoding, shouldCompressResponse } from './compression.js';
 import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
+import { createPluginContext } from './plugin-caps.js';
 
 import type * as ts from 'typescript';
 
@@ -374,7 +375,7 @@ async function build(): Promise<void> {
   // `--pages /a,/blog/:id` prunes the tree to a route subset (a desktop
   // client ships no /admin document and no admin JS).
   const onlyPages = (flagArg('--pages') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
-  const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs'), sourcemap: argv.includes('--sourcemap'), cache: !argv.includes('--no-cache') });
+  const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs'), sourcemap: argv.includes('--sourcemap'), cache: !argv.includes('--no-cache'), mode: devMode ? 'development' : 'production' });
   // Before anything serves it: every emitted JS file must be JavaScript, not TS that
   // happens to look like it - the server bundle …
   await assertEmittedJsParseable(OUT_DIR);
@@ -2398,7 +2399,7 @@ async function serve(): Promise<void> {
   let servicePlugins: any[] = [];
   let serveConfig: any = {};
   try {
-    serveConfig = await loadConfig(SRC_DIR);
+    serveConfig = await loadConfig(SRC_DIR, devMode ? 'development' : 'production');
     setExtraCsp(serveConfig.csp?.connectSrc ?? '', serveConfig.csp?.imgSrc ?? '');
     servicePlugins = serveConfig.plugins.filter((p: any) => p && p.onServe);
   } catch (err) {
@@ -2543,7 +2544,7 @@ async function serve(): Promise<void> {
     console.log(`🌹 RoseTack worker ${process.pid} listening on ${serverScheme(serverOptions.https)}://${host}:${port}`);
     for (const p of servicePlugins) {
       try {
-        await p.onServe({ port, workers, store: storeBridge });
+        await p.onServe({ port, workers, store: storeBridge }, createPluginContext(p, { mode: devMode ? 'development' : 'production' }));
       } catch (err) {
         console.error('rosetack: plugin', p.name, 'onServe failed:', err instanceof Error ? err.message : String(err));
       }
@@ -2557,7 +2558,7 @@ async function serve(): Promise<void> {
       const pluginHooks = servicePlugins.map((p: any) => {
         if (!p.onShutdown) return Promise.resolve();
         return Promise.resolve()
-          .then(() => p.onShutdown())
+          .then(() => p.onShutdown(createPluginContext(p, { mode: devMode ? 'development' : 'production' })))
           .catch((err: unknown) => {
             console.error('rosetack: plugin', p.name, 'onShutdown failed:', err instanceof Error ? err.message : err);
           });

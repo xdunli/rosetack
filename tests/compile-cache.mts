@@ -62,7 +62,7 @@ const build = async (opts: { cache?: boolean } = {}) => {
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const pluginConfig = (marker: string) =>
-  `export default [{ name: 'probe', transform(code) { return code.replace('<p>', '<p data-probe="${marker}">'); } }];\n`;
+  `export default [{ name: 'probe', capabilities: ['compiler:transform'], transform(code) { return code.replace('<p>', '<p data-probe="${marker}">'); } }];\n`;
 const entries = (): Array<Record<string, any>> =>
   fs.readdirSync(cacheDir).map((name) => JSON.parse(fs.readFileSync(path.join(cacheDir, name), 'utf-8')));
 

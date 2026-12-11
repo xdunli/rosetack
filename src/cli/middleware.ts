@@ -22,6 +22,8 @@ export interface MiddlewareContext {
 
 export interface MiddlewareHooks {
   name: string;
+  /** Middleware only runs request hooks, so it declares exactly that capability. */
+  capabilities: ['hooks:request'];
   onRequest?(ctx: MiddlewareContext): Response | void | Promise<Response | void>;
   onResponse?(ctx: MiddlewareContext, res: Response): Response | void | Promise<Response | void>;
 }
@@ -141,6 +143,7 @@ export function corsMiddleware(options: CorsOptions): MiddlewareHooks {
 
   return {
     name: 'cors',
+    capabilities: ['hooks:request'],
     onRequest(ctx) {
       const origin = ctx.request.headers.get('origin');
       if (!origin) return;
@@ -242,6 +245,7 @@ export function csrfMiddleware(options: CsrfOptions): MiddlewareHooks {
 
   return {
     name: 'csrf',
+    capabilities: ['hooks:request'],
     async onRequest(ctx) {
       const request = ctx.request;
       if (!UNSAFE_METHODS.includes(request.method.toUpperCase())) {
@@ -316,6 +320,7 @@ export function rateLimitMiddleware(options: RateLimitOptions = {}): MiddlewareH
 
   return {
     name: 'rate-limit',
+    capabilities: ['hooks:request'],
     async onRequest(ctx) {
       const request = ctx.request;
       if (options.skip?.(request)) return;

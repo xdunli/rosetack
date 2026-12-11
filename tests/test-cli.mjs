@@ -601,6 +601,7 @@ fs.writeFileSync(path.join(hooksDir, 'rosetack.config.js'), `
 export default [
   {
     name: 'guard',
+    capabilities: ['hooks:request', 'hooks:serve'],
     onRequest(ctx) {
       if (ctx.pathname === '/blocked') {
         return new Response('blocked by the guard plugin', { status: 418, headers: { 'content-type': 'text/plain' } });
@@ -722,7 +723,7 @@ try {
 }
 const tOnly = path.join(tmp, 'transform-only');
 fs.mkdirSync(path.join(tOnly, 'src', 'pages'), { recursive: true });
-fs.writeFileSync(path.join(tOnly, 'rosetack.config.js'), `export default [{ name: 'marker-transform-only', transform(code) { return code; } }];\n`);
+fs.writeFileSync(path.join(tOnly, 'rosetack.config.js'), `export default [{ name: 'marker-transform-only', capabilities: ['compiler:transform'], transform(code) { return code; } }];\n`);
 fs.writeFileSync(path.join(tOnly, 'src', 'pages', 'index.rose'), `<script>\n  let n = $state(1);\n</script>\n\n<h1>plain {n()}</h1>\n`);
 const tBuilt = await run(['build'], tOnly);
 assert(tBuilt.code === 0, 'a transform-only project builds');
@@ -733,7 +734,7 @@ assert(tServer.includes('runRequestHooks'), 'the no-op runners are still exporte
 const plugCache = path.join(tmp, 'plugcache');
 fs.mkdirSync(path.join(plugCache, 'src', 'pages'), { recursive: true });
 const plugCounter = path.join(plugCache, 'calls.log');
-const plugSrc = (marker) => `import { appendFileSync } from 'node:fs';\nconst counter = ${JSON.stringify(plugCounter)};\nexport default [{ name: 'marker-cache', transform(code) { appendFileSync(counter, 'x'); return code.replaceAll('MARKER', '${marker}'); } }];\n`;
+const plugSrc = (marker) => `import { appendFileSync } from 'node:fs';\nconst counter = ${JSON.stringify(plugCounter)};\nexport default [{ name: 'marker-cache', capabilities: ['compiler:transform'], transform(code) { appendFileSync(counter, 'x'); return code.replaceAll('MARKER', '${marker}'); } }];\n`;
 fs.writeFileSync(path.join(plugCache, 'my-plugin.mjs'), plugSrc('PLUGINIZED'));
 fs.writeFileSync(path.join(plugCache, 'rosetack.config.js'), `export { default } from './my-plugin.mjs';\n`);
 fs.writeFileSync(path.join(plugCache, 'src', 'pages', 'index.rose'), `<p>MARKER page</p>\n`);
@@ -2859,6 +2860,7 @@ console.log(JSON.stringify(out));
 import { appendFileSync } from 'node:fs';
 export default [{
   name: 'bus',
+  capabilities: ['hooks:serve'],
   onServe({ store }) {
     
     store.install((name, value) => {

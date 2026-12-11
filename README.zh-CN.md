@@ -707,6 +707,7 @@ UPSTREAM=http://dynamic:3000 ./rosetack-server
 export default [
   {
     name: 'thorn',
+    capabilities: ['compiler:transform'],
     transform(code, filePath) {
       return code.replaceAll('@thorn', '🌹');
     },
@@ -715,6 +716,8 @@ export default [
 ```
 
 `transform` 在任何解析之前运行，宏、模板扩展、条件包含都可以在这一层完成。同步或异步返回值都支持；抛错时构建会点名插件和文件。插件还可以声明 `onRequest` / `onResponse` 等运行时钩子，这类插件才会进入服务器包。
+
+插件默认最小权限：在 `capabilities` 中声明所需能力（`fs:read`、`fs:write`、`net`、`compiler:transform`、`hooks:build`、`hooks:serve`、`hooks:request`），框架只暴露对应 API - 详见 [docs/plugin-capabilities.md](docs/plugin-capabilities.md)。
 
 配置文件也承载构建选项：
 
@@ -751,7 +754,7 @@ export default {
 | 代码 | 含义 |
 |------|------|
 | `E-IMPORT` | 无法解析 `.rose` 导入 |
-| `E-PLUGIN` | 插件 `transform()` 抛错 |
+| `E-PLUGIN` | 插件钩子抛错，或调用了未声明的能力 |
 | `E-NODE-ONLY` | 页面或组件导入了服务端专用模块 |
 | `E-EXPORT` | 路由导出值非法 |
 | `E-TEMPLATE` | 标签未闭合或 slot 位置错误 |

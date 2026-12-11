@@ -795,6 +795,7 @@ The `deploy/` directory contains Cloudflare, Netlify, Fly.io, Docker Compose, an
 export default [
   {
     name: 'thorn',
+    capabilities: ['compiler:transform'],
     transform(code, filePath) {
       return code.replaceAll('@thorn', '🌹');
     },
@@ -803,6 +804,8 @@ export default [
 ```
 
 `transform` can implement macros, template extensions, and conditional inclusion. It may be synchronous or asynchronous; a throw fails the build naming the plugin and file. Plugins may also declare runtime hooks such as `onRequest` and `onResponse`; only plugins with runtime hooks enter the server bundle.
+
+Plugins are least-privilege: they declare `capabilities` (`fs:read`, `fs:write`, `net`, `compiler:transform`, `hooks:build`, `hooks:serve`, `hooks:request`) and the framework only exposes the matching APIs - see [docs/plugin-capabilities.md](docs/plugin-capabilities.md).
 
 Build options live in the same file:
 
@@ -837,7 +840,7 @@ Compiler failures are structured:
 | Code | Meaning |
 |------|---------|
 | `E-IMPORT` | Unresolvable `.rose` import |
-| `E-PLUGIN` | A plugin `transform()` threw |
+| `E-PLUGIN` | A plugin hook threw or used an undeclared capability |
 | `E-NODE-ONLY` | A page or component imports a server-only module |
 | `E-EXPORT` | Invalid route export value |
 | `E-TEMPLATE` | Unclosed tag or invalid slot placement |
