@@ -21,6 +21,7 @@ import { pickContentEncoding, shouldCompressResponse } from './compression.js';
 import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
 import { CacheIndex, installRevalidateHost } from './cache-index.js';
+import { KeyedInflight } from './coalesce.js';
 
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
 const brotliFast = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } };
@@ -205,6 +206,9 @@ if (shouldWarm) ready.then(async (h) => {
 }).catch((e) => console.error('[rosetack] warm loop aborted:', (e as Error)?.stack ?? e));
 
 const hotCache = new Map<string, { raw: Buffer; br?: Buffer; gzip?: Buffer; headers: Record<string, string | string[]>; etag: string; fetchedAt: number; status?: number; refreshing?: boolean }>();
+// Same-request coalescing: a cold key under a burst renders once. Keyed like the
+// hot cache (pathname + variance), so two different representations never merge.
+const inflightRenders = new KeyedInflight<{ response: Response; store: Record<string, unknown> }>();
 const HOT_CACHE_MAX = 300;
 function hotCacheEvict(): void {
   while (hotCache.size >= HOT_CACHE_MAX) {
@@ -943,14 +947,25 @@ const server = createHttpServer(async (req, res) => {
     // writes (x-forwarded-for) …
     const peer = (req.socket as any)?.remoteAddress ?? (req.connection as any)?.remoteAddress;
     const withPeer = (r: Request): Request => (peer ? Object.assign(r, { __rosetackPeer: peer }) : r);
+    // Same-request coalescing. Only the anonymous, replayable GET is shared: a
+    // render with a Cookie carries a session, and its store belongs to that one
+    // visitor. A burst of crawlers or a launch storm is exactly the anonymous
+    // case, and that is where N renders for one key hurt.
+    const renderOnce = (): Promise<{ response: Response; store: Record<string, unknown> }> =>
+      runIsolatedIn(renderStore, async () => ({ response: await handle!(withPeer(new Request(url, init))), store: { ...renderStore } }));
     let response: Response;
     try {
-      response = await runIsolatedIn(renderStore, () => handle!(withPeer(new Request(url, init))));
+      if (replayable && req.method === 'GET' && !cookieHeader) {
+        const shared = await inflightRenders.run(hotKey(hotTarget, cookieHeader, dims), renderOnce);
+        response = shared.response;
+      } else {
+        response = (await renderOnce()).response;
+      }
     } catch (err) {
       if (!replayable) throw err;
       console.warn('[rosetack] render failed, retrying once:', (err as Error)?.message ?? err);
       await new Promise((r) => setTimeout(r, 200));
-      response = await runIsolatedIn(renderStore, () => handle!(withPeer(new Request(url, init))));
+      response = (await renderOnce()).response;
     }
     res.statusCode = response.status;
     // set-cookie is a list header: forEach delivers it per value and setHeader replaces, so
