@@ -38,6 +38,10 @@ jobs:
         run: npm install --no-audit --no-fund
       - name: Run the fast suite group (builds the example first)
         run: ROSETACK_GROUP=fast node tests/test-all.mjs
+      # The framework's own type check: `rosetack check` must stay clean on the
+      # example, or every user's `build` fails at the type gate it runs first.
+      - name: Type-check the example (rosetack check)
+        run: npx tsx src/cli/index.ts check example
 
   export:
     name: export (${{ matrix.group }})
