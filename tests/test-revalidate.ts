@@ -157,6 +157,20 @@ const indexDoc = (dist: string): { epoch: number; entries: Record<string, { tags
   assert(after > held && after > bumped, `a lagging invalidation still publishes a greater epoch (${after})`);
   assert(stale.currentEpoch() === after, 'the local epoch follows the published one');
 
+  // A later render with different tags replaces them: a tag the page stopped
+  // depending on must not survive and keep deleting unrelated documents.
+  {
+    const dist2 = mkdtempSync(join(tmpdir(), 'rosetack-reval-retag-'));
+    const idx = new CacheIndex(dist2);
+    idx.record('/tagged', ['old-tag']);
+    idx.record('/tagged', ['new-tag']);
+    const doc = indexDoc(dist2);
+    assert(doc.entries['/tagged']?.tags.join(',') === 'new-tag',
+      `a re-recorded path replaces its tags (${doc.entries['/tagged']?.tags.join(',')})`);
+    assert(idx.pathsForTag('old-tag').length === 0, 'the dropped tag matches nothing any more');
+    cleanupTmp(dist2);
+  }
+
   // all() must reach baked documents no render ever indexed.
   const app = mkdtempSync(join(tmpdir(), 'rosetack-reval-all-'));
   const bake = (rel: string): void => {

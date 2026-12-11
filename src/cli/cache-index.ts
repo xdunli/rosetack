@@ -291,7 +291,8 @@ export class CacheIndex {
     return this.entries.has(normalizeCachePath(pathname));
   }
 
-  /** Merge tags for a pathname. A stale epoch means an invalidation landed mid-render. */
+  /** Record the tags a fresh render of `pathname` reported. A stale epoch
+   *  means an invalidation landed mid-render, so this result must not be indexed. */
   record(pathname: string, tags: string[], epoch?: number): boolean {
     // A concurrent process may have invalidated since this render started: read
     // the shared index before judging the epoch, so stale bytes are never indexed.
@@ -303,10 +304,13 @@ export class CacheIndex {
     const clean = [...new Set(tags.map((t) => String(t).trim()).filter(Boolean))];
     if (!clean.length) return false;
     const prev = this.entries.get(key);
-    const merged = [...new Set([...(prev?.tags ?? []), ...clean])];
-    // The same document served again with the same tags: nothing to persist.
-    if (prev && merged.length === prev.tags.length) return true;
-    this.entries.set(key, { tags: merged, updatedAt: Date.now() });
+    // A record() call is a fresh render of this path: its tags REPLACE the last
+    // render's. Merging forever would keep a tag the page no longer depends on
+    // (so invalidating it drops a document it has nothing to do with) and let
+    // the index grow without bound.
+    const same = prev && prev.tags.length === clean.length && clean.every((t) => prev.tags.includes(t));
+    if (same) return true;
+    this.entries.set(key, { tags: clean, updatedAt: Date.now() });
     this.tombstones.delete(key);
     this.persist();
     return true;
