@@ -119,7 +119,10 @@ function main() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rosetack-bundle-'));
   try {
     const bundlePath = path.join(tmp, 'rosetack.bundle');
-    git(['bundle', 'create', bundlePath, 'main']);
+    // Pass HEAD as well: a bundle whose only ref is `main` clones with no
+    // checkout ("remote HEAD refers to nonexistent ref"). HEAD here is the
+    // commit the release is cut from, so the clone lands on it.
+    git(['bundle', 'create', bundlePath, 'HEAD', 'main']);
     const bundle = fs.readFileSync(bundlePath);
     fs.writeFileSync(zipPath, zipSingle('rosetack.bundle', bundle));
     const heads = git(['rev-parse', '--short', 'main']);
