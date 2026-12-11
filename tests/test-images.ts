@@ -3,9 +3,12 @@
  *
  *   build: content-hashed responsive variants (only widths <= the source),
  *          manifest (dimensions/format/hash), format fallback without an encoder,
- *          injected encoder output, original files untouched, stale-variant cleanup
+ *          injected encoder output, original files untouched, stale-variant cleanup,
+ *          content-hash cache keys, staging-variant existence on a cache hit,
+ *          tRNS PNG transparency, animated GIFs kept intact
  *   compile: srcset order, sizes, width/height, lazy/decoding, priority/fetchpriority,
- *            <Img> lowering, author-set srcset wins
+ *            <Img> lowering, author-set srcset wins, quote/`{}`-aware rewriting,
+ *            relative src left alone, public/-escape rejection
  *   non-web: the exporter IR keeps the original <img> untouched
  *   kill switch: images: false emits no variants and rewrites nothing
  *
@@ -14,6 +17,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { deflateSync } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { cleanupTmp } from "./cleanup.mjs";
 import {
@@ -52,6 +56,61 @@ function writePng(file: string, w: number, h: number): void {
   fs.writeFileSync(file, encodePng(gradient(w, h)));
 }
 
+// ------------------------------------------------------------ PNG builder (tRNS cases)
+
+function crc32(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= data[i];
+    for (let j = 0; j < 8; j++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return crc ^ 0xffffffff;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+  const body = Buffer.concat([Buffer.from(type, "latin1"), data]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(body) >>> 0, 0);
+  return Buffer.concat([len, body, crc]);
+}
+
+interface PngSpec {
+  width: number;
+  height: number;
+  bitDepth: number;
+  colorType: number;
+  rows: Buffer[];
+  palette?: Buffer;
+  trns?: Buffer;
+}
+
+function buildPng(spec: PngSpec): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(spec.width, 0); ihdr.writeUInt32BE(spec.height, 4);
+  ihdr[8] = spec.bitDepth; ihdr[9] = spec.colorType;
+  const raw = Buffer.concat(spec.rows.map((row) => Buffer.concat([Buffer.from([0]), row])));
+  const chunks = [pngChunk("IHDR", ihdr)];
+  if (spec.palette) chunks.push(pngChunk("PLTE", spec.palette));
+  if (spec.trns) chunks.push(pngChunk("tRNS", spec.trns));
+  chunks.push(pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0)));
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), ...chunks]);
+}
+
+/** Write `bytes` padded to `total` with trailing zeros (bytes after IEND are ignored). */
+function padPng(bytes: Buffer, total: number): Buffer {
+  if (bytes.length > total) throw new Error(`padPng: ${bytes.length} > ${total}`);
+  return Buffer.concat([bytes, Buffer.alloc(total - bytes.length)]);
+}
+
+/** Put `type` (with `body`) right before IEND, rewriting the file to `total`
+ *  bytes. A length mismatch means the filler size was computed wrong. */
+function insertChunk(png: Buffer, type: string, body: Buffer, total: number): Buffer {
+  const iendAt = png.length - 12;
+  const out = Buffer.concat([png.subarray(0, iendAt), pngChunk(type, body), png.subarray(iendAt)]);
+  if (out.length !== total) throw new Error(`insertChunk: ${out.length} != ${total}`);
+  return out;
+}
+
 // ------------------------------------------------------------ unit: config
 
 {
@@ -80,6 +139,49 @@ function writePng(file: string, w: number, h: number): void {
   const half = resizeRgba(back!, 18, 10);
   assert(half.width === 18 && half.height === 10 && half.data.length === 18 * 10 * 4, "resize dimensions");
   assert(decodePng(Buffer.from("not a png")) === null, "garbage is rejected, not thrown");
+
+  // tRNS transparency: palette alpha + colour key (colorTypes 3 / 0 / 2) must
+  // decode to alpha, never to opaque pixels.
+  const palPng = buildPng({
+    width: 2, height: 1, bitDepth: 8, colorType: 3,
+    rows: [Buffer.from([0, 1])],
+    palette: Buffer.from([255, 0, 0, 0, 255, 0]),
+    trns: Buffer.from([0, 128]),
+  });
+  const pal = decodePng(palPng);
+  assert(!!pal && pal.data[3] === 0 && pal.data[7] === 128, "palette tRNS decodes to alpha");
+  const grayPng = buildPng({
+    width: 2, height: 1, bitDepth: 8, colorType: 0,
+    rows: [Buffer.from([7, 9])],
+    trns: Buffer.from([0, 7]),
+  });
+  const gray = decodePng(grayPng);
+  assert(!!gray && gray.data[3] === 0 && gray.data[7] === 255, "colorType 0 tRNS colour key decodes to alpha");
+  const rgbPng = buildPng({
+    width: 2, height: 1, bitDepth: 8, colorType: 2,
+    rows: [Buffer.from([1, 2, 3, 4, 5, 6])],
+    trns: Buffer.from([0, 1, 0, 2, 0, 3]),
+  });
+  const rgb = decodePng(rgbPng);
+  assert(!!rgb && rgb.data[3] === 0 && rgb.data[7] === 255, "colorType 2 tRNS colour key decodes to alpha");
+
+  // AVIF with several `ispe` boxes (a thumbnail first): the primary image is
+  // the largest, not the first box.
+  const ispe = (w: number, h: number): Buffer => {
+    const box = Buffer.alloc(20);
+    box.writeUInt32BE(20, 0); box.write("ispe", 4, "latin1");
+    box.writeUInt32BE(w, 12); box.writeUInt32BE(h, 16);
+    return box;
+  };
+  const avifFile = path.join(tmp, "multi-ispe.avif");
+  fs.writeFileSync(avifFile, Buffer.concat([
+    Buffer.from([0, 0, 0, 16]), Buffer.from("ftypavif", "latin1"), Buffer.from([0, 0, 0, 0]),
+    ispe(32, 32),
+    ispe(800, 600),
+  ]));
+  const avifDims = readImageDims(avifFile);
+  assert(!!avifDims && avifDims.width === 800 && avifDims.height === 600,
+    "AVIF with multiple ispe boxes reports the primary (largest) image");
 }
 
 // ------------------------------------------------------------ build: variants + manifest
@@ -166,7 +268,108 @@ fs.writeFileSync(path.join(project, "rosetack.config.js"),
   assert(m.every((v) => fs.readFileSync(path.join(out, v.url.slice(1))).toString().startsWith("WEBP:")), "encoded bytes are written");
 }
 
-// ------------------------------------------------------------ compile: rewrite
+// ------------------------------------------------------------ build: content-hash cache keys + staging check
+
+{
+  const root = path.join(tmp, "cache-src");
+  const out = path.join(tmp, "cache-out", "public");
+  fs.mkdirSync(path.join(root, "public"), { recursive: true });
+  const file = path.join(root, "public", "photo.png");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // The two versions are padded to one common length, so replacing the source
+  // keeps size and mtime while changing the bytes: only a content hash notices.
+  const plain = encodePng(gradient(700, 350));
+  const swapped = gradient(700, 350);
+  for (let pixel = 0; pixel < 64; pixel++) swapped.data[pixel * 4] = 255 - swapped.data[pixel * 4];
+  const edited = encodePng(swapped);
+  const common = Math.max(plain.length, edited.length) + 32;
+  const padTo = (png: Buffer): Buffer =>
+    insertChunk(png, "prVt", Buffer.alloc(common - png.length - 12, 0x20), common);
+  const original = padTo(plain);
+  const other = padTo(edited);
+  fs.writeFileSync(file, original);
+  const cfg = { widths: [320, 640] };
+  const first = await processPublicImages(root, out, cfg);
+  const stat = fs.statSync(file);
+  assert(other.length === original.length && !other.equals(original),
+    `the replaced image keeps the byte length (${other.length} vs ${original.length})`);
+  fs.writeFileSync(file, other);
+  fs.utimesSync(file, stat.atime, stat.mtime);
+  const second = await processPublicImages(root, out, cfg);
+  assert(second.map((v) => v.url).join(",") !== first.map((v) => v.url).join(","),
+    "a content change with the same mtime/size invalidates the cache");
+
+  // A cache hit whose variant files were deleted (dist/ removed, cache kept)
+  // must regenerate them, never publish a URL that 404s.
+  const cacheFile = path.join(root, ".rosetack-build", "images-cache.json");
+  assert(fs.existsSync(cacheFile), "the cache file is written next to the build");
+  fs.rmSync(out, { recursive: true, force: true });
+  const third = await processPublicImages(root, out, cfg);
+  assert(third.length > 0 && third.every((v) => fs.existsSync(path.join(out, v.url.slice(1)))),
+    "a cache hit checks that every staging variant exists");
+  assert(third.map((v) => v.url).join(",") === second.map((v) => v.url).join(","),
+    "the regenerated variants keep their content hashes");
+}
+
+// ------------------------------------------------------------ build: tRNS + animated GIF
+
+{
+  __resetImageWarnings();
+  const root = path.join(tmp, "special-src");
+  const out = path.join(tmp, "special-out", "public");
+  const publicSrc = path.join(root, "public");
+  fs.mkdirSync(publicSrc, { recursive: true });
+  // A palette PNG with a fully transparent entry: resizing must keep alpha.
+  fs.writeFileSync(path.join(publicSrc, "dot.png"), padPng(buildPng({
+    width: 40, height: 40, bitDepth: 8, colorType: 3,
+    rows: Array.from({ length: 40 }, () => Buffer.from(Array.from({ length: 40 }, (_, x) => (x < 20 ? 0 : 1)))),
+    palette: Buffer.from([0, 0, 0, 255, 0, 0]),
+    trns: Buffer.from([0, 255]),
+  }), 512));
+  const m = await processPublicImages(root, out, { widths: [20] });
+  const dot = m.filter((v) => v.src === "/dot.png");
+  assert(dot.length === 1, "a tRNS PNG still gets responsive variants");
+  const decoded = dot.length ? decodePng(fs.readFileSync(path.join(out, dot[0].url.slice(1)))) : null;
+  assert(!!decoded && decoded.data[3] === 0 && decoded.data[3 + 4 * 19] === 255,
+    "the resized variant preserves palette tRNS alpha");
+
+  // A decoder that cannot represent tRNS must keep the original, not flatten it.
+  const interlaced = buildPng({
+    width: 40, height: 40, bitDepth: 8, colorType: 3,
+    rows: Array.from({ length: 40 }, () => Buffer.from(Array(40).fill(0))),
+    palette: Buffer.from([1, 2, 3]),
+    trns: Buffer.from([7]),
+  });
+  // Interlace flag set => decodePng returns null, but tRNS must still block a
+  // lossy re-encode.
+  interlaced[28] = 1;
+  fs.writeFileSync(path.join(publicSrc, "interlaced.png"), interlaced);
+  const kept = await processPublicImages(root, out, { widths: [20] });
+  assert(!kept.some((v) => v.src === "/interlaced.png"),
+    "a trNS PNG the decoder cannot represent is kept, not flattened");
+
+  // An animated GIF keeps its bytes (no re-encode, no still-frame variant).
+  const gif = Buffer.concat([
+    Buffer.from("GIF89a", "latin1"),
+    Buffer.from([10, 0, 10, 0, 0x80, 0, 0]), // 10x10, global palette
+    Buffer.from([255, 0, 0, 0, 255, 0]), // two palette colours
+    // frame 1
+    Buffer.from([0x21, 0xf9, 4, 0, 0, 0, 0, 0]), // graphics control extension
+    Buffer.from([0x2c, 0, 0, 0, 0, 10, 0, 10, 0, 0x00]),
+    Buffer.from([2, 2, 0x44, 0x01, 0]),
+    // frame 2
+    Buffer.from([0x21, 0xf9, 4, 0, 0, 0, 0, 0]),
+    Buffer.from([0x2c, 0, 0, 0, 0, 10, 0, 10, 0, 0x00]),
+    Buffer.from([2, 2, 0x44, 0x01, 0]),
+    Buffer.from([0x3b]),
+  ]);
+  fs.writeFileSync(path.join(publicSrc, "anim.gif"), gif);
+  const gifManifest = await processPublicImages(root, out, { widths: [8] }, {
+    webp: (bytes) => Buffer.concat([Buffer.from("WEBP"), bytes]),
+  });
+  assert(!gifManifest.some((v) => v.src === "/anim.gif"), "an animated GIF emits no variants (the encoder branch skips it)");
+  assert(fs.readFileSync(path.join(publicSrc, "anim.gif")).equals(gif), "the animated GIF source is untouched");
+}
 
 {
   const cfg = resolveImagesConfig({ widths: [320, 640, 960, 1280, 1920] });
@@ -196,6 +399,40 @@ fs.writeFileSync(path.join(project, "rosetack.config.js"),
   assert(lowerImgTags(`<Img src="/a.png" />`) === `<img src="/a.png" />`, "lowerImgTags works without the pipeline");
   const off = rewriteImgTags(`<img src="/hero.png" alt="x">`, { ...ctx, config: { ...cfg, enabled: false } });
   assert(off === `<img src="/hero.png" alt="x">`, "disabled config rewrites nothing");
+}
+
+// ------------------------------------------------------------ compile: quote/brace-aware rewriting
+
+{
+  const cfg = resolveImagesConfig({ widths: [320, 640, 960, 1280, 1920] });
+  const manifest = await processPublicImages(project, path.join(tmp, "rewrite-public"), { widths: [320, 640, 960, 1280, 1920] });
+  const ctx = { publicDir, config: cfg, manifest };
+
+  // A `>` inside a quoted attribute is data, never the end of the tag.
+  const gt = rewriteImgTags(`<img src="/hero.png" alt="price > 100">`, ctx);
+  assert(gt.startsWith('<img src="/hero.png" alt="price > 100"'), "a '>' inside a quoted attribute does not end the tag");
+  assert(!/alt="price > decoding/.test(gt), "no injected attributes land inside the alt value");
+  const gtSingle = rewriteImgTags(`<img src="/hero.png" alt='a > b'>`, ctx);
+  assert(gtSingle.startsWith(`<img src="/hero.png" alt='a > b'`), "single-quoted attributes with '>' stay intact");
+
+  // A `}` inside an expression string must not end the `{...}` value early.
+  const expr = `<img src="/hero.png" on:click={() => go('}')} alt="x">`;
+  const exprOut = rewriteImgTags(expr, ctx);
+  assert(exprOut.startsWith(`<img src="/hero.png" on:click={() => go('}')} alt="x"`), "a '}' inside an expression string keeps the handler intact");
+  assert(/srcset="/.test(exprOut), "the tag still gets its srcset");
+
+  // Unparseable tags are returned byte-identical (the safety net).
+  const odd = `<img src="/hero.png" alt="unbalanced>`;
+  assert(rewriteImgTags(odd, ctx) === odd, "a tag the parser cannot rebuild exactly is returned unchanged");
+
+  // A relative src resolves against the page URL: no root-absolute srcset.
+  const relative = rewriteImgTags(`<img src="hero.png" alt="relative">`, ctx);
+  assert(!/srcset=/.test(relative) && relative.includes('src="hero.png"'), "a relative src never gains a root-absolute srcset");
+
+  // `..` must not escape public/ (it would inline a file outside the tree).
+  fs.writeFileSync(path.join(tmp, "secret.png"), encodePng(gradient(10, 10)));
+  const escape = rewriteImgTags(`<img src="/../../secret.png" alt="escape">`, ctx);
+  assert(!/srcset=/.test(escape) && !/data:/.test(escape), "a public/-escaping src is not resolved or inlined");
 }
 
 // ------------------------------------------------------------ non-web target: exporter IR unchanged

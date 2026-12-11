@@ -47,7 +47,7 @@ export { resolveProjectLayers } from './layers.js';
 export type { ProjectLayers, LayerFile, LayerRoot, LayerSpec } from './layers.js';
 import type { PwaInput } from '../pwa.js';
 import type { ImagesConfig } from '../cli/images.js';
-import { resolveImagesConfig, processPublicImages, detectEncoders, lowerImgTags, type ImageVariant, rewriteImgTags } from '../cli/images.js';
+import { resolveImagesConfig, processPublicImages, detectEncoders, lowerImgTags, type ImageVariant, rewriteImgTags, scanImageTagRanges } from '../cli/images.js';
 
 const COMPONENT_RE = /<script>([\s\S]*?)<\/script>/;
 // `<script lang="ts">` and friends are page code too - and used to LEAK into the rendered
@@ -1503,11 +1503,6 @@ export interface rosetackConfig {
 export interface BrotliConfig {
   quality?: number;
 }
-
-// A config module is re-imported on every build so an edit takes effect. A millisecond
-// timestamp alone collided when two loads ran in the same tick (tests, fast rebuilds),
-// so a counter keeps every import URL distinct.
-let __configNonce = 0;
 
 export async function loadConfig(root: string, mode: PluginMode = 'production'): Promise<rosetackConfig> {
   // Layers + capability checks are shared by every caller; images are read from
@@ -6187,7 +6182,6 @@ function emitOpenTag(openTag: string, acc: string, closes: string, scope: string
   return code + ';\n';
 }
 
-const IMG_RE = /<img\b(?:[^<>]|\{[^{}]*\})*>/g;
 const IMG_MIME: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -6249,34 +6243,17 @@ function cachedImageRead(filePath: string): { buffer: Buffer; dims: { width: num
 }
 
 function inlineImages(template: string, publicDir: string, images: Required<ImagesConfig> | null, manifest: ImageVariant[] | undefined, opts: { firstScreenEager?: boolean; builtinImg?: boolean } = {}): string {
-  let out = template.replace(IMG_RE, (tag) => {
-    const src = tag.match(/\bsrc="(\/[^"{}]+)"/);
-    if (!src) return tag;
-    const ext = path.extname(src[1]).toLowerCase();
-    const mime = IMG_MIME[ext];
-    if (!mime) return tag;
-    const rel = src[1].replace(/^\/public(?=\/)/, '');
-    const filePath = path.join(publicDir, rel);
-    const read = cachedImageRead(filePath);
-    if (!read) return tag;
-    const file = read.buffer;
-    const authorDims = /\swidth=/.test(tag) || /\sheight=/.test(tag);
-    const dims = authorDims ? null : read.dims;
-    const withDims = (t: string): string =>
-      dims ? t.replace(/<img\b/, `<img width="${dims.width}" height="${dims.height}"`) : t;
-    const inlineMax = ext === '.svg' ? INLINE_SVG_MAX : (images?.inlineMax ?? INLINE_IMG_MAX);
-    if (file.length > inlineMax) {
-      const hasSS = /\ssrcset=/.test(tag) || /\ssizes=/.test(tag);
-      const variants = hasSS ? [] : listImageVariants(publicDir, rel);
-      if (!variants.length) return withDims(tag);
-      const srcset = variants.map((v) => `${v.url} ${v.width}w`).join(', ');
-      return withDims(tag.replace(/<img\b/, `<img srcset="${srcset}"`));
-    }
-    const uri = ext === '.svg'
-      ? `data:image/svg+xml,${file.toString('utf-8').replace(/%/g, '%25').replace(/#/g, '%23').replace(/\{/g, '%7B').replace(/\}/g, '%7D').replace(/"/g, '%22').replace(/&/g, '%26')}`
-      : `data:${mime};base64,${file.toString('base64')}`;
-    return withDims(tag.replace(src[0], `src="${uri}"`));
-  });
+  // Walk tag ranges from the quote/brace-aware scanner: an attribute like
+  // alt="a > b" or on:click={() => go('}')} keeps its tag intact.
+  const ranges = scanImageTagRanges(template);
+  let out = "";
+  let last = 0;
+  for (const range of ranges) {
+    const tag = template.slice(range.start, range.end);
+    out += template.slice(last, range.start) + inlineOne(tag, publicDir, images);
+    last = range.end;
+  }
+  out += template.slice(last);
   // Compile-time image optimization (web target): srcset/sizes from the build
   // manifest, width/height, loading/decoding/fetchpriority. Non-web targets and
   // disabled config keep the tag byte-identical (the <Img> element still lowers).
@@ -6286,6 +6263,46 @@ function inlineImages(template: string, publicDir: string, images: Required<Imag
     out = lowerImgTags(out, true);
   }
   return out;
+}
+
+/** Resolve a public URL to a file inside publicDir; null when it escapes it. */
+function resolvePublicFile(publicDir: string, url: string): string | null {
+  const rel = url.replace(/^\/public(?=\/)/, "").replace(/^\//, "");
+  const root = path.resolve(publicDir);
+  const full = path.resolve(root, rel);
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return full === root || full.startsWith(prefix) ? full : null;
+}
+
+function inlineOne(tag: string, publicDir: string, images: Required<ImagesConfig> | null): string {
+  const src = tag.match(/\bsrc="(\/[^"{}]+)"/);
+  if (!src) return tag;
+  // `/../../secret.png` must never resolve (and inline) a file outside public/.
+  const filePath = resolvePublicFile(publicDir, src[1]);
+  if (!filePath) return tag;
+  const ext = path.extname(src[1]).toLowerCase();
+  const mime = IMG_MIME[ext];
+  if (!mime) return tag;
+  const rel = src[1].replace(/^\/public(?=\/)/, "");
+  const read = cachedImageRead(filePath);
+  if (!read) return tag;
+  const file = read.buffer;
+  const authorDims = /\swidth=/.test(tag) || /\sheight=/.test(tag);
+  const dims = authorDims ? null : read.dims;
+  const withDims = (t: string): string =>
+    dims ? t.replace(/<img\b/, `<img width="${dims.width}" height="${dims.height}"`) : t;
+  const inlineMax = ext === '.svg' ? INLINE_SVG_MAX : (images?.inlineMax ?? INLINE_IMG_MAX);
+  if (file.length > inlineMax) {
+    const hasSS = /\ssrcset=/.test(tag) || /\ssizes=/.test(tag);
+    const variants = hasSS ? [] : listImageVariants(publicDir, rel);
+    if (!variants.length) return withDims(tag);
+    const srcset = variants.map((v) => `${v.url} ${v.width}w`).join(', ');
+    return withDims(tag.replace(/<img\b/, `<img srcset="${srcset}"`));
+  }
+  const uri = ext === '.svg'
+    ? `data:image/svg+xml,${file.toString('utf-8').replace(/%/g, '%25').replace(/#/g, '%23').replace(/\{/g, '%7B').replace(/\}/g, '%7D').replace(/"/g, '%22').replace(/&/g, '%26')}`
+    : `data:${mime};base64,${file.toString('base64')}`;
+  return withDims(tag.replace(src[0], `src="${uri}"`));
 }
 
 /**

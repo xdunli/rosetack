@@ -78,6 +78,17 @@ function variantFile(url: string, width: number, ext: string, hash: string): str
   return `${dirUrl.replace(/^\//, "")}${base}.w${width}.${hash}${ext}`;
 }
 
+/**
+ * Resolve a public-relative URL to a file inside `publicDir`, or null when the
+ * normalized path escapes it (`/../../secret.png`, an absolute drive path).
+ */
+function resolveInside(publicDir: string, rel: string): string | null {
+  const root = path.resolve(publicDir);
+  const full = path.resolve(root, rel);
+  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
+  return full === root || full.startsWith(prefix) ? full : null;
+}
+
 // ------------------------------------------------------------------ bitmap codec
 
 export interface RgbaImage {
@@ -112,7 +123,7 @@ export function decodePng(bytes: Buffer): RgbaImage | null {
   if (colorType === 3 && bitDepth > 8) return null;
   if (colorType !== 3 && bitDepth < 8) return null;
 
-  let pos = 8; const idat: Buffer[] = []; let palette: Buffer | null = null;
+  let pos = 8; const idat: Buffer[] = []; let palette: Buffer | null = null; let trns: Buffer | null = null;
   while (pos + 8 <= bytes.length) {
     const len = bytes.readUInt32BE(pos);
     const type = bytes.toString("latin1", pos + 4, pos + 8);
@@ -120,10 +131,18 @@ export function decodePng(bytes: Buffer): RgbaImage | null {
     if (pos + 12 + len > bytes.length) break;
     if (type === "IDAT") idat.push(body);
     else if (type === "PLTE") palette = body;
+    else if (type === "tRNS") trns = body;
     else if (type === "IEND") break;
     pos += 12 + len;
   }
   if (colorType === 3 && !palette) return null;
+  // tRNS: palette alpha table (type 3) or one colour key (types 0/2). Ignored
+  // for types that already carry alpha (4/6).
+  const paletteAlpha = colorType === 3 && trns && trns.length ? trns : null;
+  const grayKey = colorType === 0 && trns && trns.length >= 2 ? trns.readUInt16BE(0) : -1;
+  const keyR = colorType === 2 && trns && trns.length >= 6 ? trns.readUInt16BE(0) : -1;
+  const keyG = colorType === 2 && trns && trns.length >= 6 ? trns.readUInt16BE(2) : -1;
+  const keyB = colorType === 2 && trns && trns.length >= 6 ? trns.readUInt16BE(4) : -1;
   let raw: Buffer;
   try { raw = inflateSync(Buffer.concat(idat)); } catch { return null; }
 
@@ -159,25 +178,32 @@ export function decodePng(bytes: Buffer): RgbaImage | null {
     const shift = 8 - bitDepth - (bit & 7);
     return (byte >> shift) & maxVal;
   };
+  // A component at its full stored depth (16-bit tRNS keys compare against this).
+  const sampleFull = (row: number, index: number): number =>
+    bitDepth === 16 ? scan.readUInt16BE(row + index * 2) : sample(row, index);
+  const keyGray = grayKey & maxVal;
+  const keyRc = keyR & maxVal, keyGc = keyG & maxVal, keyBc = keyB & maxVal;
   for (let y = 0; y < h; y++) {
     const row = y * stride;
     for (let x = 0; x < w; x++) {
       const o = (y * w + x) * 4;
       if (colorType === 3) {
-        const idx = sample(row, x) * 3;
-        out[o] = palette![idx] ?? 0;
-        out[o + 1] = palette![idx + 1] ?? 0;
-        out[o + 2] = palette![idx + 2] ?? 0;
-        out[o + 3] = 255;
+        const idx = sample(row, x);
+        out[o] = palette![idx * 3] ?? 0;
+        out[o + 1] = palette![idx * 3 + 1] ?? 0;
+        out[o + 2] = palette![idx * 3 + 2] ?? 0;
+        out[o + 3] = paletteAlpha && idx < paletteAlpha.length ? paletteAlpha[idx] : 255;
       } else if (colorType === 0 || colorType === 4) {
         const g = bitDepth === 16 ? sample(row, x * 2) : Math.round((sample(row, x) * 255) / maxVal);
         out[o] = g; out[o + 1] = g; out[o + 2] = g;
-        out[o + 3] = colorType === 4 ? (bitDepth === 16 ? sample(row, x * 2 + 1) : Math.round((sample(row, x + 1) * 255) / maxVal)) : 255;
+        out[o + 3] = colorType === 4
+          ? (bitDepth === 16 ? sample(row, x * 2 + 1) : Math.round((sample(row, x + 1) * 255) / maxVal))
+          : (grayKey >= 0 && sampleFull(row, x) === keyGray ? 0 : 255);
       } else if (colorType === 2) {
-        out[o] = sample(row, x * 3);
-        out[o + 1] = sample(row, x * 3 + 1);
-        out[o + 2] = sample(row, x * 3 + 2);
-        out[o + 3] = 255;
+        const r = sample(row, x * 3), g = sample(row, x * 3 + 1), b = sample(row, x * 3 + 2);
+        out[o] = r; out[o + 1] = g; out[o + 2] = b;
+        out[o + 3] = keyR >= 0 && sampleFull(row, x * 3) === keyRc &&
+          sampleFull(row, x * 3 + 1) === keyGc && sampleFull(row, x * 3 + 2) === keyBc ? 0 : 255;
       } else {
         out[o] = sample(row, x * 4);
         out[o + 1] = sample(row, x * 4 + 1);
@@ -241,20 +267,37 @@ export function resizeRgba(src: RgbaImage, width: number, height: number): RgbaI
   return { width, height, data: out };
 }
 
-/** AVIF dimensions from the first `ispe` box (ISO-BMFF), when the file has one. */
+/**
+ * AVIF dimensions (ISO-BMFF). A file can carry several `ispe` boxes (the
+ * primary image plus thumbnails); the primary image is the largest one, so a
+ * plain "first ispe" read would report a thumbnail's size. Returns null when
+ * no plausible ispe box is found.
+ */
 function readAvifSize(filePath: string): { width: number; height: number } | null {
   let fd: number;
   try { fd = fs.openSync(filePath, "r"); } catch { return null; }
   try {
-    const buf = Buffer.alloc(64 * 1024);
+    const buf = Buffer.alloc(1024 * 1024);
     const read = fs.readSync(fd, buf, 0, buf.length, 0);
     if (read < 32) return null;
     if (buf.toString("latin1", 4, 8) !== "ftyp") return null;
-    const at = buf.indexOf("ispe", 0, "latin1");
-    if (at < 0 || at + 16 > read) return null;
-    const width = buf.readUInt32BE(at + 8);
-    const height = buf.readUInt32BE(at + 12);
-    return width > 0 && height > 0 ? { width, height } : null;
+    let best: { width: number; height: number; area: number } | null = null;
+    let at = buf.indexOf("ispe", 0, "latin1");
+    while (at >= 0) {
+      // ispe box: size(4) type(4) version/flags(4) width(4) height(4)
+      if (at >= 4 && at + 16 <= read) {
+        const size = buf.readUInt32BE(at - 4);
+        if (size >= 20 && at - 4 + size <= read) {
+          const width = buf.readUInt32BE(at + 8);
+          const height = buf.readUInt32BE(at + 12);
+          if (width > 0 && height > 0 && (!best || width * height > best.area)) {
+            best = { width, height, area: width * height };
+          }
+        }
+      }
+      at = buf.indexOf("ispe", at + 4, "latin1");
+    }
+    return best ? { width: best.width, height: best.height } : null;
   } catch { return null; } finally { fs.closeSync(fd); }
 }
 
@@ -316,17 +359,62 @@ export interface ImageVariant {
   hash: string;
 }
 
+/** A GIF with more than one image descriptor animates; keep its bytes/life intact. */
+function isAnimatedGif(bytes: Buffer): boolean {
+  if (bytes.length < 13 || bytes.toString("latin1", 0, 3) !== "GIF") return false;
+  const packed = bytes[10];
+  let pos = 13 + (packed & 0x80 ? 3 * (1 << ((packed & 7) + 1)) : 0);
+  let frames = 0;
+  const skipSubBlocks = (): boolean => {
+    while (pos < bytes.length) {
+      const len = bytes[pos];
+      if (len === undefined) return false;
+      pos++;
+      if (len === 0) return true;
+      pos += len;
+    }
+    return false;
+  };
+  while (pos < bytes.length) {
+    const block = bytes[pos];
+    if (block === 0x3b) break;
+    if (block === 0x21) {
+      pos += 2; // introducer + label
+      if (!skipSubBlocks()) break;
+    } else if (block === 0x2c) {
+      frames++;
+      if (frames > 1) return true;
+      const desc = bytes[pos + 9] ?? 0;
+      pos += 10;
+      if (desc & 0x80) pos += 3 * (1 << ((desc & 7) + 1));
+      pos++; // LZW minimum code size
+      if (!skipSubBlocks()) break;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
 interface ManifestCache {
-  version: 1;
-  entries: Record<string, { mtimeMs: number; size: number; key: string; variants: ImageVariant[] }>;
+  version: 2;
+  entries: Record<string, { size: number; hash: string; key: string; variants: ImageVariant[] }>;
 }
 
 function readCache(file: string): ManifestCache {
   try {
     const raw = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (raw && raw.version === 1 && raw.entries) return raw as ManifestCache;
+    if (raw && raw.version === 2 && raw.entries) return raw as ManifestCache;
   } catch { /* first build */ }
-  return { version: 1, entries: {} };
+  return { version: 2, entries: {} };
+}
+
+/** The cached entry still describes this file and every variant file is on disk. */
+function cacheEntryValid(entry: ManifestCache["entries"][string], size: number, hash: string, cfgKey: string, stagingDir: string): boolean {
+  if (entry.size !== size || entry.hash !== hash || entry.key !== cfgKey) return false;
+  return entry.variants.every((v) => {
+    try { return fs.statSync(path.join(stagingDir, v.url.slice(1))).isFile(); } catch { return false; }
+  });
 }
 
 /**
@@ -366,21 +454,56 @@ export async function processPublicImages(
       const url = "/" + rel;
       const stat = await fs.promises.stat(full);
       const cached = cache.entries[rel];
-      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && cached.key === cfgKey) {
+      // The cache key is the file's content hash, so an edit that keeps
+      // mtime/size (touch -r, checkout, a generator writing twice) still
+      // invalidates; a cache hit also requires every variant file to exist.
+      const bytes = await fs.promises.readFile(full);
+      const sourceHash = shaHex(bytes);
+      if (cached && cacheEntryValid(cached, stat.size, sourceHash, cfgKey, stagingDir)) {
         out.push(...cached.variants);
         continue;
       }
       const dims = readImageDims(full);
       if (!dims || dims.width <= 0 || dims.height <= 0) continue;
-      const bytes = await fs.promises.readFile(full);
       const variants: ImageVariant[] = [];
       const widths = cfg.widths.filter((w) => w <= dims.width);
       const anyEncoder = !!(encoders.webp || encoders.avif);
       if (widths.length && !anyEncoder) for (const fmt of cfg.formats) warnNoEncoder(fmt);
+      // A GIF may animate and is never re-encoded (docs/images.md). Without an
+      // encoder the original is kept; with one, only the still-frame path could
+      // resize it, which would drop the animation.
+      const isGif = ext === ".gif";
 
       // Decode once per image (PNG only; other codecs need an encoder).
+      // tRNS transparency is either applied by the decoder or, when the decoder
+      // cannot represent it, disables resizing: re-encoding the RGBA pixels
+      // would silently paint a transparent colour key opaque.
       const rgba = ext === ".png" ? decodePng(bytes) : null;
-      const canResize = rgba !== null;
+      const trnsUnsupported = ext === ".png" && rgba === null && pngHasTrns(bytes);
+      const canResize = rgba !== null && !isGif;
+
+      if (isGif && isAnimatedGif(bytes)) {
+        if (!warnedFormats.has(ext)) {
+          warnedFormats.add(ext);
+          console.warn(`rosetack images: animated GIF sources are never re-encoded - keeping the original ` +
+            `file (put a PNG/WebP source in public/ for responsive variants)`);
+        }
+        cache.entries[rel] = { size: stat.size, hash: sourceHash, key: cfgKey, variants };
+        out.push(...variants);
+        dirty = true;
+        continue;
+      }
+      if (trnsUnsupported) {
+        if (!warnedFormats.has(ext)) {
+          warnedFormats.add(ext);
+          console.warn(`rosetack images: this PNG uses tRNS transparency the lossless decoder does not ` +
+            `reproduce - keeping the original file rather than flattening it`);
+        }
+        cache.entries[rel] = { size: stat.size, hash: sourceHash, key: cfgKey, variants };
+        out.push(...variants);
+        dirty = true;
+        continue;
+      }
 
       for (const w of widths) {
         const h = Math.max(1, Math.round((dims.height * w) / dims.width));
@@ -422,10 +545,24 @@ export async function processPublicImages(
         }
       }
       variants.sort((a, b) => a.width - b.width || a.ext.localeCompare(b.ext));
-      cache.entries[rel] = { mtimeMs: stat.mtimeMs, size: stat.size, key: cfgKey, variants };
+      cache.entries[rel] = { size: stat.size, hash: sourceHash, key: cfgKey, variants };
       out.push(...variants);
       dirty = true;
     }
+  };
+
+  // A trNS PNG whose decoded pixels lost their alpha: keep the original.
+  const pngHasTrns = (bytes: Buffer): boolean => {
+    if (bytes.length < 29 || bytes.readUInt32BE(0) !== 0x89504e47) return false;
+    let pos = 8;
+    while (pos + 8 <= bytes.length) {
+      const len = bytes.readUInt32BE(pos);
+      const type = bytes.toString("latin1", pos + 4, pos + 8);
+      if (type === "tRNS") return true;
+      if (type === "IEND") break;
+      pos += 12 + len;
+    }
+    return false;
   };
 
   await walk(publicDir);
@@ -464,7 +601,66 @@ function extFor(fmt: string): string { return fmt === "avif" ? ".avif" : ".webp"
 
 // ------------------------------------------------------------------ compile-time rewrite
 
-const IMG_TAG_RE = /<(?:img|Img)\b(?:[^<>]|\{[^{}]*\})*>/gi;
+export interface ImageTagRange {
+  start: number;
+  end: number;
+}
+
+/**
+ * Find `<img>`/`<Img>` open tags while respecting quoted attribute values and
+ * `{expr}` blocks (including strings, nested braces and backticks inside an
+ * expression). A `>` inside `alt="price > 100"` or `on:click={() => go('}')}`
+ * is data, not the end of the tag.
+ */
+export function scanImageTagRanges(template: string): ImageTagRange[] {
+  const out: ImageTagRange[] = [];
+  const open = /<(?:img|Img)\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = open.exec(template))) {
+    const start = m.index;
+    let i = start + m[0].length;
+    let quote: string | null = null;
+    let closed = false;
+    while (i < template.length) {
+      const c = template[i];
+      if (quote) {
+        if (c === quote) quote = null;
+        i++;
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; i++; continue; }
+      if (c === "{") {
+        const end = scanExprEnd(template, i);
+        if (end < 0) break;
+        i = end;
+        continue;
+      }
+      if (c === ">") { out.push({ start, end: i + 1 }); open.lastIndex = i + 1; closed = true; break; }
+      if (c === "<") break;
+      i++;
+    }
+    if (!closed) open.lastIndex = start + m[0].length;
+  }
+  return out;
+}
+
+/** End (exclusive) of a `{...}` block, string-aware; -1 when unbalanced. */
+function scanExprEnd(text: string, start: number): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (quote) {
+      if (c === "\\") { i++; continue; }
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
+    if (c === "{") depth++;
+    else if (c === "}") { depth--; if (depth === 0) return i + 1; }
+  }
+  return -1;
+}
 
 interface TagAttr {
   name: string;
@@ -473,20 +669,34 @@ interface TagAttr {
   raw: string;
 }
 
-/** Parse the attributes of one `<img ...>` tag, respecting quotes and `{expr}`. */
-function parseTagAttrs(tag: string): { name: string; attrs: TagAttr[]; tail: string } {
+/**
+ * Parse the attributes of one `<img ...>` tag, respecting quotes and `{expr}`.
+ * `valid` is false when the parser could not account for every byte (an
+ * unbalanced quote/brace or an empty attribute name); such a tag is returned
+ * unchanged instead of being re-serialized into something the author did not
+ * write. The caller also verifies `rebuilt === tag`.
+ */
+function parseTagAttrs(tag: string): { name: string; attrs: TagAttr[]; tail: string; valid: boolean; rebuilt: string } {
   const head = /^<([A-Za-z][\w-]*)/.exec(tag);
-  if (!head) return { name: "", attrs: [], tail: tag };
+  if (!head) return { name: "", attrs: [], tail: tag, valid: false, rebuilt: "" };
   const attrs: TagAttr[] = [];
   let i = head[0].length;
+  let rebuilt = head[0];
   let tail = "";
   while (i < tag.length) {
+    const gapStart = i;
     while (i < tag.length && /\s/.test(tag[i])) i++;
+    rebuilt += tag.slice(gapStart, i);
     if (i >= tag.length) break;
-    if (tag[i] === ">" || tag.startsWith("/>", i)) { tail = tag.slice(i); break; }
+    if (tag[i] === ">" || tag.startsWith("/>", i)) {
+      tail = tag.slice(i);
+      rebuilt += tail;
+      break;
+    }
     const nameStart = i;
     while (i < tag.length && !/[\s=/>]/.test(tag[i])) i++;
     const name = tag.slice(nameStart, i);
+    if (!name) return { name: head[1], attrs, tail, valid: false, rebuilt };
     let j = i;
     while (j < tag.length && /\s/.test(tag[j])) j++;
     let value: string | null = null;
@@ -496,27 +706,26 @@ function parseTagAttrs(tag: string): { name: string; attrs: TagAttr[]; tail: str
       const q = tag[j];
       if (q === '"' || q === "'") {
         const close = tag.indexOf(q, j + 1);
-        const end = close < 0 ? tag.length : close + 1;
-        value = tag.slice(j + 1, end - 1);
-        i = end;
+        if (close < 0) return { name: head[1], attrs, tail, valid: false, rebuilt };
+        value = tag.slice(j + 1, close);
+        i = close + 1;
       } else if (q === "{") {
-        let depth = 0, k = j;
-        for (; k < tag.length; k++) {
-          if (tag[k] === "{") depth++;
-          else if (tag[k] === "}") { depth--; if (depth === 0) { k++; break; } }
-        }
-        value = tag.slice(j, k);
-        i = k;
+        const end = scanExprEnd(tag, j);
+        if (end < 0) return { name: head[1], attrs, tail, valid: false, rebuilt };
+        value = tag.slice(j, end);
+        i = end;
       } else {
         let k = j;
         while (k < tag.length && !/[\s>]/.test(tag[k])) k++;
+        if (k === j) return { name: head[1], attrs, tail, valid: false, rebuilt };
         value = tag.slice(j, k);
         i = k;
       }
     }
     if (name) attrs.push({ name, value, raw: tag.slice(nameStart, i) });
+    rebuilt += tag.slice(nameStart, i);
   }
-  return { name: head[1], attrs, tail };
+  return { name: head[1], attrs, tail, valid: rebuilt === tag, rebuilt };
 }
 
 function attrOf(attrs: TagAttr[], name: string): TagAttr | undefined {
@@ -545,24 +754,66 @@ function insideEach(template: string, index: number): boolean {
 export function rewriteImgTags(template: string, ctx: ImageRewriteContext): string {
   if (!ctx.config.enabled) return lowerImgTags(template, ctx.builtinImg !== false);
   let first = true;
-  const out = template.replace(IMG_TAG_RE, (tag, offset: number) => {
+  const ranges = scanImageTagRanges(template);
+  let out = "";
+  let last = 0;
+  for (const range of ranges) {
+    const tag = template.slice(range.start, range.end);
     const parsed = parseTagAttrs(tag);
     const src = attrOf(parsed.attrs, "src")?.value ?? "";
     const localAsset = /^\/(?!\/)/.test(src) && !src.includes("{");
-    const firstScreen = first && localAsset && ctx.firstScreenEager === true && !insideEach(template, offset);
+    const firstScreen = first && localAsset && ctx.firstScreenEager === true && !insideEach(template, range.start);
     if (localAsset) first = false;
-    return rewriteOne(tag, ctx, firstScreen);
-  });
+    out += template.slice(last, range.start) + rewriteOne(tag, ctx, firstScreen);
+    last = range.end;
+  }
+  out += template.slice(last);
   // <Img> is void: a matching close tag would be invalid after lowering.
-  return ctx.builtinImg === false ? out : out.replace(/<\/Img\s*>/gi, "");
+  return ctx.builtinImg === false ? out : stripImgCloseTags(out);
 }
 
 /** `<Img ...>` is the explicit web element; without the pipeline it still renders as `<img>`. */
 export function lowerImgTags(template: string, builtinImg = true): string {
   if (!builtinImg) return template;
-  return template
-    .replace(IMG_TAG_RE, (tag) => /^<Img\b/.test(tag) ? tag.replace(/^<Img\b/, "<img") : tag)
-    .replace(/<\/Img\s*>/gi, "");
+  const ranges = scanImageTagRanges(template);
+  let out = "";
+  let last = 0;
+  for (const range of ranges) {
+    const tag = template.slice(range.start, range.end);
+    out += template.slice(last, range.start) +
+      (/^<Img\b/.test(tag) ? tag.replace(/^<Img\b/, "<img") : tag);
+    last = range.end;
+  }
+  out += template.slice(last);
+  return stripImgCloseTags(out);
+}
+
+/**
+ * Remove `</Img>` close tags that are markup (not inside an `<Img ...>` tag or
+ * a `{...}` expression that may contain the text).
+ */
+function stripImgCloseTags(template: string): string {
+  const ranges = scanImageTagRanges(template);
+  let inRange = 0;
+  let out = "";
+  let i = 0;
+  while (i < template.length) {
+    if (inRange < ranges.length && i === ranges[inRange].start) {
+      out += template.slice(ranges[inRange].start, ranges[inRange].end);
+      i = ranges[inRange].end;
+      inRange++;
+      continue;
+    }
+    if (template[i] === "{") {
+      const end = scanExprEnd(template, i);
+      if (end > 0) { out += template.slice(i, end); i = end; continue; }
+    }
+    const m = /^<\/Img\s*>/i.exec(template.slice(i, i + 16));
+    if (m) { i += m[0].length; continue; }
+    out += template[i];
+    i++;
+  }
+  return out;
 }
 
 function rewriteOne(tag: string, ctx: ImageRewriteContext, firstScreen: boolean): string {
@@ -570,15 +821,24 @@ function rewriteOne(tag: string, ctx: ImageRewriteContext, firstScreen: boolean)
   const isBuiltinImg = parsed.name.toLowerCase() === "img";
   if (parsed.name === "Img" && ctx.builtinImg === false) return tag; // a user component named Img
   if (!isBuiltinImg && parsed.name !== "Img") return tag;
+  // The parser must account for every byte: an attribute value that spans a
+  // quote or brace oddly (or a tag the scanner saw differently) is returned
+  // byte-identical rather than re-serialized into something else.
+  if (!parsed.valid || parsed.rebuilt !== tag) return tag;
 
   const src = attrOf(parsed.attrs, "src")?.value ?? "";
   const hasStaticSrc = !!src && !/^(?:https?:)?\/\//.test(src) && !src.startsWith("data:") && !src.startsWith("#") && !src.includes("{");
   const extM = hasStaticSrc ? /\.([A-Za-z0-9]+)(?:\?|#|$)/.exec(src) : null;
   const ext = extM ? "." + extM[1].toLowerCase() : "";
-  const isBitmap = hasStaticSrc && BITMAP_EXT.has(ext);
+  // Only a root-relative `src` names a public/ asset. A relative `src`
+  // (`hero.png`) resolves against the page URL, so it must never gain a
+  // root-absolute srcset.
+  const isPublicUrl = hasStaticSrc && src.startsWith("/") && !src.startsWith("//");
   const rel = src.replace(/^\/public(?=\/)/, "").replace(/^\//, "");
   const srcKey = "/" + rel;
-  const dims = isBitmap ? readImageDims(path.join(ctx.publicDir, rel)) : null;
+  const filePath = isPublicUrl ? resolveInside(ctx.publicDir, rel) : null;
+  const isBitmap = isPublicUrl && !!filePath && BITMAP_EXT.has(ext);
+  const dims = isBitmap && filePath ? readImageDims(filePath) : null;
 
   // Build the attribute list once and re-serialize, so injected attributes never
   // duplicate an author's (including `width={expr}`).
