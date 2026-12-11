@@ -14,7 +14,7 @@ import { Worker } from 'worker_threads';
 import { assertEmittedJsParseable, buildProject, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, type RouteInfo } from '../compiler/index.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
 import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
-import { generatePWA, injectPwaHead, type PwaOptions } from '../pwa.js';
+import { generatePwaFiles, injectPwaHead, type PwaOptions } from '../pwa.js';
 import { beginStageBatch, endStageBatch } from '../export/desktop-shell.js';
 import { AI_PROMPT } from './prompt.js';
 import { createEdgeHandler } from './edge.js';
@@ -437,10 +437,14 @@ async function build(): Promise<void> {
   if (argv.includes('--analyze') && !devMode) await analyzeAssets(OUT_DIR, asJson);
   if (!devMode) await generateSitemap(OUT_DIR, config, ssrModule, SRC_DIR);
 
-  if (config.pwa) {
+  const projectName = path.basename(SRC_DIR) || 'App';
+  const pwaCfg = resolvePwaConfig(config, projectName);
+  if (pwaCfg) {
     try {
-      await generatePWA(OUT_DIR, config.pwa);
-      await injectPwaIntoHtml(OUT_DIR, config.pwa);
+      const pwaOptions: PwaOptions = pwaCfg.options ?? { name: projectName };
+      await generatePwaFiles(OUT_DIR, pwaOptions, SRC_DIR, await renderOfflineDocument(ssrModule));
+      // Head tags (manifest link + theme-color); registration rides the client bundle.
+      await injectPwaIntoHtml(OUT_DIR, pwaOptions);
       await writeBrotli(OUT_DIR, brotliQuality);
     } catch (e) {
       console.error('rosetack: PWA generation failed:', e instanceof Error ? e.message : String(e));
@@ -594,6 +598,57 @@ async function writeBrotli(dir: string, quality = 11): Promise<void> {
     }
   };
   await Promise.all(Array.from({ length: Math.min(BROTLI_PARALLEL, fresh.length) }, worker));
+}
+
+/**
+ * Resolve `pwa` config + `public/manifest.webmanifest` passthrough.
+ * Returns null when PWA is off. `pwa: true` uses project defaults;
+ * `pwa.register: false` disables registration only; `pwa.offline: false`
+ * drops the offline page; a project `public/manifest.webmanifest` (or
+ * `public/manifest.json`) passes through verbatim when no `pwa` config
+ * overrides it.
+ */
+function resolvePwaConfig(config: { pwa?: unknown }, projectName: string): { options: PwaOptions | null } | null {
+  const publicManifest = hasPublicManifest(SRC_DIR);
+  const raw = config.pwa;
+  if (!raw) {
+    if (!publicManifest) return null;
+    return { options: { name: projectName } };
+  }
+  if (raw === true) return { options: { name: projectName } };
+  if (typeof raw !== 'object') return null;
+  const opts = { ...(raw as PwaOptions) };
+  if (opts.name === undefined) opts.name = projectName;
+  return { options: opts };
+}
+
+function hasPublicManifest(rootDir: string): boolean {
+  return fs.existsSync(path.join(rootDir, 'public', 'manifest.webmanifest')) || fs.existsSync(path.join(rootDir, 'public', 'manifest.json'));
+}
+
+/**
+ * `src/pages/offline.rose` as a complete document, for the PWA offline page.
+ *
+ * The route is an ordinary page, so prerender already wrote
+ * `dist/offline/index.html` - reuse those exact bytes. A route the prerender
+ * skipped (middleware wall, per-request state) is rendered once here through
+ * the server module. Null when the project has no offline page.
+ */
+async function renderOfflineDocument(ssrModule: any): Promise<string | null> {
+  if (!fs.existsSync(path.join(SRC_DIR, 'src', 'pages', 'offline.rose'))) return null;
+  try { return await fs.promises.readFile(path.join(OUT_DIR, 'offline', 'index.html'), 'utf8'); } catch { /* not baked */ }
+  try {
+    let html: string | null = null;
+    await requestAls.run({}, async () => {
+      ssrModule.setQuery?.({});
+      const page = await ssrModule.renderPage('/offline');
+      html = getHtmlShell(page.html, page.state, page.head, page.csr !== false, page.lang, page.dir, '', page.shell !== false, ssrModule.sliceKeyFor?.('/offline') ?? null, (await loadConfig(SRC_DIR)).viewport ?? '');
+    });
+    return html;
+  } catch (err) {
+    console.error('rosetack: offline page render failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
 }
 
 async function injectPwaIntoHtml(dir: string, opts: PwaOptions): Promise<void> {
@@ -972,7 +1027,7 @@ function enumerateParams(pattern: string, names: string[], raw: Record<string, u
   });
 }
 
-const ASSET_EXT = new Set(['.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.m4a', '.ogg', '.wav', '.pdf', '.wasm', '.map', '.txt', '.xml']);
+const ASSET_EXT = new Set(['.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.woff', '.woff2', '.mp4', '.webm', '.mp3', '.m4a', '.ogg', '.wav', '.pdf', '.wasm', '.map', '.txt', '.xml', '.webmanifest']);
 
 function pageHeaders(ssrModule: any, pathname: string, nonce = ''): Record<string, string> {
   const headers: Record<string, string> = {};
@@ -1798,6 +1853,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           '.woff2': 'font/woff2',
           '.mp4': 'video/mp4',
           '.mp3': 'audio/mpeg',
+          '.webmanifest': 'application/manifest+json',
         };
         const fileHeaders: Record<string, string> = {
           'Content-Type': types[ext] || 'application/octet-stream',

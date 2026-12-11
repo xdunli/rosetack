@@ -67,6 +67,27 @@ declare function loadLocale(lang: string, dict: Record<string, string>): void;
 /** A named, process-wide store. Values must be JSON-serializable. */
 declare function $store<T>(name: string, initial: T): Store<T>;
 
+/** What `$push.subscribe()` hands back: the endpoint IS the token the push service posts to; keys are the payload-encryption keys. */
+interface PushSubscriptionJSON {
+  endpoint: string;
+  expirationTime: number | null;
+  keys: { p256dh: string; auth: string } | null;
+}
+
+/**
+ * Web Push (the browser half): `$push.subscribe({ vapidKey })` asks the
+ * PushManager for a subscription, report the result to YOUR server, and send
+ * with `rosetack/webpush` (VAPID + aes128gcm). Inert on the server (null).
+ */
+declare var $push: {
+  supported(): boolean;
+  permission(): string;
+  request(): Promise<string>;
+  subscription(): Promise<PushSubscriptionJSON | null>;
+  subscribe(options?: string | { applicationServerKey?: string | Uint8Array; vapidKey?: string; userVisibleOnly?: boolean }): Promise<PushSubscriptionJSON | null>;
+  unsubscribe(): Promise<boolean>;
+};
+
 /**
  * The built-in data layer's table client (server-only - the client bundle
  * tree-shakes it): `$db.users.find({ where: { email }, orderBy: 'id', limit: 10 })`,

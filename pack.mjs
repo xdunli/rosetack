@@ -49,6 +49,7 @@ const entries = [
   ['src/compiler/index.ts', `${OUT}/compiler.mjs`, false],
   ['src/export/index.ts', `${OUT}/export.mjs`, false],
   ['src/pqc/index.ts', `${OUT}/pqc.mjs`, false],
+  ['src/webpush.ts', `${OUT}/webpush.mjs`, false],
   ['src/roseui/index.ts', `${OUT}/roseui.mjs`, false],
 ];
 

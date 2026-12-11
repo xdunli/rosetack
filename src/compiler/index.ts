@@ -37,7 +37,7 @@ import { resolveBraceBlocks, resolveCommentBlocks } from '../platform-blocks.js'
 import { loadDataConfig, runtimeDataConfig } from '../data/config.js';
 export { RoseError, lineOf, lineAt, errorInfo, codeFrame } from './errors.js';
 export type { RoseErrorInfo } from './errors.js';
-import type { PwaOptions } from '../pwa.js';
+import type { PwaInput } from '../pwa.js';
 
 const COMPONENT_RE = /<script>([\s\S]*?)<\/script>/;
 // `<script lang="ts">` and friends are page code too - and used to LEAK into the rendered
@@ -1388,7 +1388,7 @@ export interface rosetackConfig {
   /** absolute origin of the deployed site - sitemap.xml/robots.txt are only
    *  written when it is set (a sitemap of relative URLs is invalid) */
   site?: string;
-  pwa?: PwaOptions;
+  pwa?: PwaInput;
   brotli?: BrotliConfig;
   csp?: CspConfig;
   /** Files a plugin reads at compile time (injected CSS, font maps...). Their
@@ -1456,7 +1456,7 @@ export async function loadConfig(root: string): Promise<rosetackConfig> {
     plugins: (mod.default as Plugin[] | undefined) ?? [],
     i18n: (mod.i18n as I18nConfig | undefined) ?? {},
     site: typeof mod.site === 'string' ? mod.site : typeof mod.siteUrl === 'string' ? mod.siteUrl : undefined,
-    pwa: (mod.pwa as PwaOptions | undefined) ?? undefined,
+    pwa: (mod.pwa as PwaInput | undefined) ?? undefined,
     brotli: (mod.brotli as BrotliConfig | undefined) ?? undefined,
     csp: (mod.csp as CspConfig | undefined) ?? undefined,
     watch: (mod.watch as string[] | undefined) ?? undefined,
@@ -6157,8 +6157,7 @@ function compileSlot(acc: string): string {
   return `${acc} += String(children);\n`;
 }
 
-const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $shared, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
-
+const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
 /** The data layer is server-only, so it has its own entry (buildDir/data.js)
  *  instead of riding the isomorphic runtime: that keeps $db - and node:sqlite -
  *  out of every client bundle by construction. Imported only when the code
@@ -9089,6 +9088,22 @@ const __navError = async () => (await __nav()).navError;
 
   // Non-sliced modes write one entry here. Sliced mode writes the runtime-only core inside
   // buildSliced (mount.js and 404 documents import it) and builds the per-route slices …
+  // PWA: the generated service worker registers from the app's own bundle, so the
+  // strict CSP hash covers it (an injected inline script would be blocked) and every
+  // assembly path - baked document, Node server, edge - carries it. Production web
+  // builds only (incremental is the dev/hot build), and `pwa.register: false` opts out.
+  const pwaCfg = config.pwa ?? (
+    fs.existsSync(path.join(root, 'public', 'manifest.webmanifest')) || fs.existsSync(path.join(root, 'public', 'manifest.json'))
+      ? true : null
+  );
+  const pwaRegister = !!pwaCfg && !incremental && !(typeof pwaCfg === 'object' && pwaCfg.register === false);
+  const pwaClientBlock = pwaRegister
+    ? `
+// PWA: register the generated service worker (production web build; pwa.register: false opts out).
+if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  addEventListener('load', function () { navigator.serviceWorker.register('/sw.js').catch(function () {}); });
+}`
+    : '';
   const coreEntrySrc = clientEntryFor({
     imports: sliced ? slicedVariant(null).imports : clientImports,
     routes: sliced ? slicedVariant(null).routes : clientRoutes,
@@ -9098,7 +9113,7 @@ const __navError = async () => (await __nav()).navError;
     errorRender: sliced ? errorRenderSliced : errorRender,
     prefetchDoor: '',
   });
-  if (!sliced) await fs.promises.writeFile(path.join(buildDir, 'client-entry.js'), coreEntrySrc);
+  if (!sliced) await fs.promises.writeFile(path.join(buildDir, 'client-entry.js'), coreEntrySrc + pwaClientBlock);
 
   const buildSliced = async (): Promise<esbuild.BuildResult> => {
     // The bridge shim, plus per-component copies that import IT: esbuild resolves
@@ -9176,7 +9191,7 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
         // The test seam (and any host page) drives $query-dependent renders through this
         // door; it ships only in sliced mode, where the bridge makes it meaningful.
         prefetchDoor: "\nexport { setPrefetchOverride } from './runtime.js';",
-      }));
+      }) + pwaClientBlock);
       builds.push(runEsbuild(entryPath + ':slice', {
         entryPoints: [entryPath],
         bundle: true,

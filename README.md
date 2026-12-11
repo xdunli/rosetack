@@ -28,7 +28,7 @@ The server writes a complete document, the browser adopts the existing DOM; comp
 
 RoseTack splits a page into compiled render functions, a state snapshot, and update closures. A request produces a complete document; the browser binds events and signals to the existing nodes instead of rebuilding the page or replaying a render.
 
-This README follows the core: single-request documents, zero-hydration resume, compile-time reactivity, streaming SSR, zero-JavaScript pages, prefetch, server actions, middleware, ISR, caching, security headers, post-quantum envelopes, runtime targets, and a built-in zero-dependency data layer (SQLite/memory, migrations, typed queries, `$schema` validation - see [docs/data-layer.md](docs/data-layer.md)). The RoseUI display-list engine is an additional subsystem described separately at the end.
+This README follows the core: single-request documents, zero-hydration resume, compile-time reactivity, streaming SSR, zero-JavaScript pages, prefetch, server actions, middleware, ISR, caching, security headers, post-quantum envelopes, progressive web app output (manifest, service worker, offline page, Web Push - see [docs/pwa.md](docs/pwa.md)), runtime targets, and a built-in zero-dependency data layer (SQLite/memory, migrations, typed queries, `$schema` validation - see [docs/data-layer.md](docs/data-layer.md)). The RoseUI display-list engine is an additional subsystem described separately at the end.
 
 ## Design model
 
@@ -1008,6 +1008,7 @@ npm run test:go
 npm run test:roseui
 npm run test:roseui:runtime
 npm run test:pqc
+npm run test:pwa
 ```
 
 `test:all` runs build, client, CLI, export, edge, Go, pack, resilience, dev ALS, RoseUI, and post-quantum suites in sequence, stopping on the first failure. Each suite starts its own servers and temp directories so shared state cannot hide a problem.

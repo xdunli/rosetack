@@ -3246,6 +3246,97 @@ function __mqttPortOf(broker: string): number {
   return m ? Number(m[1]) : 1883;
 }
 
+// === $push (web push) === The browser half of Web Push: permission, the
+// PushManager subscription, and the JSON the server sends with (endpoint +
+// p256dh/auth keys). The sending half is rosetack/webpush. Inert on the server
+// (an SSR render that references it gets the honest empty answer, never a
+// crash), like $udp/$websocket.
+export interface PushSubscriptionJSON {
+  endpoint: string;
+  expirationTime: number | null;
+  keys: { p256dh: string; auth: string } | null;
+}
+export interface PushSubscribeOptions {
+  /** VAPID public key, base64url or bytes. */
+  applicationServerKey?: string | Uint8Array;
+  /** Alias for applicationServerKey. */
+  vapidKey?: string;
+  userVisibleOnly?: boolean;
+}
+function __pushNav(): any { return typeof navigator === 'undefined' ? null : navigator; }
+function __pushSupported(): boolean {
+  const nav = __pushNav();
+  return !!nav && 'serviceWorker' in nav && typeof (globalThis as any).PushManager !== 'undefined' && typeof (globalThis as any).Notification !== 'undefined';
+}
+function __pushBytes(base64: string): Uint8Array | null {
+  try {
+    const atobFn = (globalThis as any).atob as ((s: string) => string) | undefined;
+    if (!atobFn) return null;
+    const padding = '='.repeat((4 - (base64.length % 4)) % 4);
+    const raw = atobFn((String(base64) + padding).replace(/-/g, '+').replace(/_/g, '/'));
+    const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  } catch { return null; }
+}
+function __pushJson(sub: any): PushSubscriptionJSON | null {
+  if (!sub) return null;
+  let keys: { p256dh: string; auth: string } | null = null;
+  try { keys = sub.toJSON ? (sub.toJSON().keys ?? null) : null; } catch { keys = null; }
+  return { endpoint: String(sub.endpoint ?? ''), expirationTime: sub.expirationTime ?? null, keys };
+}
+function __pushWorker(): Promise<any> {
+  const nav = __pushNav();
+  if (!nav || !('serviceWorker' in nav)) return Promise.resolve(null);
+  // ready waits forever when nothing is registered: ask for the registration
+  // first, and only wait for activation when one exists.
+  return Promise.resolve(nav.serviceWorker.getRegistration('/')).then((reg: any) => {
+    if (!reg) return null;
+    return reg.active ? reg : nav.serviceWorker.ready;
+  }).catch(() => null);
+}
+export const $push = {
+  /** Whether this browser can receive push (worker + PushManager + Notification). */
+  supported: (): boolean => __pushSupported(),
+  /** 'granted' | 'denied' | 'default' (or 'unsupported'). */
+  permission: (): string => {
+    const n = (globalThis as any).Notification;
+    return n ? String(n.permission) : 'unsupported';
+  },
+  /** Ask for the notification permission. Resolves the browser's answer. */
+  request: (): Promise<string> => {
+    const n = (globalThis as any).Notification;
+    if (!n || typeof n.requestPermission !== 'function') return Promise.resolve('denied');
+    return Promise.resolve(n.requestPermission()).catch(() => 'denied');
+  },
+  /** The current subscription, or null. */
+  subscription: (): Promise<PushSubscriptionJSON | null> =>
+    __pushWorker().then((reg) => reg ? reg.pushManager.getSubscription() : null).then(__pushJson).catch(() => null),
+  /**
+   * Subscribe this browser. The VAPID public key is `applicationServerKey`
+   * (or its `vapidKey` alias); the endpoint + keys go to YOUR server, which
+   * sends with rosetack/webpush.
+   */
+  subscribe: (options: PushSubscribeOptions | string = {}): Promise<PushSubscriptionJSON | null> => {
+    const opts: PushSubscribeOptions = typeof options === 'string' ? { applicationServerKey: options } : (options || {});
+    if (!__pushSupported()) return Promise.resolve(null);
+    if ($push.permission() === 'denied') return Promise.resolve(null);
+    const rawKey = opts.applicationServerKey != null ? opts.applicationServerKey : opts.vapidKey;
+    const init: any = { userVisibleOnly: opts.userVisibleOnly !== false };
+    if (rawKey != null && rawKey !== '') {
+      const key = typeof rawKey === 'string' ? __pushBytes(rawKey) : rawKey;
+      if (key) init.applicationServerKey = key;
+    }
+    return $push.request().then((perm) => {
+      if (perm === 'denied') return null;
+      return __pushWorker().then((reg) => reg ? reg.pushManager.subscribe(init) : null);
+    }).then(__pushJson).catch(() => null);
+  },
+  /** Drop the subscription. Resolves true when one was removed. */
+  unsubscribe: (): Promise<boolean> =>
+    __pushWorker().then((reg) => reg ? reg.pushManager.getSubscription() : null).then((sub) => sub ? sub.unsubscribe() : false).catch(() => false),
+};
+
 // === MQTT 3.1.1 codec (client side) ===
 function __mqttStr(s: string): Buffer {
   const b = Buffer.from(s, 'utf8');

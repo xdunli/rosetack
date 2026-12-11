@@ -2375,7 +2375,7 @@ function flip(): void { known = true; v = '84'; }
   const { buildServiceWorker } = await import('../src/pwa.js');
   const opts = { name: 'Test' };
   const sw = buildServiceWorker(opts, ['/client.js', '/styles.css']);
-  assert(sw.includes("startsWith('rosetack-sw-')"), 'a service worker never deletes caches belonging to another app');
+  assert(/startsWith\(['"]rosetack-sw-['"]\)/.test(sw), 'a service worker never deletes caches belonging to another app');
   assert(sw.includes('no-store|private') && sw.includes('text\\/html'), 'authenticated documents and no-store answers are not cached at runtime');
   assert(sw.includes('if(mayCache(resp))'), 'only the guarded branch writes to the runtime cache');
   assert(buildServiceWorker(opts, ['/client.js', '/app.js']) !== sw, 'a new asset list gets a new cache name');
