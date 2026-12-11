@@ -32,6 +32,22 @@ src/pages/about.rose:14:9 E-TMPL  `titel` is not declared in this page or compon
 That means `file:line:column`, the code, a code frame from the real source, and
 an optional hint.
 
+## Machine-readable output
+
+`rosetack check --json` prints one document for a CI job or an editor:
+
+```json
+{ "ok": false, "checked": 57, "templates": 58, "tsconfig": "/abs/tsconfig.json",
+  "typescript": true,
+  "errors": [{ "code": "E-TMPL", "file": "src/pages/about.rose", "line": 14, "column": 9,
+               "message": "`titel` is not declared in this page or component",
+               "hint": "declare it in <script>, or pass it as a prop" }] }
+```
+
+`ok` is the gate; the exit code is 1 whenever `ok` is false, so a pipeline can
+branch on either. `typescript: false` means the project has no `typescript`
+package — the check could not run and `errors` carries the reason.
+
 ## In the build
 
 `rosetack build` runs the type check first when the project has a
