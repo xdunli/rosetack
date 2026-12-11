@@ -31,6 +31,11 @@ import { encodeDisplayList } from './wire.js';
 import { measureText as hostMeasureText } from './host.js';
 import { roseTheme } from './theme.js';
 
+/** A monotonic millisecond clock that also exists in hosts without
+ *  `performance` (the native JSC shells). Only used for reported timings. */
+const monotonicNow = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+
 /* --------------------------------------------------------------- serialized */
 
 /** The JSON widget tree the shell injects (plain data, no builder objects). */
@@ -42,6 +47,20 @@ export interface RoseSerializedWidget {
 
 /** The JSON theme the shell injects (the RoseTheme shape, untyped). */
 export type RoseSerializedTheme = Readonly<Record<string, unknown>>;
+
+/**
+ * The numbers the dev DevTools panel shows while a page uses RoseUI. The
+ * engine reports them through `globalThis.__rosetack_devtools_roseui`, which
+ * only a dev document defines - every other host pays one `typeof` check per
+ * frame and nothing else.
+ */
+export interface RoseDevtoolsStats {
+  readonly ops: number;
+  readonly layoutMs: number;
+  readonly animating: boolean;
+  readonly nodeCount: number;
+  readonly frameBytes: number;
+}
 
 export interface RoseBrowserEngineOptions {
   /** Engine clock in milliseconds; defaults to `performance.now`. */
@@ -443,6 +462,8 @@ class BrowserEngine implements RoseBrowserEngine {
   private viewWidth = 0;
   private viewHeight = 0;
   private timeline: RoseTimeline | null = null;
+  /** Duration of the last layout pass, surfaced to the dev DevTools panel. */
+  private layoutMs = 0;
   /** Native-view embedder and the slots of the last encoded frame. */
   private nativeHost: RoseNativeHost | null = null;
   private slots: RoseNativeSlot[] = [];
@@ -1036,6 +1057,7 @@ class BrowserEngine implements RoseBrowserEngine {
       density: this.density,
       scrollY: this.scrollY,
     };
+    const layoutStarted = monotonicNow();
     let layout = layoutScene(scene, viewport, measure);
     this.content = layout.count > 0 ? layout.contentH[0] : 0;
     // A breakpoint swap can shrink the document under an existing scroll.
@@ -1046,6 +1068,7 @@ class BrowserEngine implements RoseBrowserEngine {
       layout = layoutScene(scene, { ...viewport, scrollY: maxScroll }, measure);
       this.content = layout.count > 0 ? layout.contentH[0] : 0;
     }
+    this.layoutMs = monotonicNow() - layoutStarted;
     // The pointer is a position, not a node: resolve it against THIS layout, then paint.
     this.lastLayout = layout;
     this.resolvePointer();
@@ -1072,6 +1095,7 @@ class BrowserEngine implements RoseBrowserEngine {
     this.encodedHeight = h;
     this.encodedScrollY = this.scrollY;
     this.encodedRevision = this.revision;
+    this.reportDevtools();
     return bytes;
   }
 
@@ -1080,7 +1104,9 @@ class BrowserEngine implements RoseBrowserEngine {
     // so the idle frame cache can never answer for it.
     if (!this.timeline) this.init();
     this.invalidate();
-    return this.timeline!.animate(spec);
+    const handle = this.timeline!.animate(spec);
+    this.reportDevtools();
+    return handle;
   }
 
   cancelAnimation(id?: string | null): void {
@@ -1089,6 +1115,7 @@ class BrowserEngine implements RoseBrowserEngine {
     this.invalidate();
     this.encodedRevision = -1;
     this.timeline?.cancel(id ?? undefined);
+    this.reportDevtools();
   }
 
   get animationTime(): number { return this.timeline?.currentTime ?? 0; }
@@ -1125,6 +1152,26 @@ class BrowserEngine implements RoseBrowserEngine {
   /** The clamped offset actually rendered at. */
   get currentScrollY(): number { return this.scrollY; }
   get nodeCount(): number { return this.scene ? this.scene.count : 0; }
+
+  /** Hand the panel its numbers. The hook exists only in a dev document (the
+   *  DevTools script defines it); every other host skips on the `typeof`. */
+  private reportDevtools(): void {
+    const sink = (globalThis as {
+      __rosetack_devtools_roseui?: (stats: RoseDevtoolsStats) => void;
+    }).__rosetack_devtools_roseui;
+    if (typeof sink !== 'function') return;
+    try {
+      sink({
+        ops: this.ops,
+        layoutMs: Number(this.layoutMs.toFixed(3)),
+        animating: this.animating,
+        nodeCount: this.nodeCount,
+        frameBytes: this.bytes,
+      });
+    } catch {
+      // A panel that throws must never perturb the engine.
+    }
+  }
 }
 
 /** Build the browser engine. The scene + theme may arrive as options or as

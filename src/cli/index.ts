@@ -11,7 +11,7 @@ import { pathToFileURL, fileURLToPath } from 'url';
 import { promisify } from 'util';
 import { AsyncLocalStorage } from 'async_hooks';
 import { Worker } from 'worker_threads';
-import { assertEmittedJsParseable, buildProject, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, type RouteInfo } from '../compiler/index.js';
+import { assertEmittedJsParseable, buildProject, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, __compileCacheStats, type RouteInfo } from '../compiler/index.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
 import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
 import { generatePwaFiles, injectPwaHead, type PwaOptions } from '../pwa.js';
@@ -28,6 +28,7 @@ import { pickContentEncoding, shouldCompressResponse } from './compression.js';
 import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
 import { createPluginContext } from './plugin-caps.js';
+import { Devtools, extractSerializedState, isLoopbackHost, redactUrl } from './devtools.js';
 
 import type * as ts from 'typescript';
 
@@ -375,7 +376,7 @@ async function build(): Promise<void> {
   // `--pages /a,/blog/:id` prunes the tree to a route subset (a desktop
   // client ships no /admin document and no admin JS).
   const onlyPages = (flagArg('--pages') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
-  const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs'), sourcemap: argv.includes('--sourcemap'), cache: !argv.includes('--no-cache'), mode: devMode ? 'development' : 'production' });
+  const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs'), sourcemap: argv.includes('--sourcemap'), cache: !argv.includes('--no-cache'), mode: devMode ? 'development' : 'production', onWarning: (message) => devtools?.addWarning(message) });
   // Before anything serves it: every emitted JS file must be JavaScript, not TS that
   // happens to look like it - the server bundle …
   await assertEmittedJsParseable(OUT_DIR);
@@ -1261,12 +1262,62 @@ es.onmessage=function(m){
 };
 })()</script>`;
 
+// The floating rose button on every dev document that already ships the client
+// bundle. It loads the panel lazily (no request, no SSE connection until the
+// user clicks), so a zero-JS document keeps its zero-script contract and a dev
+// page costs nothing while the panel stays closed.
+const DEVTOOLS_LOADER = `<script>/*rosetack-devtools*/(function(){
+if(window.__rosetack_devtools_loaded||typeof document==='undefined'||!document.body)return;
+function open(){
+  if(window.__rosetack_devtools_loaded)return;
+  window.__rosetack_devtools_open=true;
+  if(b&&b.remove)b.remove();
+  var s=document.createElement('script');
+  s.src='/__rosetack/devtools/panel.js';
+  s.onerror=function(){s.remove();};
+  document.body.appendChild(s);
+}
+var b=document.createElement('button');
+b.type='button';
+b.title='RoseTack DevTools';
+b.setAttribute('aria-label','Open RoseTack DevTools');
+b.textContent='\\uD83C\\uDF39';
+b.style.cssText='position:fixed;right:16px;bottom:16px;z-index:2147483000;width:38px;height:38px;border-radius:50%;border:1px solid #5a3a4a;background:#241a20;color:#f2c1d6;font-size:18px;cursor:pointer;opacity:.72;box-shadow:0 3px 12px #0006';
+b.onmouseenter=function(){b.style.opacity='1';};
+b.onmouseleave=function(){b.style.opacity='.72';};
+b.onclick=open;
+document.body.appendChild(b);
+})()</script>`;
+
 let devResume: string | null = null;
 const devClients = new Set<any>();
 // Last source text seen per .rose file, for isStyleOnlyChange: one edit's before/after.
 const devSnapshots = new Map<string, string>();
 
 let devMode = false;
+
+// The dev-only DevTools panel (see src/cli/devtools.ts). Null in every other
+// command, and null in dev unless the server bound a loopback address.
+let devtools: Devtools | null = null;
+
+/** Push a NAMED SSE event on the dev channel. The HMR bridge only handles
+ *  plain `data:` messages, so a named `devtools` event is invisible to it -
+ *  and to any EventSource that does not subscribe to the name. */
+function devEmit(name: string, payload: unknown): void {
+  let text: string;
+  try {
+    text = `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
+  } catch {
+    return;
+  }
+  for (const res of devClients) {
+    try {
+      res.write(text);
+    } catch {
+      devClients.delete(res);
+    }
+  }
+}
 
 function devReload(req: any, res: any): void {
   res.writeHead(200, {
@@ -1276,6 +1327,12 @@ function devReload(req: any, res: any): void {
   });
   res.write(': ok\n\n');
   devClients.add(res);
+  // A panel that connects late gets the whole table at once, then deltas.
+  if (devtools) {
+    try {
+      res.write(`event: devtools\ndata: ${JSON.stringify({ type: 'snapshot', data: devtools.snapshot() })}\n\n`);
+    } catch { /* the client vanished while connecting */ }
+  }
   req.on('close', () => devClients.delete(res));
 }
 
@@ -1353,23 +1410,50 @@ function pendingKind(): 'css' | 'rebuild' | 'none' {
   return kind;
 }
 
+/** Run one build while forwarding console warnings to the DevTools build log.
+ *  Builds are serialized (devBuild), so the temporary console.warn wrapper can
+ *  never nest; the wrapper restores itself in `finally`. */
+async function buildWithDevtoolsWarnings(run: () => Promise<void>): Promise<void> {
+  if (!devtools) return run();
+  const previous = console.warn;
+  console.warn = (...args: unknown[]) => {
+    try {
+      devtools?.addWarning(args.map((a) => (typeof a === 'string' ? a : String(a))).join(' '));
+    } catch { /* the panel never breaks a build */ }
+    previous(...args);
+  };
+  try {
+    await run();
+  } finally {
+    console.warn = previous;
+  }
+}
+
 function startDevBuild(): Promise<void> {
   if (devBuild) return devBuild;
   // Fold in the changes queued while the previous build ran: this build reads the latest
   // files, so one build covers them all (and a duplicate event alone builds nothing).
+  const files = [...devPending].filter((f): f is string => !!f);
   const kind = pendingKind();
   devDirty = false;
   devDirtyMid = false;
   if (kind === 'none') return Promise.resolve();
   devBuildStartMs = Date.now();
+  devtools?.startBuild(files);
   devBuild = (async () => {
     try {
       console.log('Rebuilding...');
-      await build();
-      // One message per build: the tab acts on a single 'rebuild'/'css'.
+      await buildWithDevtoolsWarnings(build);
+      // The build record and HMR event go out first: a panel that missed the
+      // reload still has the data, and the tab acts on the single plain message.
+      devtools?.finishBuild(true, undefined, __compileCacheStats());
+      devtools?.recordHmr(kind, files, Date.now() - devBuildStartMs);
       devNotify(kind);
     } catch (err) {
-      console.error('Build failed (server still running):', err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      console.error('Build failed (server still running):', message);
+      devtools?.finishBuild(false, message, __compileCacheStats());
+      devtools?.recordHmr('build-failed', files, Date.now() - devBuildStartMs);
     } finally {
       devBuild = null;
       if (devDirtyMid) {
@@ -1415,6 +1499,10 @@ function devWrap(inner: (req: any, res: any) => void): (req: any, res: any) => v
   devMode = true;
   return (req, res) => {
     const url = req.url || '/';
+    // The DevTools panel and its script. Answered before the app router so a
+    // page route can never shadow them, and only while devtools exists (dev +
+    // loopback): every other server 404s the path like any unknown URL.
+    if (devtools && devtools.handle(req, res)) return;
     if (url.startsWith('/__rosetack_reload')) return devReload(req, res);
     if (url.startsWith('/__rosetack_state') && req.method === 'POST') return devSaveState(req, res);
     if (url.startsWith('/__rosetack_store')) return storeStream(req, res);
@@ -1439,29 +1527,70 @@ function devWrap(inner: (req: any, res: any) => void): (req: any, res: any) => v
       const resume = seed ? '<script>window.__rosetack_resume=' + JSON.stringify(seed).replace(/<\/script>/g, '') + '</script>' : '';
       return Buffer.from(whole.slice(0, at + 6) + resume + bridge + whole.slice(at + 6), 'utf8');
     };
+    // DevTools request capture: one record per app request, emitted on finish.
+    // The body is only kept when devtools asked for it (an HTML document), and
+    // the state it exposes is the very JSON the browser already received.
+    const captured = devtools ? { started: process.hrtime.bigint(), bytes: 0, html: '' } : null;
+    let streamCapable = false;
+    if (captured) {
+      try { streamCapable = serverModule?.canStream?.(pathnameOf(url)) === true; } catch { streamCapable = false; }
+    }
+    const capture = (chunk: any): void => {
+      if (captured && chunk) captured.bytes += Buffer.byteLength(chunk);
+    };
     const write = res.write.bind(res);
     res.write = (chunk: any, ...rest: any[]) => {
       html = html || isHtml();
-      if (!html) return write(chunk, ...rest);
+      if (!html) {
+        capture(chunk);
+        return write(chunk, ...rest);
+      }
       take(chunk);
       return true;
     };
     const end = res.end.bind(res);
     res.end = (chunk: any, ...rest: any[]) => {
       html = html || isHtml();
+      if (captured && !html) capture(chunk);
       if (!html) {
         if (!res.headersSent && isHtml()) res.removeHeader('Content-Security-Policy');
         return end(chunk, ...rest);
       }
       take(chunk);
       const shipsJs = /<script/.test(Buffer.concat(parts).toString('utf8'));
-      const body = withBridge(shipsJs ? DEV_BRIDGE : '');
+      const bridge = shipsJs ? DEV_BRIDGE + (devtools ? DEVTOOLS_LOADER : '') : '';
+      const body = withBridge(bridge);
+      if (captured) {
+        captured.html = body.toString('utf8');
+        captured.bytes = body.length;
+      }
       if (!res.headersSent) {
         res.removeHeader('Content-Security-Policy');
         res.setHeader('content-length', String(body.length));
       }
       return end(body, ...rest);
     };
+    if (captured && devtools) {
+      const recorder = devtools;
+      res.on('finish', () => {
+        const ms = Number(process.hrtime.bigint() - captured.started) / 1e6;
+        const pathname = pathnameOf(req.url || '/');
+        const contentType = String(res.getHeader('content-type') || '');
+        recorder.recordRequest({
+          at: Date.now(),
+          method: req.method || 'GET',
+          url: redactUrl(req.url || '/'),
+          status: res.statusCode || 0,
+          ms: Number(ms.toFixed(3)),
+          bytes: captured.bytes,
+          cache: String(res.getHeader('x-rosetack-cache') || ''),
+          streamed: false,
+          streamCapable,
+          contentType,
+          state: captured.html ? extractSerializedState(captured.html) : undefined,
+        });
+      });
+    }
     inner(req, res);
   };
 }
@@ -2236,10 +2365,23 @@ async function dev(): Promise<void> {
   devMode = true;
   process.env.rosetack_DEV = '1';
   console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} dev server starting...`);
+  // The panel exists only when the bind is loopback (the same host listenFree
+  // will use), and `preview`/`serve` never construct it at all.
+  devtools = isLoopbackHost(process.env.ROSETACK_HOST || '127.0.0.1')
+    ? new Devtools({
+      routesFile: path.join(SRC_DIR, '.rosetack-build', 'routes.json'),
+      getServer: () => serverModule,
+      send: (event) => devEmit('devtools', event),
+    })
+    : null;
+  devtools?.startBuild([]);
   try {
-    await build();
+    await buildWithDevtoolsWarnings(build);
+    devtools?.finishBuild(true, undefined, __compileCacheStats());
   } catch (err) {
-    console.error('Initial build failed (server still running):', err instanceof Error ? err.message : err);
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('Initial build failed (server still running):', message);
+    devtools?.finishBuild(false, message, __compileCacheStats());
   }
   // The baseline isStyleOnlyChange compares an edit against: seeded from the tree as the
   // first build saw it, so the first save is already judged (not treated as brand new).
@@ -2314,7 +2456,10 @@ async function dev(): Promise<void> {
   installServerLifecycle(server, timeouts.shutdownTimeout, 'dev server', () => runShutdownHooks('dev signal'));
 
   listenFree(server, PORT, (port, host) => {
+    // A second gate behind the constructor's: a LAN bind never offers the panel.
+    if (devtools && !isLoopbackHost(host)) devtools = null;
     console.log(`🌹 ${serverScheme(serverOptions.https)}://${host}:${port}`);
+    if (devtools) console.log(`🌹 devtools: ${serverScheme(serverOptions.https)}://${host}:${port}/__rosetack/devtools (dev + loopback only)`);
   });
 }
 

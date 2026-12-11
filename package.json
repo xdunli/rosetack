@@ -38,6 +38,7 @@
     "test:roseui:runtime": "node tests/test-roseui-runtime.mjs",
     "test:pqc": "tsx tests/test-pqc.ts",
     "test:pwa": "tsx tests/test-pwa.ts",
+    "test:devtools": "tsx tests/test-devtools.ts",
     "test:data": "tsx tests/test-data.ts && tsc -p tsconfig.data-types.json",
     "roseui": "tsx src/cli/index.ts ui",
     "build:go": "node -e \"const fs=require('fs');if(!fs.existsSync('dist')){console.error('build:go: dist/ missing - run npm run build first');process.exit(1)}\" && go build -o rosetack-server ."
@@ -100,6 +101,7 @@
     "src/cli/compression.ts",
     "src/cli/content.ts",
     "src/cli/content-schema.ts",
+    "src/cli/devtools.ts",
     "src/cli/edge.ts",
     "src/cli/hot-vary.ts",
     "src/cli/limit.ts",

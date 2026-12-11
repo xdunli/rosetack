@@ -6571,7 +6571,7 @@ export async function assertEmittedJsParseable(outDir: string, warnings: string[
   for (const file of (await walk(outDir)).sort()) await assertJsParseable(file);
 }
 
-export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean; sourcemap?: boolean; cache?: boolean; cacheDir?: string; mode?: PluginMode } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
+export async function buildProject(rootArg: string, outDirArg: string, opts: { minify?: boolean; incremental?: boolean; quiet?: boolean; pages?: string[]; cjs?: boolean; sourcemap?: boolean; cache?: boolean; cacheDir?: string; mode?: PluginMode; onWarning?: (message: string) => void } = {}): Promise<{ routes: RouteInfo[]; bundle: string; config: rosetackConfig }> {
   // The scans below return paths joined onto `root`, and every import is resolved with
   // `path.resolve` (absolute).
   const root = path.resolve(rootArg);
@@ -9375,7 +9375,9 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
       .map(([file, routes]) => `${file} (${routes.size === 1 ? [...routes][0] : `${routes.size} routes`})`);
     const shown = parts.slice(0, 4).join(', ');
     const more = parts.length > 4 ? `, +${parts.length - 4} more files` : '';
-    if (!opts.quiet) console.warn(`rosetack warning: ${allRoutes.size} routes ship zero JavaScript while their chain contains ${g.why} - ${shown}${more}`);
+    const message = `rosetack warning: ${allRoutes.size} routes ship zero JavaScript while their chain contains ${g.why} - ${shown}${more}`;
+    if (!opts.quiet) console.warn(message);
+    opts.onWarning?.(message);
   }
 
   // `rosetack routes` reads this: the per-route facts a build already knows -

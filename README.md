@@ -864,6 +864,8 @@ window.__rosetack.prefetch();
 
 `state()` returns current signal state, `routes()` the patterns this bundle can navigate to, and `prefetch()` the cache size, pending count, mode, network decision, and the cached paths. The `devtools/` directory contains the browser panel resources: it renders all three, read-only, refreshing once a second.
 
+`rosetack dev` also serves a built-in zero-dependency panel at `http://127.0.0.1:<port>/__rosetack/devtools` (or the floating 🌹 button): route verdicts, recent requests, the serialized state, RoseUI op/layout/animation stats, build history and the HMR log, over the existing dev SSE channel - see [docs/devtools.md](docs/devtools.md).
+
 ```bash
 npm run benchmark
 ```
