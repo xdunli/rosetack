@@ -34,6 +34,7 @@ import { rewriteStateWrites, rewriteTemplateStateWrites, derivedWrite } from './
 import { rmTreeParallel, sweepStaleBuildDirs } from './rm-fast.js';
 import { fnv1a32 } from '../hash.js';
 import { resolveBraceBlocks, resolveCommentBlocks } from '../platform-blocks.js';
+import { loadDataConfig, runtimeDataConfig } from '../data/config.js';
 export { RoseError, lineOf, lineAt, errorInfo, codeFrame } from './errors.js';
 export type { RoseErrorInfo } from './errors.js';
 import type { PwaOptions } from '../pwa.js';
@@ -2371,7 +2372,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     ])].filter((name) => HTTP_METHODS.has(name));
     // What makes an api route un-bakeable is the same rule pages use: reading request
     // state.
-    const usesContext = /getContext\s*\(/.test(rawScript) || /\$store\s*\(/.test(rawScript) || /\$query\s*\(/.test(rawScript);
+    const usesContext = /getContext\s*\(/.test(rawScript) || /\$store\s*\(/.test(rawScript) || /\$query\s*\(/.test(rawScript) || /\$db\b/.test(rawScript);
     const usesStore = /\$store\s*\(/.test(rawScript);
     // The auth helpers live in the server entry: an API route that references
     // globalThis.__rosetackAuth must raise the same flag a page does …
@@ -2385,6 +2386,12 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     );
     const helpers = API_RUNTIME_HELPERS.filter((n) => !ownRuntimeImports.has(n));
     const runtimeImport = helpers.length > 0 ? `import { ${helpers.join(', ')} } from './runtime.js';\n` : '';
+    const ownDataImports = new Set(
+      [...rawScript.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]\.\/data\.js['"]/g)]
+        .flatMap((m) => m[1].split(',').map((s) => s.trim().split(/\s+as\s+/)[0]).filter(Boolean))
+    );
+    const dataHelpers = DATA_RUNTIME_NAMES.filter((n) => mentionsRuntimeName(rawScript, n) && !ownDataImports.has(n));
+    const dataImport = dataHelpers.length > 0 ? `import { ${dataHelpers.join(', ')} } from './data.js';\n` : '';
     return {
       ssr: '',
       client: '',
@@ -2393,7 +2400,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
       guardName: null,
       style: '',
       hasParams: false,
-      api: `${runtimeImport}${rewriteRoseImports(`${hoisted.imports}\n${hoisted.rest}`, 'ssr').trim()}`,
+      api: `${runtimeImport}${dataImport}${rewriteRoseImports(`${hoisted.imports}\n${hoisted.rest}`, 'ssr').trim()}`,
       apiMethods,
       hasPrerender,
       usesContext,
@@ -2458,7 +2465,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     );
   }
   // GetContext() in the script makes the route dynamic: the request bag is per-request.
-  const usesContext = /getContext\s*\(/.test(rawScript) || /\$store\s*\(/.test(rawScript) || /\$query\s*\(/.test(rawScript);
+  const usesContext = /getContext\s*\(/.test(rawScript) || /\$store\s*\(/.test(rawScript) || /\$query\s*\(/.test(rawScript) || /\$db\b/.test(rawScript);
   const usesStore = /\$store\s*\(/.test(rawScript);
   const hasParams = /(?:^|\n)\s*export\s+(?:(?:const|let|var)\s+|(?:async\s+)?function\s+)params\b/.test(rawScript);
   const revalidateMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+revalidate\s*=\s*(\d+)\s*;?/);
@@ -3245,7 +3252,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   const bootCode = deferBootCode(deferExpanded.count, deferExpanded.holds)
     + (awaitExpanded.blocks.length ? '\n' + awaitBootCode(awaitExpanded.blocks) : '');
   const ssr = isMiddleware
-    ? `${RUNTIME_IMPORTS}\n\n${importStmts}\n\n${ssrExports}\n${ssrGuard}\n\n${cleanScript}\n`
+    ? `${RUNTIME_IMPORTS}\n${dataRuntimeImport(cleanScript, importStmts)}\n${importStmts}\n\n${ssrExports}\n${ssrGuard}\n\n${cleanScript}\n`
     : generateSSR(cleanScript + bootCode, compiledTemplate, stateDeclsCode, ssrExports, compiledHead, props, hasNamedSlots, importStmts, isComponent, ssrGuard, actions.length > 0, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath);
   const client = generateClient(cleanScript + bootCode, compiledTemplate, stateDeclsCode, eventBindings, exportStmts, compiledHead, props, hasNamedSlots, importStmts, isComponent, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath);
 
@@ -6075,11 +6082,27 @@ function compileSlot(acc: string): string {
 
 const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
 
+/** The data layer is server-only, so it has its own entry (buildDir/data.js)
+ *  instead of riding the isomorphic runtime: that keeps $db - and node:sqlite -
+ *  out of every client bundle by construction. Imported only when the code
+ *  mentions $db/$schema. */
+const DATA_RUNTIME_NAMES = ['$db', '$schema'] as const;
+
+function mentionsRuntimeName(code: string, name: string): boolean {
+  return new RegExp(`${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(code);
+}
+
+function dataRuntimeImport(code: string, imports = ''): string {
+  const wanted = DATA_RUNTIME_NAMES.filter((name) => mentionsRuntimeName(code, name) && !mentionsRuntimeName(imports, name));
+  return wanted.length > 0 ? `import { ${wanted.join(', ')} } from './data.js';\n` : '';
+}
+
 // BUG.md BF: a page's $state named like one of these makes esbuild alias the import to the
 // same short name as the local destructuring …
-const RESERVED_RUNTIME_NAMES: ReadonlySet<string> = new Set(
-  RUNTIME_IMPORTS.replace(/^import\s*\{/, '').replace(/\}\s*from[\s\S]*$/, '').split(',').map((s) => s.trim()).filter(Boolean),
-);
+const RESERVED_RUNTIME_NAMES: ReadonlySet<string> = new Set([
+  ...RUNTIME_IMPORTS.replace(/^import\s*\{/, '').replace(/\}\s*from[\s\S]*$/, '').split(',').map((s) => s.trim()).filter(Boolean),
+  ...DATA_RUNTIME_NAMES,
+]);
 
 const API_RUNTIME_HELPERS = RUNTIME_IMPORTS
   .replace(/^import\s*\{/, '')
@@ -6182,7 +6205,7 @@ const $setState = (key, value) => setState(key, value);` : '';
   const rawValue = bindPath ? RAW_VALUE_CODE : '';
   return `
 ${RUNTIME_IMPORTS}
-
+${dataRuntimeImport(script + templateFn, imports)}
 ${imports}
 
 ${exports}
@@ -6514,6 +6537,19 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
     files.push(...kept);
   }
   const config = await loadConfig(root);
+  // The data layer's connection config is a BUILD input: the server bundle
+  // cannot read data.config.ts at runtime, so its JSON-safe half (driver and
+  // file) is inlined here. ROSETACK_DB is deliberately not baked - it is a
+  // deployment override and the runtime reads it first anyway.
+  let dataConfigGlobal = '';
+  try {
+    const dataConfig = await loadDataConfig(root);
+    if (dataConfig.source !== 'defaults' && dataConfig.source !== 'ROSETACK_DB') {
+      dataConfigGlobal = `globalThis.__rosetackDataConfig = ${JSON.stringify(runtimeDataConfig(dataConfig))};`;
+    }
+  } catch (err) {
+    console.warn(`rosetack: ${err instanceof Error ? err.message : String(err)}`);
+  }
   // The streaming shell hold: an app-level default, overridable per process at render time.
   const configShellDelay = Number(config.stream?.shellDelayMs);
   const streamShellDelayDefault = Number.isFinite(configShellDelay) && configShellDelay >= 0 ? configShellDelay : 60;
@@ -6693,6 +6729,21 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
     platform: 'browser',
     write: true,
   }, incremental);
+  // The data layer's server-only entry, beside runtime.js. Platform 'browser' on purpose:
+  // it proves the module graph stays free of static Node imports (node:sqlite is reached
+  // through process.getBuiltinModule), and it is only ever imported by server code.
+  const dataEntry = ['../data/runtime.ts', '../src/data/runtime.ts']
+    .map((rel) => fileURLToPath(new URL(rel, import.meta.url)))
+    .find((p) => fs.existsSync(p));
+  if (!dataEntry) throw new RoseError('E-INTERNAL', 'rosetack: the data runtime source (src/data/runtime.ts) was not found next to the compiler', { hint: 'the published package ships src/ beside dist-cli/ - reinstall it, or run from a checkout' });
+  const dataBuild = runEsbuild(dataEntry, {
+    entryPoints: [dataEntry],
+    bundle: true,
+    outfile: path.join(buildDir, 'data.js'),
+    format: 'esm',
+    platform: 'browser',
+    write: true,
+  }, incremental);
   const prodEntry = (() => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     for (const cand of [path.join(here, '..', 'cli', 'prod-server.ts'), path.join(here, '..', 'src', 'cli', 'prod-server.ts')]) {
@@ -6726,6 +6777,7 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
       ...maps,
     }, incremental);
   runtimeBuild.catch(() => {});
+  dataBuild.catch(() => {});
   prodBuild.catch(() => {});
   // --cjs: the same server half as CommonJS (server.cjs) plus a CJS production entry
   // (prod.cjs).
@@ -7370,6 +7422,7 @@ function sse(handler: (send: (event: string, data: unknown) => void) => Promise<
 ${appUsesNet ? `// The isomorphic runtime's $udp/$tcp reach Node's dgram/net only through these globals; injecting them at server boot is what lets __startNetwork() turn a registered spec into a bound socket.\n(globalThis as any).__rosetack_dgram = __rosetackDgram;\n(globalThis as any).__rosetack_net = __rosetackNet;` : ''}
 ${appUsesWs ? `// The isomorphic runtime's $websocket performs the RFC 6455 handshake (sha1) on a node:http upgrade socket; both reach it only through these globals.\n(globalThis as any).__rosetack_http = __rosetackHttp;\n(globalThis as any).__rosetack_crypto = __rosetackCrypto;` : ''}
 globalThis.__rosetackExtras = { v, jobs, sse, udp: $udp, tcp: $tcp, listen: $listen, websocket: $websocket, mqtt: $mqtt };
+${dataConfigGlobal}
 ${appUsesAuth ? `
 const auth = {
   hashPassword(password: string): string {
@@ -8261,6 +8314,7 @@ export { installContextStore };
 
   await fs.promises.writeFile(path.join(buildDir, 'server-entry.js'), serverEntry);
   await runtimeBuild;
+  await dataBuild;
   const bundleBuilds = runEsbuild(path.join(buildDir, 'server-entry.js'), {
     entryPoints: [path.join(buildDir, 'server-entry.js')],
     bundle: true,

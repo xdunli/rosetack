@@ -67,6 +67,21 @@ declare function loadLocale(lang: string, dict: Record<string, string>): void;
 /** A named, process-wide store. Values must be JSON-serializable. */
 declare function $store<T>(name: string, initial: T): Store<T>;
 
+/**
+ * The built-in data layer's table client (server-only - the client bundle
+ * tree-shakes it): `$db.users.find({ where: { email }, orderBy: 'id', limit: 10 })`,
+ * `$db.transaction(async (tx) => ...)`. Table methods are typed by the
+ * definitions registered with defineTable().
+ */
+declare var $db: import('../data/query.js').DbClient;
+
+/**
+ * Chainable validation: `$schema.object({ email: $schema.string().email(),
+ * age: $schema.number().int().min(1) })`. `$schema.request(request, shape)`
+ * parses a handler's body/query/params and returns the 422 response on failure.
+ */
+declare var $schema: import('../data/validate.js').SchemaApi;
+
 /** Parse the request's cookies (server) or this document's (client). */
 declare function $cookies(request?: Request): Record<string, string>;
 

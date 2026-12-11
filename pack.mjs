@@ -44,6 +44,7 @@ const entries = [
   ['src/cli/edge.ts', `${OUT}/edge.mjs`, false],
   ['src/cli/test.ts', `${OUT}/test.mjs`, false],
   ['src/runtime/index.ts', `${OUT}/runtime.mjs`, false],
+  ['src/data/index.ts', `${OUT}/data.mjs`, false],
   ['src/compiler/index.ts', `${OUT}/compiler.mjs`, false],
   ['src/export/index.ts', `${OUT}/export.mjs`, false],
   ['src/pqc/index.ts', `${OUT}/pqc.mjs`, false],

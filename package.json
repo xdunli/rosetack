@@ -34,6 +34,7 @@
     "test:roseui": "tsx tests/test-roseui.ts && tsx tests/test-roseui-consistency.ts",
     "test:roseui:runtime": "node tests/test-roseui-runtime.mjs",
     "test:pqc": "tsx tests/test-pqc.ts",
+    "test:data": "tsx tests/test-data.ts",
     "roseui": "tsx src/cli/index.ts ui",
     "build:go": "node -e \"const fs=require('fs');if(!fs.existsSync('dist')){console.error('build:go: dist/ missing - run npm run build first');process.exit(1)}\" && go build -o rosetack-server ."
   },
@@ -45,6 +46,10 @@
     "./runtime": {
       "types": "./src/types/runtime.d.ts",
       "default": "./dist-cli/runtime.mjs"
+    },
+    "./data": {
+      "types": "./src/types/data.d.ts",
+      "default": "./dist-cli/data.mjs"
     },
     "./compiler": {
       "types": "./src/types/compiler.d.ts",
@@ -73,6 +78,8 @@
     "src/types/roseui.d.ts",
     "src/types/rosetack.d.ts",
     "src/types/runtime.d.ts",
+    "src/types/data.d.ts",
+    "src/data",
     "src/types/compiler.d.ts",
     "src/types/export.d.ts",
     "src/types/pqc.d.ts",
