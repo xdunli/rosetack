@@ -3304,6 +3304,35 @@ ok('windowed long lists emit one screen of ops and keep index semantics', () => 
   assert.ok(hit > 0, 'hitTest missed the scrolled row');
   assert.equal(scene.strings[scene.style[hit]!.actionIdx] ?? '', `row${firstVisible}`);
 
+  // A HORIZONTAL List (dir 0) windows on the main axis too: before this the
+  // pre-pass compared every list against the viewport HEIGHT, so a 5000-cell
+  // strip laid out and painted all 5000 cells in one frame.
+  {
+    const cells = Array.from({ length: 5000 }, (_, i) => roseListItem(
+      { key: `c${i}`, action: `c${i}` },
+      roseText({ text: `Cell ${i}`, font: 'body' }),
+    ));
+    const strip = buildScene(roseScaffold({}, roseList(
+      { key: 'strip', dir: 'row', width: 400, height: 120, itemExtent: 50, overscan: 2 }, ...cells,
+    ) as never), theme);
+    const stripLayout = layoutScene(strip, { width: 400, height: 800, density: 1 }, measureText);
+    let laid = 0;
+    for (let i = 0; i < strip.count; i++) if (stripLayout.box[i * 4 + 2]! > 0) laid++;
+    assert.ok(laid < 40, `a horizontal strip lays out one screen of cells (${laid} of ${strip.count})`);
+    const stripDl = paintScene(strip, stripLayout, theme);
+    assert.ok(stripDl.count < 40, `a horizontal strip paints one screen (${stripDl.count} ops)`);
+    const stripList = strip.style.findIndex((x) => x && x.itemExtent === 50);
+    assert.equal(stripLayout.contentW[stripList], 5000 * 50, 'the horizontal strip still reports its full width');
+    // A strip that fits its width is untouched.
+    const shortStrip = buildScene(roseScaffold({}, roseList(
+      { key: 's2', dir: 'row', width: 400, height: 120 }, ...cells.slice(0, 4),
+    ) as never), theme);
+    const shortLayout = layoutScene(shortStrip, { width: 400, height: 800, density: 1 }, measureText);
+    let shortVisible = 0;
+    for (let i = 0; i < shortStrip.count; i++) if (shortLayout.visible[i]) shortVisible++;
+    assert.equal(shortVisible, shortStrip.count, 'a short strip keeps every cell');
+  }
+
   // Small lists (fewer rows than the viewport) keep the previous behaviour.
   const smallScene = buildScene(roseScaffold({}, roseList(
     { key: 'list', height: 800 }, ...rowsOf(10),

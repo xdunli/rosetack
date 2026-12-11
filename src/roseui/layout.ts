@@ -120,7 +120,13 @@ export function layoutScene(
       if (rows === 0) first = c;
       rows++;
     }
-    if (rows === 0 || rows * st.itemExtent <= vh) continue;
+    // The span runs along the list's own main axis: `dir === 0` lays children
+    // out left-to-right (main axis = width), `dir === 1` top-to-bottom (main =
+    // height). Before this the pre-pass compared every List against the
+    // viewport HEIGHT, so a long horizontal list (a photo strip, a carousel)
+    // was never windowed at all.
+    const mainAvail = st.dir === 0 ? vw : vh;
+    if (rows === 0 || rows * st.itemExtent <= mainAvail) continue;
     listHint[i] = 1;
     listSpan[i] = rows * st.itemExtent;
     listStride[i] = st.itemExtent;
@@ -231,7 +237,11 @@ export function layoutScene(
         rowCount++;
       }
       const fullSpan = rowCount * stride;
-      if (rowCount > 0 && fullSpan > innerH) {
+      // Same axis rule as the pre-pass: the window is measured against the
+      // List's main-axis inner size (`dir === 0` is horizontal).
+      const horizontalList = st.dir === 0;
+      const mainInner = horizontalList ? innerW : innerH;
+      if (rowCount > 0 && fullSpan > mainInner) {
         // One node's intrinsic size, identical to pass-1's measurement, run on
         // demand for the window rows only. Reverse sweep over the row's own
         // contiguous preorder span, children before parents.
@@ -275,7 +285,7 @@ export function layoutScene(
         // N starts at N * stride. Window by the viewport intersecting that
         // local space; overscan adds rows at each edge.
         const localStart = 0;
-        const localEnd = vh;
+        const localEnd = horizontalList ? vw : vh;
         const overscan = Math.max(0, st.overscan | 0);
         let first = Math.floor(localStart / stride) - overscan;
         let last = Math.floor(localEnd / stride) + overscan;
@@ -320,10 +330,12 @@ export function layoutScene(
             for (let j = toExclusive - 1; j >= c; j--) measureNode(j);
           }
 
-          const rowTop = innerY + ordinal * stride;   // viewport space (no double scroll)
-          const rowH = st.itemExtent;
-          const rowW = Math.max(0, innerW);
-          box[co] = innerX; box[co + 1] = rowTop;
+          // Vertical: rows stack top-down, each spanning the inner width.
+          // Horizontal: cells sit left-to-right, each spanning the inner height.
+          const rowTop = horizontalList ? innerY : innerY + ordinal * stride;
+          const rowH = horizontalList ? Math.max(0, innerH) : st.itemExtent;
+          const rowW = horizontalList ? st.itemExtent : Math.max(0, innerW);
+          box[co] = horizontalList ? innerX + ordinal * stride : innerX; box[co + 1] = rowTop;
           box[co + 2] = rowW; box[co + 3] = rowH;
           const insideClip = st.clip === 0 ||
             (innerX < x + w && innerX + rowW > x && rowTop < y + h && rowTop + rowH > y);
@@ -336,8 +348,8 @@ export function layoutScene(
           ordinal++;
           c = scene.nextSibling[c];
         }
-        contentW[i] = Math.max(innerW, maxRight);
-        contentH[i] = Math.max(innerH, fullSpan);
+        contentW[i] = horizontalList ? Math.max(innerW, fullSpan) : Math.max(innerW, maxRight);
+        contentH[i] = horizontalList ? Math.max(innerH, maxRight) : Math.max(innerH, fullSpan);
         return;
       }
     }
