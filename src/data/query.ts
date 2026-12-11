@@ -64,6 +64,12 @@ function checkColumns(definition: TableDefinition | undefined, table: string, na
   }
 }
 
+/** Both built-in drivers answer INSERT ... RETURNING: SQLite natively, the
+ *  memory driver in its INSERT parser. */
+function supportsReturning(driver: DataDriver): boolean {
+  return driver.kind === 'sqlite' || driver.kind === 'memory';
+}
+
 export function tableClient<T extends TableDefinition<any>>(name: string, getDriver: () => Promise<DataDriver>): TableClient<T> {
   quoteIdent(name);
   const definition = (): T | undefined => definitionOf<T>(name);
@@ -100,22 +106,66 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
     checkColumns(def, name, names);
     const params = names.map((key) => toDbValue(def?.columns[key], record[key]));
     const driver = await getDriver();
-    const result = await driver.execute(
-      `INSERT INTO ${quoteIdent(name)} (${names.map(quoteIdent).join(', ')}) VALUES (${names.map(() => '?').join(', ')})`,
-      params,
-    );
-    const pk = def?.primaryKey[0];
-    const id = pk ? record[pk] ?? result.lastInsertRowid : null;
-    if (pk && id !== null && id !== undefined) {
-      const row = await findOne({ where: { [pk]: id } as Where<T> });
+    const sql = `INSERT INTO ${quoteIdent(name)} (${names.map(quoteIdent).join(', ')}) VALUES (${names.map(() => '?').join(', ')})`;
+    // RETURNING gives the stored row back (defaults, assigned ids, every
+    // primary key column) - reading it back by key would need the key.
+    let lastInsertRowid: number | bigint | null = null;
+    if (supportsReturning(driver)) {
+      const rows = await driver.query<Record<string, unknown>>(`${sql} RETURNING *`, params);
+      if (rows[0]) return convert(rows[0]);
+    } else {
+      lastInsertRowid = (await driver.execute(sql, params)).lastInsertRowid;
+    }
+    // A driver without RETURNING (or an ignored conflict): look the row up by
+    // what the caller gave (the whole primary key), falling back to the
+    // assigned rowid for a single INTEGER PRIMARY KEY.
+    const pk = def?.primaryKey ?? [];
+    const key: Record<string, unknown> = {};
+    let complete = pk.length > 0;
+    for (const column of pk) {
+      const value = record[column];
+      if (value !== undefined && value !== null) key[column] = value;
+      else complete = false;
+    }
+    if (complete) {
+      const row = await findOne({ where: key as Where<T> });
+      if (row) return row;
+    }
+    if (pk.length === 1 && lastInsertRowid !== null) {
+      const row = await findOne({ where: { [pk[0]]: Number(lastInsertRowid) } as Where<T> });
+      if (row) return row;
+    }
+    // No primary key: the database assigned everything (rowid, defaults); match
+    // the stored row on the values the caller did give.
+    const match: Record<string, unknown> = {};
+    let any = false;
+    for (const [column, value] of Object.entries(record)) {
+      if (value === undefined) continue;
+      match[column] = value;
+      any = true;
+    }
+    if (any) {
+      const row = await findOne({ where: match as Where<T> });
       if (row) return row;
     }
     return convert(record);
   };
 
+  /**
+   * Insert one row or an array of rows. An array is one transaction: if any
+   * row fails, none of them is kept (SQLite would also leave a partial batch
+   * after a bare loop of INSERTs).
+   */
   const insert = async (values: InsertOf<T> | readonly InsertOf<T>[]): Promise<RowOf<T> | RowOf<T>[]> => {
-    if (Array.isArray(values)) return Promise.all(values.map((value) => insertOne(value)));
-    return insertOne(values as InsertOf<T>);
+    if (!Array.isArray(values)) return insertOne(values as InsertOf<T>);
+    if (values.length === 1) return [await insertOne(values[0] as InsertOf<T>)];
+    const driver = await getDriver();
+    return driver.transaction(async (tx) => {
+      const scoped = tableClient<T>(name, () => Promise.resolve(tx));
+      const rows: RowOf<T>[] = [];
+      for (const value of values as readonly InsertOf<T>[]) rows.push(await scoped.insert(value));
+      return rows;
+    });
   };
 
   const update = async (where: Where<T>, values: InsertOf<T>): Promise<number> => {

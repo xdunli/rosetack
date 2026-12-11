@@ -7,12 +7,12 @@ import { normalizeParam } from './types.js';
 
 export type ColumnKind = 'integer' | 'text' | 'real' | 'boolean' | 'timestamp' | 'json' | 'blob';
 
-export interface ColumnDefinition<T = unknown> {
+export interface ColumnDefinition<T = unknown, NotNull extends boolean = boolean> {
   readonly name: string;
   readonly kind: ColumnKind;
   readonly primaryKey: boolean;
   readonly unique: boolean;
-  readonly notNull: boolean;
+  readonly notNull: NotNull;
   readonly autoIncrement: boolean;
   readonly defaultValue?: unknown;
   readonly references?: { table: string; column: string };
@@ -39,8 +39,12 @@ const COLUMN_DEFAULTS: ColumnOptions = {
 /**
  * One column. Chain the constraints:
  * `integer().primaryKey()`, `text().unique().notNull()`, `timestamp().default(Date.now)`.
+ *
+ * `NotNull` is the type-level record of `.notNull()`/`.primaryKey()`: it lets
+ * `RowOf` say `string | null` for a plain `text()` (the runtime returns null
+ * for a missing value) and plain `string` for a NOT NULL one.
  */
-export class ColumnBuilder<T> {
+export class ColumnBuilder<T, NotNull extends boolean = false> {
   private readonly kind: ColumnKind;
   private readonly options: ColumnOptions;
 
@@ -49,42 +53,54 @@ export class ColumnBuilder<T> {
     this.options = options;
   }
 
-  private with(patch: Partial<ColumnOptions>): ColumnBuilder<T> {
-    return new ColumnBuilder<T>(this.kind, { ...this.options, ...patch });
+  private with(patch: Partial<ColumnOptions>): ColumnBuilder<T, NotNull> {
+    return new ColumnBuilder<T, NotNull>(this.kind, { ...this.options, ...patch });
   }
 
-  primaryKey(): ColumnBuilder<T> {
-    return this.with({ primaryKey: true, notNull: true });
+  primaryKey(): ColumnBuilder<T, true> {
+    return this.with({ primaryKey: true, notNull: true }) as ColumnBuilder<T, true>;
   }
 
-  unique(): ColumnBuilder<T> {
+  unique(): ColumnBuilder<T, NotNull> {
     return this.with({ unique: true });
   }
 
-  notNull(): ColumnBuilder<T> {
-    return this.with({ notNull: true });
+  notNull(): ColumnBuilder<T, true> {
+    return this.with({ notNull: true }) as ColumnBuilder<T, true>;
   }
 
-  autoIncrement(): ColumnBuilder<T> {
+  autoIncrement(): ColumnBuilder<T, NotNull> {
     return this.with({ autoIncrement: true });
   }
 
-  default(value: unknown): ColumnBuilder<T> {
+  default(value: T): ColumnBuilder<T, NotNull> {
     return this.with({ defaultValue: value });
   }
 
-  references(table: string, column = 'id'): ColumnBuilder<T> {
+  references(table: string, column = 'id'): ColumnBuilder<T, NotNull> {
     return this.with({ references: { table, column } });
   }
 
   /** Internal: defineTable stamps the property name and freezes the definition. */
-  define(name: string): ColumnDefinition<T> {
+  define(name: string): ColumnDefinition<T, NotNull> {
+    const value = this.options.defaultValue;
+    // A default must be a value SQLite can store: a function's source text or
+    // NaN would become a bogus DEFAULT clause.
+    if (typeof value === 'function') {
+      throw new Error(`defineTable: '${name}' default must be a value, not a function - pass the result, e.g. .default(Date.now())`);
+    }
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      throw new Error(`defineTable: '${name}' default must be a finite number, got ${value}`);
+    }
+    if (typeof value === 'bigint') {
+      throw new Error(`defineTable: '${name}' default must not be a BigInt - use a number or a string literal`);
+    }
     return Object.freeze({
       name,
       kind: this.kind,
       ...this.options,
       ...(this.options.defaultValue !== undefined ? { defaultValue: this.options.defaultValue } : {}),
-    }) as ColumnDefinition<T>;
+    }) as ColumnDefinition<T, NotNull>;
   }
 }
 
@@ -118,23 +134,31 @@ export function blob(): ColumnBuilder<Uint8Array> {
   return new ColumnBuilder<Uint8Array>('blob');
 }
 
-export type AnyColumn = ColumnBuilder<unknown> | ColumnDefinition<unknown>;
+export type AnyColumn = ColumnBuilder<unknown, boolean> | ColumnDefinition<unknown>;
 
 export type NormalizeColumn<C> =
-  C extends ColumnBuilder<infer T> ? ColumnDefinition<T> :
-  C extends ColumnDefinition<infer T> ? ColumnDefinition<T> :
+  C extends ColumnBuilder<infer T, infer N> ? ColumnDefinition<T, N> :
+  C extends ColumnDefinition<infer T, infer N> ? ColumnDefinition<T, N> :
   never;
 
-export interface TableDefinition<C extends Record<string, ColumnDefinition<any>> = Record<string, ColumnDefinition<any>>> {
+export interface TableDefinition<C extends Record<string, ColumnDefinition<any, any>> = Record<string, ColumnDefinition<any, any>>> {
   readonly name: string;
   readonly columns: C;
   readonly primaryKey: readonly string[];
 }
 
+/**
+ * A row as the database returns it: a nullable column is `V | null` (SQLite
+ * stores and returns NULL), a NOT NULL or primary key column is just `V`.
+ */
 export type RowOf<T extends TableDefinition<any>> = {
-  [K in keyof T['columns']]: T['columns'][K] extends ColumnDefinition<infer V> ? V : unknown;
+  [K in keyof T['columns']]: T['columns'][K] extends ColumnDefinition<infer V, infer N>
+    ? N extends true ? V : V | null
+    : unknown;
 };
 
+/** A value to insert: a NOT NULL column takes no null, a nullable one does,
+ *  and every column may be omitted (defaults, auto-assigned ids). */
 export type InsertOf<T extends TableDefinition<any>> = Partial<RowOf<T>>;
 
 export type WhereOperators<V> = {
@@ -152,7 +176,7 @@ export type WhereOperators<V> = {
   between?: readonly [V, V];
 };
 
-export type WhereValue<V> = V | WhereOperators<V>;
+export type WhereValue<V> = V | null | WhereOperators<V>;
 
 export type Where<T extends TableDefinition<any>> = {
   [K in keyof T['columns']]?: WhereValue<RowOf<T>[K]>;
@@ -216,7 +240,16 @@ export function defineTable<const Name extends string, C extends Record<string, 
   return definition;
 }
 
-/** A JS value in the database's own representation. */
+/**
+ * A JS value in the database's own representation.
+ *
+ * A `json` column stores JSON text: every value, a string included, is
+ * `JSON.stringify`-ed (the string '123' stores the JSON string "123", not the
+ * number 123). `fromDbValue` parses it back, so a roundtrip returns the value
+ * you wrote. A pre-encoded JSON document is not special-cased: pass the value,
+ * not its text. The stringified result is checked, so a BigInt, a cycle or
+ * `undefined` fails here with the column name instead of being stored as junk.
+ */
 export function toDbValue(column: ColumnDefinition | undefined, value: unknown): unknown {
   if (!column) return normalizeParam(value);
   if (value === null || value === undefined) return null;
@@ -225,13 +258,31 @@ export function toDbValue(column: ColumnDefinition | undefined, value: unknown):
       return value ? 1 : 0;
     case 'timestamp':
       return value instanceof Date ? value.getTime() : typeof value === 'number' ? value : Date.parse(String(value));
-    case 'json':
-      return typeof value === 'string' ? value : JSON.stringify(value);
+    case 'json': {
+      let text: string | undefined;
+      try {
+        text = JSON.stringify(value);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`data: '${column.name}' is a json column and ${describeJsonFailure(value)} cannot be stored as JSON (${detail})`);
+      }
+      if (text === undefined) {
+        throw new Error(`data: '${column.name}' is a json column and ${describeJsonFailure(value)} cannot be stored as JSON`);
+      }
+      return text;
+    }
     case 'blob':
       return value;
     default:
       return normalizeParam(value);
   }
+}
+
+function describeJsonFailure(value: unknown): string {
+  if (typeof value === 'bigint') return `a BigInt (${value})`;
+  if (typeof value === 'function') return 'a function';
+  if (typeof value === 'symbol') return 'a symbol';
+  return `a value of type ${typeof value}`;
 }
 
 /** A database value in the JS type the column declared. */

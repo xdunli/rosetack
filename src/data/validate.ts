@@ -20,8 +20,17 @@ function fail(errors: ValidationErrors, path: string, message: string): void {
 }
 
 /** The base every validator shares: optional/nullable/default wrappers and
- *  chainable checks. Each chain method returns a NEW validator. */
+ *  chainable checks. Each chain method returns a NEW validator.
+ *
+ *  The wrappers also change the parsed type: `.optional()` adds `undefined`,
+ *  `.nullable()` adds `null`, `.default(v)` removes `undefined` again. They are
+ *  encoded as phantom literal fields (the intersection `this & {...}`), so a
+ *  later chain method keeps them; `ValidatorOutput` reads them back. */
 export abstract class Validator<T> {
+  /** Phantom flags, type-level only: never present at runtime. */
+  declare readonly __optional?: boolean;
+  declare readonly __nullable?: boolean;
+  declare readonly __defaulted?: boolean;
   protected checks: Check[] = [];
   protected optionalFlag = false;
   protected nullableFlag = false;
@@ -41,20 +50,20 @@ export abstract class Validator<T> {
     return next;
   }
 
-  optional(): this {
-    const next = this.clone();
+  optional(): this & { readonly __optional: true } {
+    const next = this.clone() as this & { readonly __optional: true };
     next.optionalFlag = true;
     return next;
   }
 
-  nullable(): this {
-    const next = this.clone();
+  nullable(): this & { readonly __nullable: true } {
+    const next = this.clone() as this & { readonly __nullable: true };
     next.nullableFlag = true;
     return next;
   }
 
-  default(value: unknown): this {
-    const next = this.clone();
+  default(value: T): this & { readonly __defaulted: true } {
+    const next = this.clone() as this & { readonly __defaulted: true };
     next.hasDefault = true;
     next.defaultValue = value;
     return next;
@@ -78,13 +87,21 @@ export abstract class Validator<T> {
     return value;
   }
 
-  parse(input: unknown): ValidationResult<T> {
+  parse<Self extends Validator<T>>(this: Self, input: unknown): ValidationResult<ValidatorOutput<Self>> {
     const errors: ValidationErrors = {};
     const value = this.parseAt(input, '', errors);
     if (Object.keys(errors).length > 0) return { ok: false, errors };
-    return { ok: true, value: value as T, errors };
+    return { ok: true, value: value as ValidatorOutput<Self>, errors };
   }
 }
+
+/** The type `parse` returns for a validator chain: the base type with the
+ *  wrapper flags applied. A default wins over optional (parseAt fills it in). */
+export type ValidatorOutput<V> = V extends Validator<infer T>
+  ? V extends { readonly __nullable: true }
+    ? (V extends { readonly __defaulted: true } ? T : V extends { readonly __optional: true } ? T | undefined : T) | null
+    : V extends { readonly __defaulted: true } ? T : V extends { readonly __optional: true } ? T | undefined : T
+  : never;
 
 export class StringValidator extends Validator<string> {
   protected coerce(input: unknown, path: string, errors: ValidationErrors): string | undefined {
@@ -126,8 +143,14 @@ export class StringValidator extends Validator<string> {
   }
 
   regex(pattern: RegExp, message?: string): this {
+    // A global/sticky RegExp advances lastIndex on test(): clone it stateless
+    // so parsing the same input twice always gives the same answer (one
+    // validator is shared across requests).
+    const stateless = pattern.global || pattern.sticky
+      ? new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''))
+      : pattern;
     return this.add((value, path, errors) => {
-      if (typeof value === 'string' && !pattern.test(value)) fail(errors, path, message ?? `${label(path)} has an invalid format`);
+      if (typeof value === 'string' && !stateless.test(value)) fail(errors, path, message ?? `${label(path)} has an invalid format`);
       return value;
     });
   }
@@ -173,8 +196,13 @@ export class NumberValidator extends Validator<number> {
     });
   }
 
+  /** Strictly greater than zero (0.5 is positive; use `.int()` to require an
+   *  integer on top). */
   positive(): this {
-    return this.min(1);
+    return this.add((value, path, errors) => {
+      if (typeof value === 'number' && !(value > 0)) fail(errors, path, `${label(path)} must be greater than 0`);
+      return value;
+    });
   }
 }
 
@@ -188,21 +216,21 @@ export class BooleanValidator extends Validator<boolean> {
   }
 }
 
-export class ArrayValidator<T> extends Validator<T[]> {
-  private readonly items?: Validator<T>;
+export class ArrayValidator<I extends Validator<any> = Validator<unknown>> extends Validator<ValidatorOutput<I>[]> {
+  private readonly items?: I;
 
-  constructor(items?: Validator<T>) {
+  constructor(items?: I) {
     super();
     this.items = items;
   }
 
-  protected coerce(input: unknown, path: string, errors: ValidationErrors): T[] | undefined {
+  protected coerce(input: unknown, path: string, errors: ValidationErrors): ValidatorOutput<I>[] | undefined {
     if (!Array.isArray(input)) {
       fail(errors, path, `${label(path)} must be an array`);
       return undefined;
     }
-    if (!this.items) return input as T[];
-    return input.map((item, index) => this.items!.parseAt(item, `${path || 'value'}.${index}`, errors) as T);
+    if (!this.items) return input as ValidatorOutput<I>[];
+    return input.map((item, index) => this.items!.parseAt(item, `${path || 'value'}.${index}`, errors) as ValidatorOutput<I>);
   }
 
   min(length: number): this {
@@ -221,9 +249,21 @@ export class ArrayValidator<T> extends Validator<T[]> {
 }
 
 type Shape = Record<string, Validator<any>>;
-type ShapeValue<S extends Shape> = { [K in keyof S]: S[K] extends Validator<infer V> ? V : unknown };
+/** A shape entry's parsed type (optional/nullable/default applied). */
+type ShapeValue<S extends Shape> = { [K in keyof S]: ValidatorOutput<S[K]> };
+/** Keys that may be missing from the parsed object: optional, and not
+ *  rescued by a default (parseAt fills a default in). */
+type OptionalShapeKeys<S extends Shape> = {
+  [K in keyof S]: S[K] extends { readonly __optional: true }
+    ? S[K] extends { readonly __defaulted: true } ? never : K
+    : never;
+}[keyof S];
+/** The object `parse` returns: optional keys stay optional, the rest required. */
+type ShapeOutput<S extends Shape> =
+  { [K in Exclude<keyof S, OptionalShapeKeys<S>>]: ShapeValue<S>[K] } &
+  { [K in OptionalShapeKeys<S>]?: ShapeValue<S>[K] };
 
-export class ObjectValidator<S extends Shape> extends Validator<ShapeValue<S>> {
+export class ObjectValidator<S extends Shape> extends Validator<ShapeOutput<S>> {
   private readonly shape: S;
   private passthroughFlag = false;
 
@@ -239,7 +279,7 @@ export class ObjectValidator<S extends Shape> extends Validator<ShapeValue<S>> {
     return next;
   }
 
-  protected coerce(input: unknown, path: string, errors: ValidationErrors): ShapeValue<S> | undefined {
+  protected coerce(input: unknown, path: string, errors: ValidationErrors): ShapeOutput<S> | undefined {
     if (input === null || typeof input !== 'object' || Array.isArray(input)) {
       fail(errors, path, `${label(path)} must be an object`);
       return undefined;
@@ -253,7 +293,7 @@ export class ObjectValidator<S extends Shape> extends Validator<ShapeValue<S>> {
     if (this.passthroughFlag) {
       for (const key of Object.keys(source)) if (!(key in this.shape)) out[key] = source[key];
     }
-    return out as ShapeValue<S>;
+    return out as ShapeOutput<S>;
   }
 }
 
@@ -354,11 +394,11 @@ export interface SchemaApi {
   string(): StringValidator;
   number(): NumberValidator;
   boolean(): BooleanValidator;
-  array<T = unknown>(items?: Validator<T>): ArrayValidator<T>;
+  array<I extends Validator<any> = Validator<unknown>>(items?: I): ArrayValidator<I>;
   object<S extends Shape>(shape: S): ObjectValidator<S>;
   any(): AnyValidator;
   literal<T extends string | number | boolean>(value: T): LiteralValidator<T>;
-  parse<T>(validator: Validator<T>, value: unknown): ValidationResult<T>;
+  parse<V extends Validator<any>>(validator: V, value: unknown): ValidationResult<ValidatorOutput<V>>;
   /** Parse a handler's inputs; on failure the returned `response` is the 422. */
   request(request: Request, shape: RequestSchemaShape, params?: Record<string, unknown>): Promise<RequestParseResult>;
 }
@@ -367,10 +407,10 @@ export const $schema: SchemaApi = {
   string: () => new StringValidator(),
   number: () => new NumberValidator(),
   boolean: () => new BooleanValidator(),
-  array: <T = unknown>(items?: Validator<T>) => new ArrayValidator<T>(items),
+  array: <I extends Validator<any> = Validator<unknown>>(items?: I) => new ArrayValidator<I>(items),
   object: <S extends Shape>(shape: S) => new ObjectValidator<S>(shape),
   any: () => new AnyValidator(),
   literal: <T extends string | number | boolean>(value: T) => new LiteralValidator<T>(value),
-  parse: <T>(validator: Validator<T>, value: unknown) => validator.parse(value),
+  parse: <V extends Validator<any>>(validator: V, value: unknown) => validator.parse(value),
   request: parseRequest,
 };
