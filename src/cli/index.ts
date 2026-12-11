@@ -3426,6 +3426,56 @@ async function assetsCmd(): Promise<void> {
  * rebuilding: bundle mode, JS shipped (chain bytes), bake params, revalidate,
  * rate limit. Reads the manifest the last build wrote to .rosetack-build/.
  */
+/**
+ * `rosetack routes --diff <file|->`: compare the current route table with a saved
+ * `routes --json` snapshot. Prints added / removed / changed patterns and exits 1
+ * when anything differed, so a CI job can gate on a route-table change.
+ */
+function printRoutesDiff(spec: string | undefined, current: Array<Record<string, unknown>>): void {
+  if (!spec) {
+    console.error('rosetack routes --diff: needs a file (or - for stdin) holding a previous `rosetack routes --json`');
+    process.exitCode = 2;
+    return;
+  }
+  let raw = '';
+  try {
+    raw = spec === '-' ? fs.readFileSync(0, 'utf-8') : fs.readFileSync(spec, 'utf-8');
+  } catch (err) {
+    console.error(`rosetack routes --diff: cannot read ${spec} (${err instanceof Error ? err.message : String(err)})`);
+    process.exitCode = 2;
+    return;
+  }
+  let previous: Array<Record<string, unknown>>;
+  try {
+    const parsed = JSON.parse(raw) as { routes?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
+    previous = Array.isArray(parsed) ? parsed : parsed.routes ?? [];
+  } catch {
+    console.error(`rosetack routes --diff: ${spec} is not a routes --json document`);
+    process.exitCode = 2;
+    return;
+  }
+  const byPattern = (list: Array<Record<string, unknown>>): Map<string, string> => {
+    const out = new Map<string, string>();
+    for (const r of list) out.set(String(r.pattern), JSON.stringify(r));
+    return out;
+  };
+  const now = byPattern(current);
+  const before = byPattern(previous);
+  const added = [...now.keys()].filter((p) => !before.has(p)).sort();
+  const removed = [...before.keys()].filter((p) => !now.has(p)).sort();
+  const changed = [...now.keys()].filter((p) => before.has(p) && before.get(p) !== now.get(p)).sort();
+  for (const p of added) console.log(`  + ${p}`);
+  for (const p of removed) console.log(`  - ${p}`);
+  for (const p of changed) console.log(`  ~ ${p}`);
+  const total = added.length + removed.length + changed.length;
+  if (total === 0) {
+    console.log('rosetack routes --diff: the route table is unchanged');
+    return;
+  }
+  console.log(`rosetack routes --diff: ${added.length} added, ${removed.length} removed, ${changed.length} changed`);
+  process.exitCode = 1;
+}
+
 async function routesCmd(): Promise<void> {
   const file = path.join(SRC_DIR, '.rosetack-build', 'routes.json');
   let data: { bundle?: string; generatedAt?: string; routes?: Array<Record<string, unknown>> };
@@ -3434,10 +3484,6 @@ async function routesCmd(): Promise<void> {
   } catch {
     console.error(`rosetack routes: no route manifest at ${file} - run \`rosetack build\` first`);
     process.exitCode = 1;
-    return;
-  }
-  if (asJson) {
-    console.log(JSON.stringify(data, null, 2));
     return;
   }
   const routes = data.routes ?? [];
@@ -3461,6 +3507,33 @@ async function routesCmd(): Promise<void> {
   const tagsOf = (r: Record<string, unknown>): string[] => {
     try { return (serverMod?.cacheTagsFor?.(String(r.pattern)) ?? []) as string[]; } catch { return []; }
   };
+  const headersOf = (r: Record<string, unknown>): Record<string, string> => {
+    try { return (serverMod?.headersFor?.(String(r.pattern)) ?? {}) as Record<string, string>; } catch { return {}; }
+  };
+  const flagOf = (fn: string, r: Record<string, unknown>): boolean | null => {
+    if (r.api) return null;
+    try {
+      const f = serverMod?.[fn];
+      return typeof f === 'function' ? !!f.call(serverMod, String(r.pattern)) : null;
+    } catch { return null; }
+  };
+  if (asJson) {
+    // One document, one truth: the manifest facts plus what the compiled server
+    // reports for the same pattern. Fields are null when no build answered.
+    const enriched = routes.map((r) => ({
+      ...r,
+      renderMode: modeOf(r),
+      isNoJs: flagOf('isNoJs', r),
+      isBuffered: flagOf('isBuffered', r),
+      canStream: flagOf('canStream', r),
+      headers: headersOf(r),
+      cacheTags: tagsOf(r),
+    }));
+    console.log(JSON.stringify({ ...data, routes: enriched }, null, 2));
+    const diffAt = argv.indexOf('--diff');
+    if (diffAt >= 0) printRoutesDiff(argv[diffAt + 1], enriched);
+    return;
+  }
   console.log(`rosetack routes (${routes.length}${data.bundle ? `, ${data.bundle} bundle` : ''}${data.generatedAt ? `, built ${data.generatedAt}` : ''}):`);
   console.log(`  ${'MODE'.padEnd(10)} ${'PATTERN'.padEnd(24)} ${'FILE'.padEnd(34)} FLAGS`);
   for (const r of routes) {
