@@ -303,6 +303,44 @@ async function main(): Promise<void> {
   assert(runtimeBad.html.includes('Bad props'), 'bad runtime props ship the island fallback');
   assert(runtimeBad.html.includes('data-rv-island-error="1"'), 'the bad-props island is marked as an error');
 
+  // === 12. An island inside {#each} closes over the row =====================
+  const eachRoot = join(scratch, 'each');
+  write(eachRoot, 'src/pages/index.rose', `<script>
+  let rows = $data(async () => [{ k: 'a', v: 'A' }, { k: 'b', v: 'B' }]);
+  let n = $state(0);
+  function bump() { $setState('n', n() + 1); }
+</script>
+<button on:click={bump}>c</button>
+{#each rows as row (row.k)}
+  <Island server name="cell" props={{ k: row.k }}>
+    <p class="cell">{row.v} / {$island().k}</p>
+  </Island>
+{/each}
+`);
+  const eachOut = join(scratch, 'each-dist');
+  await buildProject(eachRoot, eachOut);
+  const eachServer: any = await import(pathToFileURL(esmCopy(join(eachOut, 'server.js'))).href);
+  const each = await collect(eachServer, '/');
+  assert(each.html.includes('A / a') && each.html.includes('B / b'), 'an island inside {#each} closes over its row and its props');
+  assert((each.html.match(/data-rv-island-hydrate="server"/g) ?? []).length === 2, 'one placeholder per row');
+  const eachSlots = [...each.html.matchAll(/data-rv-island-content="(\d+)"/g)].map((m) => Number(m[1]));
+  assert(eachSlots.length === 2 && eachSlots[0] !== eachSlots[1], 'each row gets a unique content slot');
+
+  // === 13. An imported component named Island is NOT the element ============
+  const componentRoot = join(scratch, 'component');
+  write(componentRoot, 'src/components/Island.rose', '<section class="mine">{title}</section>\n<script>\n  export let title = \'\';\n</script>\n');
+  write(componentRoot, 'src/pages/index.rose', `<script>
+  import Island from '../components/Island.rose';
+</script>
+<Island title="Component island" />
+`);
+  const componentOut = join(scratch, 'component-dist');
+  await buildProject(componentRoot, componentOut);
+  const componentServer: any = await import(pathToFileURL(esmCopy(join(componentOut, 'server.js'))).href);
+  const componentPage = await componentServer.renderPage('/');
+  assert(componentPage.html.includes('Component island'), 'a component named Island still renders through the component machinery');
+  assert(!componentPage.html.includes('data-rv-island-hydrate="server"'), 'a component named Island is not rewritten into a server island');
+
   cleanupTmp(scratch);
   dom.window.close();
   console.log(`\nAll server-island checks passed - ${checks} assertions`);
