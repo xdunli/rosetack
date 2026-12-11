@@ -34,11 +34,18 @@ jobs:
         run: ROSETACK_GROUP=fast node tests/test-all.mjs
 
   export:
-    name: export suite
+    name: export (${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # The export suite runs five cargo integration tests in fresh temp crates;
-    # a shared target dir (restored from cache) lets them reuse compilation.
+    # One job per target family (see tests/test-export.ts TARGET_FAMILY), so a
+    # failure in one family no longer hides the next: fail-fast stays off and
+    # each job reports its own family. The rust family is the only one that
+    # compiles crates; its cargo target dir (restored from cache) stays with
+    # that job so its kernel gates reuse compilation.
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [export-web, export-python, export-java, export-dotnet, export-native, export-rust, export-shells]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -46,6 +53,7 @@ jobs:
           node-version: 22
           cache: 'npm'
       - uses: actions/cache@v4
+        if: matrix.group == 'export-rust'
         with:
           path: ${{ runner.temp }}/cargo-target
           key: export-cargo-${{ runner.os }}-v1
@@ -56,12 +64,13 @@ jobs:
         run: npx tsx src/cli/index.ts build example
       - name: Run the export suite
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
           # The export gate compiles generated crates to run their semantics,
           # not to ship an optimized binary. opt-level 0 halves a cold crate
-          # build while preserving release's overflow behavior.
+          # build while preserving release's overflow behavior. Only the rust
+          # family actually runs cargo; the value is harmless elsewhere.
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
           CARGO_PROFILE_RELEASE_OPT_LEVEL: '0'
-        run: ROSETACK_GROUP=export node tests/test-all.mjs
+        run: ROSETACK_GROUP=${{ matrix.group }} node tests/test-all.mjs
 
   cli:
     name: cli suite

@@ -30,6 +30,16 @@ const allSuites = [
   ['client pipeline', [...TSX, 'tests/test-client.ts']],
   ['cli', ['tests/test-cli.mjs']],
   ['export', [...TSX, 'tests/test-export.ts']],
+  // The export suite split by target family (ROSETACK_EXPORT_ONLY). These run
+  // only when a group selects them; the plain `export` entry above stays the
+  // default all-in-one run so local usage is unchanged.
+  ['export-web', [...TSX, 'tests/test-export.ts', '--group', 'web']],
+  ['export-python', [...TSX, 'tests/test-export.ts', '--group', 'python']],
+  ['export-java', [...TSX, 'tests/test-export.ts', '--group', 'java']],
+  ['export-dotnet', [...TSX, 'tests/test-export.ts', '--group', 'dotnet']],
+  ['export-native', [...TSX, 'tests/test-export.ts', '--group', 'native']],
+  ['export-rust', [...TSX, 'tests/test-export.ts', '--group', 'rust']],
+  ['export-shells', [...TSX, 'tests/test-export.ts', '--group', 'shells']],
   ['edge', [...TSX, 'tests/test-edge.ts']],
   ['harness', [...TSX, 'tests/test-harness.ts']],
   ['sliced', [...TSX, 'tests/test-sliced.ts']],
@@ -58,9 +68,19 @@ const exportReady = ['src/export/rust-ts.ts', 'src/export/python-safety.ts']
 // ROSETACK_GROUP. With no group set the runner keeps its original all-in-one
 // behaviour, so local runs and the release zips remain unchanged.
 const GROUP = process.env.ROSETACK_GROUP || '';
+// The export suite's target-family splits. Each group runs exactly one family;
+// together they cover every family in tests/test-export.ts's TARGET_FAMILY.
+const EXPORT_FAMILY_SUITES = ['export-web', 'export-python', 'export-java', 'export-dotnet', 'export-native', 'export-rust', 'export-shells'];
 const GROUP_SUITES = {
   fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'query-isolation', 'pqc', 'dev-als', 'client pipeline'],
   export: ['export'],
+  'export-web': ['export-web'],
+  'export-python': ['export-python'],
+  'export-java': ['export-java'],
+  'export-dotnet': ['export-dotnet'],
+  'export-native': ['export-native'],
+  'export-rust': ['export-rust'],
+  'export-shells': ['export-shells'],
   cli: ['cli'],
   go: ['go'],
   e2e: [],
@@ -69,9 +89,29 @@ if (GROUP && !Object.prototype.hasOwnProperty.call(GROUP_SUITES, GROUP)) {
   console.error(`test-all: unknown ROSETACK_GROUP=${GROUP} (expected ${Object.keys(GROUP_SUITES).join(', ')})`);
   process.exit(2);
 }
+// Coverage checklist for the CI matrix: every export family has exactly one
+// group, and each group runs exactly that family's split of the export suite.
+// The family list is the one tests/test-export.ts enforces against the target
+// registry (TARGET_FAMILY), so a family that is renamed or added there fails
+// here instead of silently dropping out of CI.
+{
+  const EXPORT_FAMILIES = ['web', 'python', 'java', 'dotnet', 'native', 'rust', 'shells'];
+  const missing = EXPORT_FAMILIES.filter((f) => !Object.prototype.hasOwnProperty.call(GROUP_SUITES, `export-${f}`));
+  const wrong = EXPORT_FAMILIES.filter((f) => {
+    const g = `export-${f}`;
+    return GROUP_SUITES[g]?.length !== 1 || GROUP_SUITES[g][0] !== g;
+  });
+  if (missing.length || wrong.length) {
+    console.error(`test-all: export family groups are incomplete - missing: ${missing.join(', ') || 'none'}; not mapped 1:1: ${wrong.join(', ') || 'none'}`);
+    process.exit(2);
+  }
+}
 const suites = allSuites.filter(([name, args]) => {
   if (!existsSync(path.resolve(REPO, suiteEntry(args)))) return false;
   if (name === 'export' && !exportReady) return false;
+  // The family splits are opt-in through a group: a plain `node tests/test-all.mjs`
+  // keeps its single export run instead of running the family seven times.
+  if (!GROUP && EXPORT_FAMILY_SUITES.includes(name)) return false;
   if (GROUP && !GROUP_SUITES[GROUP].includes(name)) return false;
   return true;
 });
@@ -122,7 +162,10 @@ if (byName['build + client'] !== undefined) {
 // cli and the independent suites run concurrently (cli is the only builder here);
 // the pool is bounded so the runner's cores are not oversubscribed.
 const CONCURRENCY = 6;
-const poolIdx = suites.map((_, i) => i).filter((i) => suites[i][0] !== 'build + client' && suites[i][0] !== 'client pipeline' && suites[i][0] !== 'export' && suites[i][0] !== 'go');
+// The export suite - the full one or one family split - is a builder too: it
+// writes the same global dist/ as cli, so it runs alone after the pool.
+const exportSuiteName = suites.map(([name]) => name).find((name) => name === 'export' || EXPORT_FAMILY_SUITES.includes(name));
+const poolIdx = suites.map((_, i) => i).filter((i) => suites[i][0] !== 'build + client' && suites[i][0] !== 'client pipeline' && suites[i][0] !== exportSuiteName && suites[i][0] !== 'go');
 let next = 0;
 const worker = async () => {
   while (next < poolIdx.length) {
@@ -140,10 +183,10 @@ if (failed.length) {
 // export is the second builder (writes the same global dist/ as cli); it runs after the
 // pool so it never overlaps cli. Then client pipeline rebuilds the example; it runs after
 // export so no two builders overlap.
-if (byName['export'] !== undefined) {
-  const exportCode = await runOne(byName['export']);
+if (exportSuiteName !== undefined) {
+  const exportCode = await runOne(byName[exportSuiteName]);
   if (exportCode !== 0) {
-    console.error('\ntest-all: "export" failed\n');
+    console.error(`\ntest-all: "${exportSuiteName}" failed\n`);
     process.exit(1);
   }
 }
