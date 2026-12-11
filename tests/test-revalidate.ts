@@ -187,6 +187,26 @@ const indexDoc = (dist: string): { epoch: number; entries: Record<string, { tags
   cleanupTmp(app);
 }
 
+// == 1c. a corrupt index is never read as "epoch 0" =========================
+{
+  const dist = mkdtempSync(join(tmpdir(), 'rosetack-reval-corrupt-'));
+  const idx = new CacheIndex(dist);
+  idx.record('/page', ['t']);
+  const before = idx.currentEpoch();
+  const file = join(dist, '.rosetack', 'cache-index.json');
+  const good = readFileSync(file, 'utf-8');
+  // Truncate it mid-document, the shape a crashed write leaves.
+  writeFileSync(file, good.slice(0, Math.floor(good.length / 2)));
+  const after = idx.currentEpoch();
+  assert(after > before, `a corrupt index bumps the epoch instead of reporting 0 (${before} -> ${after})`);
+  assert(existsSync(file + '.corrupt'), 'the unreadable file is kept beside the fresh one for inspection');
+  // A fresh process re-indexes from scratch rather than believing the broken file.
+  const fresh = new CacheIndex(dist);
+  fresh.record('/other', ['t2']);
+  assert(fresh.has('/other'), 'a new process can write the index after the corruption');
+  cleanupTmp(dist);
+}
+
 // == 2. a real app: build, preview, endpoint, action, re-bake ===============
 const app = mkdtempSync(join(tmpdir(), 'rosetack-revalidate-'));
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');

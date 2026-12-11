@@ -194,6 +194,8 @@ export class CacheIndex {
   private epochValue = 0;
   /** Paths this process removed - a disk merge must not resurrect them. */
   private tombstones = new Set<string>();
+  /** The corruption warning is once per process, not once per read. */
+  private warnedCorrupt = false;
 
   constructor(readonly root: string) {
     this.file = path.join(root, '.rosetack', 'cache-index.json');
@@ -235,8 +237,24 @@ export class CacheIndex {
   }
 
   private syncFromDisk(): void {
-    let doc: Partial<CacheIndexDocument> | null = null;
-    try { doc = JSON.parse(fs.readFileSync(this.file, 'utf-8')) as Partial<CacheIndexDocument>; } catch { return; }
+    let raw: string;
+    try { raw = fs.readFileSync(this.file, 'utf-8'); } catch { return; /* no index yet */ }
+    let doc: Partial<CacheIndexDocument>;
+    try {
+      doc = JSON.parse(raw) as Partial<CacheIndexDocument>;
+    } catch {
+      // A corrupt index is not "no index": an in-flight render captured the old
+      // epoch and would judge itself current against a 0, writing the bytes this
+      // call cannot even name. Bump past whatever it saw and keep the broken file
+      // beside the fresh one, so the corruption is visible rather than silent.
+      this.epochValue = Math.max(this.epochValue, 1) + 1;
+      if (!this.warnedCorrupt) {
+        this.warnedCorrupt = true;
+        console.warn(`rosetack: ${this.file} is not readable JSON - moving it aside and re-indexing (a stale entry may be served once)`);
+        try { fs.renameSync(this.file, `${this.file}.corrupt`); } catch { /* read-only: the epoch bump still guards */ }
+      }
+      return;
+    }
     const diskEpoch = Number(doc.epoch) || 0;
     if (diskEpoch > this.epochValue) {
       // Another process invalidated: its entries are the truth for paths it did
