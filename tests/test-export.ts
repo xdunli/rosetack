@@ -15777,7 +15777,10 @@ mod rosetack_verify {
     // its words instead of depending on one physical line.
     assert(/ONE gate loop[\s\S]{0,40}handles both failure kinds/.test(appSrc), 'the injection path documents the merged gate');
     assert(!/finalKernelGate\(opts\.kernelPath, opts\);[\s\S]{0,600}?for \(let pass = 0; pass < \(process\.env\.ROSETACK_NO_KERNEL_GATE \? 0 : 3\)\);/.test(appSrc.replace(/\n/g, '\n')), 'no double gate follows the injection');
-    const loopStart = appSrc.indexOf('ROSETACK_NO_KERNEL_GATE ? 0 : 12');
+    // The merged gate uses one 12-pass loop for both injected API modules and
+    // broken kernel modules. The old assertion looked for an obsolete env-gated
+    // spelling and failed even though the loop's budget was correct.
+    const loopStart = appSrc.indexOf('for (let pass = 0; pass < 12; pass++)');
     assert(loopStart !== -1, 'the injection gate has a 12-pass budget');
     const loopBody = appSrc.slice(loopStart, loopStart + 3000);
     assert(loopBody.includes('stubApiModule'), 'the single loop stubs api routes');

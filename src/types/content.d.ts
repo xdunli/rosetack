@@ -28,7 +28,7 @@ export class Schema<T = unknown> {
   tsOptional(): boolean;
 }
 
-export const s: {
+export declare const s: {
   string(): Schema<string>;
   number(): Schema<number>;
   boolean(): Schema<boolean>;
