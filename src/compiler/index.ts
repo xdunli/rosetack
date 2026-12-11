@@ -32,6 +32,8 @@ export function __esbuildCacheKeys(): string[] { return [...__esbuildCache.keys(
 import { RoseError, lineOf, lineAt } from './errors.js';
 import { rewriteStateWrites, rewriteTemplateStateWrites, derivedWrite } from './state-writes.js';
 import { rmTreeParallel, sweepStaleBuildDirs } from './rm-fast.js';
+import { resolveProjectLayers, mergeLayerConfigs } from './layers.js';
+import type { LayerFile } from './layers.js';
 import { fnv1a32 } from '../hash.js';
 import { resolveBraceBlocks, resolveCommentBlocks } from '../platform-blocks.js';
 import { loadDataConfig, runtimeDataConfig } from '../data/config.js';
@@ -41,6 +43,8 @@ export { RoseError, lineOf, lineAt, errorInfo, codeFrame } from './errors.js';
 export type { RoseErrorInfo } from './errors.js';
 export { PLUGIN_CAPABILITIES } from '../cli/plugin-caps.js';
 export type { PluginCapability, PluginContext, PluginMode } from '../cli/plugin-caps.js';
+export { resolveProjectLayers } from './layers.js';
+export type { ProjectLayers, LayerFile, LayerRoot, LayerSpec } from './layers.js';
 import type { PwaInput } from '../pwa.js';
 
 const COMPONENT_RE = /<script>([\s\S]*?)<\/script>/;
@@ -336,6 +340,18 @@ export interface RouteInfo {
   isMiddleware: boolean;
  /** src/components/*.rose: a reusable component, never a route */
   isComponent?: boolean;
+  /**
+   * The layer that provides this file, project-relative ('.' is the project
+   * itself, '../shared-base' a base layer). Present only when layers are in
+   * use; routes.json and `rosetack routes` show it.
+   */
+  layer?: string;
+  /**
+   * The file's path in the MERGED tree (src/pages/... under the project root).
+   * filePath stays the real layer path for errors; layout ancestry is decided
+   * on this one, or a base layout would never wrap a project page.
+   */
+  mergedPath?: string;
 }
 
 interface Decl {
@@ -1458,21 +1474,25 @@ export interface BrotliConfig {
 }
 
 export async function loadConfig(root: string, mode: PluginMode = 'production'): Promise<rosetackConfig> {
-  const file = path.join(root, 'rosetack.config.js');
-  if (!fs.existsSync(file)) return { plugins: [], i18n: {} };
-  const mod = await import(pathToFileURL(file).href + `?t=${Date.now()}`);
-  const plugins = ((mod.default as Plugin[] | undefined) ?? []).filter((p): p is Plugin => Boolean(p));
+  // Layers: every base layer's rosetack.config.js merges under the project's
+  // own. Named exports are shallow (project wins); plugins concatenate and
+  // dedupe by name (project wins). See docs/layers.md.
+  const layers = await resolveProjectLayers(root);
+  const merged = mergeLayerConfigs(layers.configs);
+  const plugins = ((merged.plugins as Plugin[] | undefined) ?? []).filter((p): p is Plugin => Boolean(p));
+  // Capabilities are validated on the merged list: a plugin inherited from a
+  // layer must declare what it uses, exactly like a project-local one.
   for (const plugin of plugins) assertPluginCapabilities(plugin, { mode });
   return {
     plugins,
-    i18n: (mod.i18n as I18nConfig | undefined) ?? {},
-    site: typeof mod.site === 'string' ? mod.site : typeof mod.siteUrl === 'string' ? mod.siteUrl : undefined,
-    pwa: (mod.pwa as PwaInput | undefined) ?? undefined,
-    brotli: (mod.brotli as BrotliConfig | undefined) ?? undefined,
-    csp: (mod.csp as CspConfig | undefined) ?? undefined,
-    watch: (mod.watch as string[] | undefined) ?? undefined,
-    stream: (mod.stream as { shellDelayMs?: number } | undefined) ?? undefined,
-    server: (mod.server as rosetackConfig['server'] | undefined) ?? undefined,
+    i18n: (merged.i18n as I18nConfig | undefined) ?? {},
+    site: typeof merged.site === 'string' ? merged.site : typeof merged.siteUrl === 'string' ? merged.siteUrl : undefined,
+    pwa: (merged.pwa as PwaInput | undefined) ?? undefined,
+    brotli: (merged.brotli as BrotliConfig | undefined) ?? undefined,
+    csp: (merged.csp as CspConfig | undefined) ?? undefined,
+    watch: (merged.watch as string[] | undefined) ?? undefined,
+    stream: (merged.stream as { shellDelayMs?: number } | undefined) ?? undefined,
+    server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,
   };
 }
 
@@ -1513,19 +1533,23 @@ export type RoseRegistry = Map<string, { index: number; scopeKey: string; slots:
  *   (`F:/repo/src/server/core.ts`) remain valid ESM specifiers for esbuild.
  * - A missing target still fails loudly with the resolved path named.
  */
-function resolveRoseImports(script: string, fromFile: string, registry: RoseRegistry): { script: string; imports: Array<{ name: string; specifier: string; index: number }> } {
+function resolveRoseImports(script: string, fromFile: string, registry: RoseRegistry, resolveFrom = fromFile): { script: string; imports: Array<{ name: string; specifier: string; index: number }> } {
   const imports: Array<{ name: string; specifier: string; index: number }> = [];
   const resolve = (spec: string, at: number): { index: number; scopeKey: string } => {
-    const abs = path.resolve(path.dirname(fromFile), spec);
-    const hit = registry.get(abs);
+    // A layered file resolves an import against its MERGED path first, so
+    // `../components/Card.rose` in a base page picks the project's override;
+    // the real path is the fallback for explicit cross-layer imports.
+    const mergedAbs = path.resolve(path.dirname(resolveFrom), spec);
+    const realAbs = path.resolve(path.dirname(fromFile), spec);
+    const hit = registry.get(mergedAbs) ?? registry.get(realAbs);
     if (!hit) {
       throw new RoseError(
         'E-IMPORT',
-        `${path.basename(fromFile)}: cannot import '${spec}' - no .rose file at ${abs}. A component lives under src/components/ (or src/pages/) and is imported by relative path.`,
+        `${path.basename(fromFile)}: cannot import '${spec}' - no .rose file at ${mergedAbs}. A component lives under src/components/ (or src/pages/) and is imported by relative path.`,
         {
           file: fromFile,
           line: lineOf(script, at),
-          hint: `create ${abs} (a .rose component) or fix the import path - a .rose import resolves to a file, never to a package`,
+          hint: `create ${mergedAbs} (a .rose component) or fix the import path - a .rose import resolves to a file, never to a package`,
         },
       );
     }
@@ -2024,10 +2048,11 @@ function compileMemoKey(
   isApi: boolean,
   registry: RoseRegistry,
   plugins: Plugin[],
+  resolveFrom: string,
 ): string | null {
   let st: fs.Stats;
   try { st = fs.statSync(filePath); } catch { return null; }
-  const parts = [filePath, String(st.mtimeMs), String(st.size), publicFingerprint(publicDir), scopeKey, isApi ? '1' : '0', registryKey(registry), pluginFingerprint(plugins)];
+  const parts = [filePath, resolveFrom, String(st.mtimeMs), String(st.size), publicFingerprint(publicDir), scopeKey, isApi ? '1' : '0', registryKey(registry), pluginFingerprint(plugins)];
   // BUG.md BB: files a plugin injected at compile time are part of the compiled result …
   const deps = __pluginDepsFor(filePath);
   for (const dep of deps) {
@@ -2265,8 +2290,9 @@ async function compileComponentMemo(
   isApi: boolean,
   plugins: Plugin[],
   registry: RoseRegistry,
+  resolveFrom = filePath,
 ): Promise<CompileResult> {
-  const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins);
+  const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins, resolveFrom);
   if (key) {
     const hit = __compileMemo.get(key);
     if (hit) return { ...hit };
@@ -2276,7 +2302,7 @@ async function compileComponentMemo(
       return { ...disk }; // shallow copy, exactly what an in-process hit returns
     }
   }
-  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry);
+  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry, resolveFrom);
   if (key) {
     if (__compileMemo.size >= __memoCap) {
       const oldest = __compileMemo.keys().next().value;
@@ -2351,7 +2377,7 @@ function parseLimit(rawScript: string, filePath: string): { window: number; max:
   return { window: win, max: cap };
 }
 
-export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map()): Promise<CompileResult> {
+export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath): Promise<CompileResult> {
   let source = await fs.promises.readFile(filePath, 'utf-8');
   for (const p of plugins) {
     if (!p.transform) continue;
@@ -2450,7 +2476,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
 
   // A second `<script lang="ts">` block is page code, not template text: the blocks merge
   // in document order …
-  const roseResolved = resolveRoseImports(pageScript, filePath, registry);
+  const roseResolved = resolveRoseImports(pageScript, filePath, registry, resolveFrom);
   const rawScript = roseResolved.script;
   // The server-entry's node:crypto auth helpers (globalThis.__rosetackAuth) are emitted ONLY for apps that reference them - a bundle without the flag.
   const usesrosetackAuth = rawScript.includes('__rosetackAuth');
@@ -3009,8 +3035,9 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   );
 
   const comps = new Map(roseImports.map((r) => {
-    const abs = path.resolve(path.dirname(filePath), r.specifier);
-    const hit = registry.get(abs)!;
+    // Merged path first (a base page picks the project's override), real path as fallback.
+    const hit = registry.get(path.resolve(path.dirname(resolveFrom), r.specifier))
+      ?? registry.get(path.resolve(path.dirname(filePath), r.specifier))!;
     return [r.name, { index: hit.index, slots: hit.slots }] as const;
   }));
   const groupBindings: Array<{ event: string; fn: string }> = [];
@@ -6418,12 +6445,14 @@ export ${isComponent ? 'function' : 'async function'} render(closes, children, _
 /** The layout chain for a component (deepest first): every layout file in an
  *  ancestor directory. Shared by compose(), the zero-JS decision (#29) and
  *  the build report (#31). */
-const layoutsOf = (infos: RouteInfo[], idx: number): number[] =>
-  infos
+const layoutsOf = (infos: RouteInfo[], idx: number): number[] => {
+  const merged = (info: RouteInfo): string => info.mergedPath ?? info.filePath;
+  return infos
     .map((li, i) => ({ li, i }))
-    .filter(({ li }) => li.isLayout && isAncestorDir(li.filePath, infos[idx].filePath))
-    .sort((a, b) => b.li.filePath.length - a.li.filePath.length)
+    .filter(({ li }) => li.isLayout && isAncestorDir(merged(li), merged(infos[idx])))
+    .sort((a, b) => merged(b.li).length - merged(a.li).length)
     .map(({ i }) => i);
+};
 
 /**
  * 's decision as a pure function: does this route's document
@@ -6600,16 +6629,24 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
     /^(?:comp-\d+\.(?:ssr|client)|runtime|(?:server|client)-entry)\.js$/.test(f));
   await Promise.all(stale.map((f) => fs.promises.rm(path.join(outDir, f), { force: true })));
 
-  const [pageFiles, compFiles] = await Promise.all([scanRoseFiles(root), scanComponentFiles(root)]);
-  const files = [...pageFiles, ...compFiles];
-  if (pageFiles.length === 0) {
+  const layers = await resolveProjectLayers(root);
+  const pageEntries = layers.list('src/pages').filter((entry) => entry.rel.endsWith('.rose'));
+  const compEntries = layers.list('src/components').filter((entry) => entry.rel.endsWith('.rose'));
+  let entries: LayerFile[] = [...pageEntries, ...compEntries];
+  if (pageEntries.length === 0) {
     throw new RoseError(
       'E-ROUTE',
       `no .rose pages found under ${path.join(root, 'src', 'pages')} - run rosetack from a project root, or pass one: rosetack build <dir>`,
       { file: path.join(root, 'src', 'pages'), hint: 'create src/pages/index.rose in that directory (or run the command from the project root)' },
     );
   }
-  let infos = files.map((f) => ({ ...getRouteInfo(f, root) }));
+  let infos = entries.map((entry) => {
+    // Route metadata is derived from the MERGED path (src/pages/...), while
+    // filePath stays the real layer path so every error names its layer.
+    const info = { ...getRouteInfo(path.join(root, entry.rel), root), filePath: entry.abs, mergedPath: path.join(root, entry.rel) };
+    if (layers.hasLayers) info.layer = entry.label;
+    return info;
+  });
   // `--pages` prunes the build to a route subset: a desktop client ships no /admin
   // document, no admin render function, no admin JS.
   if (opts.pages?.length) {
@@ -6627,9 +6664,7 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
     }
     const keep = infos.map((i) => !isPageInfo(i) || wanted.has(i.pattern));
     infos = infos.filter((_, i) => keep[i]);
-    const kept = files.filter((_, i) => keep[i]);
-    files.length = 0;
-    files.push(...kept);
+    entries = entries.filter((_, i) => keep[i]);
   }
   const mode: PluginMode = opts.mode ?? 'production';
   let config: rosetackConfig;
@@ -6643,6 +6678,8 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
     }
     throw err;
   }
+  const files = entries.map((entry) => entry.abs);
+  const rels = entries.map((entry) => entry.rel);
   // The data layer's connection config is a BUILD input: the server bundle
   // cannot read data.config.ts at runtime, so its JSON-safe half (driver and
   // file) is inlined here. ROSETACK_DB is deliberately not baked - it is a
@@ -6661,6 +6698,11 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   const streamShellDelayDefault = Number.isFinite(configShellDelay) && configShellDelay >= 0 ? configShellDelay : 60;
   __watchList = (config.watch ?? []).map((w) => path.isAbsolute(w) ? w : path.join(root, w));
   const plugins = config.plugins;
+  // The merged public tree: a base layer's assets are visible to image
+  // inlining, the PWA manifest check and the dist copy alike.
+  const mergedPublicDir = layers.publicDir();
+  const compilePublicDir = mergedPublicDir ?? path.join(root, 'public');
+  const contentDir = layers.contentDir() ?? path.join(root, 'src', 'content');
   // The build hook: once per build, after the config loads and before compilation.
   // It runs with the same capability-scoped context every other hook gets.
   for (const p of plugins) {
@@ -6678,18 +6720,26 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
       );
     }
   }
-  const scopeKeys = files.map((f, i) => {
+  const scopeKeys = files.map((_, i) => {
     const base = infos[i].isComponent ? path.join(root, 'src') : path.join(root, 'src', 'pages');
-    return path.relative(base, f).replace(/\\/g, '/').replace(/\.rose$/, '');
+    return path.relative(base, path.join(root, rels[i])).replace(/\\/g, '/').replace(/\.rose$/, '');
   });
   const registry: RoseRegistry = new Map(
     files.map((f, i) => [f, { index: i, scopeKey: scopeKeys[i], slots: scanSlotDecls(f) }])
   );
+  // Every file is also reachable by its MERGED path: a base page importing
+  // `../components/Card.rose` resolves inside the merged tree, so it picks up
+  // the project's override rather than the copy beside the base file.
+  const mergedPaths = files.map((_, i) => path.join(root, rels[i]));
+  files.forEach((f, i) => {
+    const alias = mergedPaths[i];
+    if (!registry.has(alias)) registry.set(alias, registry.get(f)!);
+  });
   // The first esbuild call of a process pays a service spawn (~20ms warm, ~90ms cold on
   // Windows/AV) and every later call is sub-millisecond.
   const esbuildWarm = esbuild.transform('export default 0', { loader: 'js' }).catch(() => {});
   const compiled = await Promise.all(
-    files.map((f, i) => compileComponentMemo(f, path.join(root, 'public'), scopeKeys[i], infos[i].isApi, plugins, registry))
+    files.map((f, i) => compileComponentMemo(f, compilePublicDir, scopeKeys[i], infos[i].isApi, plugins, registry, mergedPaths[i]))
   );
   await esbuildWarm;
   // The convention, stated where it is decided: the table carries exactly the
@@ -6702,7 +6752,7 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
       for (const name of [...envReadsOf(compiled[i].ssr), ...envReadsOf(compiled[i].client)]) {
         if (exposed.has(name) || seen.has(name)) continue;
         seen.add(name);
-        const where = `${path.relative(root, files[i]).replace(/\\/g, '/')} reads import.meta.env.${name}`;
+        const where = `${rels[i]} reads import.meta.env.${name}`;
         warned.push(name.startsWith(PUBLIC_ENV_PREFIX)
           ? `  ${where}\n    -> it has the public prefix but is not set in this build's environment (an unset public var is undefined in the bundle; the server render does not fall back to it)`
           : `  ${where}\n    -> only ${PUBLIC_ENV_PREFIX}* is exposed to the client; rename it to ${PUBLIC_ENV_PREFIX}${name} if it is public config, or keep it server-only (it stays undefined here, in dev and in the bundle)`);
@@ -6714,12 +6764,9 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   }
   const importsOf = new Map<number, number[]>();
   files.forEach((_, i) => {
-    const list: number[] = [];
-    for (const r of compiled[i].roseImports ?? []) {
-      const abs = path.resolve(path.dirname(files[i]), r.specifier);
-      const hit = registry.get(abs);
-      if (hit) list.push(hit.index);
-    }
+    // The index the compiler resolved (merged path first) - re-resolving the
+    // specifier here would lose the layer override.
+    const list = (compiled[i].roseImports ?? []).map((r) => r.index);
     importsOf.set(i, list);
   });
   const needyDep = (i: number, seen = new Set<number>()): string | null => {
@@ -6762,11 +6809,7 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   const visit = (i: number) => {
     if (reachable.has(i)) return;
     reachable.add(i);
-    for (const r of compiled[i].roseImports ?? []) {
-      const abs = path.resolve(path.dirname(files[i]), r.specifier);
-      const hit = registry.get(abs);
-      if (hit) visit(hit.index);
-    }
+    for (const r of compiled[i].roseImports ?? []) visit(r.index);
   };
   files.forEach((_, i) => {
     if (!infos[i].isComponent) visit(i);
@@ -6782,9 +6825,8 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
 
   let locales: Record<string, Record<string, string>> = {};
   try {
-    const localeDir = path.join(root, 'src', 'locales');
-    const localeFiles = (await fs.promises.readdir(localeDir)).filter((f) => f.endsWith('.json'));
-    const loaded = await Promise.all(localeFiles.map(async (f) => [f.slice(0, -5), JSON.parse(await fs.promises.readFile(path.join(localeDir, f), 'utf-8'))] as const));
+    const localeFiles = layers.list('src/locales').filter((f) => f.rel.endsWith('.json'));
+    const loaded = await Promise.all(localeFiles.map(async (f) => [path.posix.basename(f.rel).slice(0, -5), JSON.parse(await fs.promises.readFile(f.abs, 'utf-8'))] as const));
     locales = Object.fromEntries(loaded);
   } catch {
     locales = {};
@@ -7006,7 +7048,7 @@ export const hasResponseHooks = hooks.some((p) => p.onResponse);
 
   // The bundle mode is an APP-level switch, so only the root layout may set it:
   // `compiled.find(...)` used to let the first file that exported it win …
-  const rootLayout = path.join(root, 'src', 'pages', '_layout.rose');
+  const rootLayout = layers.resolve('src/pages/_layout.rose') ?? path.join(root, 'src', 'pages', '_layout.rose');
   const misplaced = files.findIndex((f, i) => compiled[i].bundle && f !== rootLayout);
   if (misplaced >= 0) {
     throw new RoseError(
@@ -7119,7 +7161,7 @@ if (typeof window !== 'undefined') {
     .map((info, i) => ({ info, i }))
     .filter(({ info }) => info.isNotFound)
     .map(({ info, i }) => {
-      const rel = path.relative(path.join(root, 'src', 'pages'), info.filePath).replace(/\\/g, '/');
+      const rel = rels[i].startsWith('src/pages/') ? rels[i].slice('src/pages/'.length) : path.relative(path.join(root, 'src', 'pages'), info.filePath).replace(/\\/g, '/');
       const dir = path.posix.dirname(rel);
       const prefix = dir === '.' ? '/' : '/' + dir;
       const f: string[] = [];
@@ -7175,7 +7217,7 @@ if (typeof window !== 'undefined') {
 
   // App-level lifecycle on the web (uniapp's App.vue parity, the mp exports already consume
   // it): src/app.rose's onLaunch/onShow/onHide/onError and globalData are stripped of …
-  const appRosePath = path.join(root, 'src', 'app.rose');
+  const appRosePath = layers.resolve('src/app.rose') ?? path.join(root, 'src', 'app.rose');
   let appClientBlock = '';
   if (fs.existsSync(appRosePath)) {
     const appRaw = await fs.promises.readFile(appRosePath, 'utf8');
@@ -7447,7 +7489,7 @@ export function invalidateRenderCache(): void {
 // Application KV cache primitive (server-side, per-worker in-memory): a zero-dependency store for expensive computations.
 const __kvStore = new Map<string, { v: unknown; exp: number }>();
 // Content collections: src/content/<coll>/*.md scanned once at build time,
-const contentCollections = ${JSON.stringify(scanContentDir(path.join(root, 'src', 'content')))};
+const contentCollections = ${JSON.stringify(scanContentDir(contentDir))};
 export const kv = {
   get(key: string): unknown {
     const e = __kvStore.get(key);
@@ -8449,7 +8491,7 @@ export { installContextStore };
     // Content collection types from each _schema.ts (a global augmentation, so
     // pages get __rosetackContent.list('posts') typed without an import).
     const contentPath = path.join(outDirTs, "content.ts");
-    const contentTypes = contentTypeDeclarations(path.join(root, "src", "content"));
+    const contentTypes = contentTypeDeclarations(contentDir);
     try {
       if (contentTypes) {
         try {
@@ -9150,7 +9192,7 @@ const __navError = async () => (await __nav()).navError;
   // assembly path - baked document, Node server, edge - carries it. Production web
   // builds only (incremental is the dev/hot build), and `pwa.register: false` opts out.
   const pwaCfg = config.pwa ?? (
-    fs.existsSync(path.join(root, 'public', 'manifest.webmanifest')) || fs.existsSync(path.join(root, 'public', 'manifest.json'))
+    layers.resolve('public/manifest.webmanifest') || layers.resolve('public/manifest.json')
       ? true : null
   );
   const pwaRegister = !!pwaCfg && !incremental && !(typeof pwaCfg === 'object' && pwaCfg.register === false);
@@ -9332,8 +9374,8 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
   } catch { /* no client bundle: keep the unversioned import */ }
   await fs.promises.writeFile(path.join(outDir, 'mount.js'), mountEntry);
 
-  const publicDir = path.join(root, 'public');
-  if (fs.existsSync(publicDir)) {
+  const publicDir = mergedPublicDir;
+  if (publicDir && fs.existsSync(publicDir)) {
     await fs.promises.cp(publicDir, path.join(outDir, 'public'), { recursive: true });
     // Browsers ask for /favicon.ico without being told to: an app that ships one in public/
     // gets it at the root of the build too, so every server …
@@ -9357,7 +9399,7 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
           g = { why: w, files: new Map() };
           warnGroups.set(w, g);
         }
-        const file = path.relative(root, infos[ci].filePath).replace(/\\/g, '/');
+        const file = rels[ci];
         let routes = g.files.get(file);
         if (!routes) {
           routes = new Set();
@@ -9393,7 +9435,8 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
       const baked = info.paramNames.length === 0 && fs.existsSync(path.join(outDir, info.routePath === '/' ? 'index.html' : `${info.routePath.replace(/^\//, '')}/index.html`));
       return {
         pattern: info.pattern,
-        file: path.relative(root, info.filePath).replace(/\\/g, '/'),
+        file: rels[i],
+        ...(info.layer ? { layer: info.layer } : {}),
         api: info.isApi,
         mode: bundleMode,
         csr,
@@ -9417,42 +9460,16 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
   return { routes: pages.map(({ info }) => info), bundle: bundleMode, config };
 }
 
-/** Every .rose file under <root>/src/pages, recursively (layouts and api included). */
+/** Every .rose file under <root>/src/pages, recursively (layouts and api included), merged through the project's layers. */
 export async function scanRoseFiles(root: string): Promise<string[]> {
-  const pagesDir = path.join(root, 'src', 'pages');
-  if (!fs.existsSync(pagesDir)) return [];
-
-  async function scan(dir: string): Promise<string[]> {
-    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    const files: string[] = [];
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) files.push(...(await scan(full)));
-      else if (entry.name.endsWith('.rose')) files.push(full);
-    }
-    return files;
-  }
-
-  return scan(pagesDir);
+  const layers = await resolveProjectLayers(root);
+  return layers.list('src/pages').filter((entry) => entry.rel.endsWith('.rose')).map((entry) => entry.abs);
 }
 
 /** Every .rose file under <root>/src/components, recursively - not routes, but compiled into the same module index space as pages. */
 export async function scanComponentFiles(root: string): Promise<string[]> {
-  const compDir = path.join(root, 'src', 'components');
-  if (!fs.existsSync(compDir)) return [];
-
-  async function scan(dir: string): Promise<string[]> {
-    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    const files: string[] = [];
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) files.push(...(await scan(full)));
-      else if (entry.name.endsWith('.rose')) files.push(full);
-    }
-    return files;
-  }
-
-  return scan(compDir);
+  const layers = await resolveProjectLayers(root);
+  return layers.list('src/components').filter((entry) => entry.rel.endsWith('.rose')).map((entry) => entry.abs);
 }
 
 function isAncestorDir(layoutPath: string, pagePath: string): boolean {

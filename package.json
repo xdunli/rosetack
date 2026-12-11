@@ -35,6 +35,7 @@
     "test:roseui": "tsx tests/test-roseui.ts && tsx tests/test-roseui-consistency.ts",
     "test:fmt": "tsx tests/test-fmt.ts",
     "test:plugin-caps": "tsx tests/test-plugin-caps.ts",
+    "test:layers": "tsx tests/test-layers.ts",
     "test:roseui:runtime": "node tests/test-roseui-runtime.mjs",
     "test:pqc": "tsx tests/test-pqc.ts",
     "test:pwa": "tsx tests/test-pwa.ts",

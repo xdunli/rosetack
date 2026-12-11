@@ -11,7 +11,7 @@ import { pathToFileURL, fileURLToPath } from 'url';
 import { promisify } from 'util';
 import { AsyncLocalStorage } from 'async_hooks';
 import { Worker } from 'worker_threads';
-import { assertEmittedJsParseable, buildProject, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, __compileCacheStats, type RouteInfo } from '../compiler/index.js';
+import { assertEmittedJsParseable, buildProject, resolveProjectLayers, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, __compileCacheStats, type RouteInfo } from '../compiler/index.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
 import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
 import { generatePwaFiles, injectPwaHead, type PwaOptions } from '../pwa.js';
@@ -377,6 +377,9 @@ async function build(): Promise<void> {
   // client ships no /admin document and no admin JS).
   const onlyPages = (flagArg('--pages') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
   const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs'), sourcemap: argv.includes('--sourcemap'), cache: !argv.includes('--no-cache'), mode: devMode ? 'development' : 'production', onWarning: (message) => devtools?.addWarning(message) });
+  // Dev: say which layer a page came from, so a multi-brand tree is debuggable
+  // without opening routes.json.
+  if (devMode) for (const r of routes) if (r.layer && r.layer !== '.') console.log(`  layer ${r.layer}: ${r.routePath} <- ${r.filePath}`);
   // Before anything serves it: every emitted JS file must be JavaScript, not TS that
   // happens to look like it - the server bundle …
   await assertEmittedJsParseable(OUT_DIR);
@@ -440,11 +443,15 @@ async function build(): Promise<void> {
   if (!devMode) await generateSitemap(OUT_DIR, config, ssrModule, SRC_DIR);
 
   const projectName = path.basename(SRC_DIR) || 'App';
-  const pwaCfg = resolvePwaConfig(config, projectName);
+  // Layers can supply public/ and src/pages/offline.rose too: resolve the
+  // merged view once for the PWA helpers below.
+  const layers = await resolveProjectLayers(SRC_DIR);
+  const mergedPublic = layers.publicDir();
+  const pwaCfg = resolvePwaConfig(config, projectName, !!layers.resolve('public/manifest.webmanifest') || !!layers.resolve('public/manifest.json'));
   if (pwaCfg) {
     try {
       const pwaOptions: PwaOptions = pwaCfg.options ?? { name: projectName };
-      await generatePwaFiles(OUT_DIR, pwaOptions, SRC_DIR, await renderOfflineDocument(ssrModule));
+      await generatePwaFiles(OUT_DIR, pwaOptions, mergedPublic ? path.dirname(mergedPublic) : SRC_DIR, await renderOfflineDocument(ssrModule, !!layers.resolve('src/pages/offline.rose')));
       // Head tags (manifest link + theme-color); registration rides the client bundle.
       await injectPwaIntoHtml(OUT_DIR, pwaOptions);
       await writeBrotli(OUT_DIR, brotliQuality);
@@ -610,8 +617,7 @@ async function writeBrotli(dir: string, quality = 11): Promise<void> {
  * `public/manifest.json`) passes through verbatim when no `pwa` config
  * overrides it.
  */
-function resolvePwaConfig(config: { pwa?: unknown }, projectName: string): { options: PwaOptions | null } | null {
-  const publicManifest = hasPublicManifest(SRC_DIR);
+function resolvePwaConfig(config: { pwa?: unknown }, projectName: string, publicManifest: boolean): { options: PwaOptions | null } | null {
   const raw = config.pwa;
   if (!raw) {
     if (!publicManifest) return null;
@@ -624,10 +630,6 @@ function resolvePwaConfig(config: { pwa?: unknown }, projectName: string): { opt
   return { options: opts };
 }
 
-function hasPublicManifest(rootDir: string): boolean {
-  return fs.existsSync(path.join(rootDir, 'public', 'manifest.webmanifest')) || fs.existsSync(path.join(rootDir, 'public', 'manifest.json'));
-}
-
 /**
  * `src/pages/offline.rose` as a complete document, for the PWA offline page.
  *
@@ -636,8 +638,8 @@ function hasPublicManifest(rootDir: string): boolean {
  * skipped (middleware wall, per-request state) is rendered once here through
  * the server module. Null when the project has no offline page.
  */
-async function renderOfflineDocument(ssrModule: any): Promise<string | null> {
-  if (!fs.existsSync(path.join(SRC_DIR, 'src', 'pages', 'offline.rose'))) return null;
+async function renderOfflineDocument(ssrModule: any, hasOfflinePage: boolean): Promise<string | null> {
+  if (!hasOfflinePage) return null;
   try { return await fs.promises.readFile(path.join(OUT_DIR, 'offline', 'index.html'), 'utf8'); } catch { /* not baked */ }
   try {
     let html: string | null = null;
@@ -2441,6 +2443,22 @@ async function dev(): Promise<void> {
     timeout = setTimeout(() => { void startDevBuild(); }, 50);
   });
 
+  // Base layers live outside SRC_DIR: watch each one too, or an edit in
+  // ../shared-base never rebuilds the dev server.
+  try {
+    const layers = await resolveProjectLayers(SRC_DIR);
+    for (const layer of layers.roots.slice(1)) {
+      try {
+        fs.watch(layer.root, { recursive: true }, () => {
+          devPending.add(null);
+          devDirty = true;
+          clearTimeout(timeout);
+          timeout = setTimeout(() => { void startDevBuild(); }, 50);
+        });
+      } catch { /* an unwatchable layer still builds on the next project save */ }
+    }
+  } catch { /* a broken layer graph already failed the initial build */ }
+
   let config: any = {};
   try { config = await loadConfig(SRC_DIR); } catch { /* build already reported it */ }
   const serverOptions = resolveServerOptions({ https: tlsFromFlags() }, config.server ?? {});
@@ -3162,6 +3180,7 @@ async function routesCmd(): Promise<void> {
       r.baked ? 'baked' : r.params && (r.params as string[]).length ? `params:${(r.params as string[]).join(',')}` : 'dynamic',
       r.revalidate !== undefined ? `revalidate:${r.revalidate}s` : '',
       r.limit ? `limit:${(r.limit as { max: number }).max}/${(r.limit as { window: number }).window}s` : '',
+      r.layer ? `layer:${r.layer}` : '',
     ].filter(Boolean);
     console.log(`  ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}`);
   }

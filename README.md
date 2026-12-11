@@ -819,6 +819,8 @@ export default {
 
 `brotli.quality` defaults to maximum because static files are compressed once; large sites can lower it to reduce build time.
 
+One project can extend one or more base layers (`export const layers = ['../shared-base', { path: './brand', only: ['pages'] }]`): pages, components, layouts, content, `public/` and config merge by relative path with the project winning, compiled as one source tree - see [docs/layers.md](docs/layers.md).
+
 ## Compiler diagnostics
 
 <p align="center"><img src="assets/compiler-diagnostics.png" alt="Compiler test output" width="760"><br><sub>Real output from the compiler pipeline tests</sub></p>
