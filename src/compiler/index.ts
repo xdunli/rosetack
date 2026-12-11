@@ -1464,6 +1464,12 @@ export interface rosetackConfig {
    */
   stream?: { shellDelayMs?: number };
   /**
+   * Build-time type check. `'on'` (default) runs the full `rosetack check`
+   * before a production build **only when the project has a tsconfig**;
+   * `'off'` skips it. `rosetack build --no-check` wins over both.
+   */
+  typecheck?: 'on' | 'off';
+  /**
    * Per-route rendering strategies. Rules are checked in declaration order;
    * the first rule matching a pathname supplies that route's mode, headers,
    * cache policy and redirect. A page's `export const render` is applied first
@@ -1535,6 +1541,7 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
     watch: watch.length ? watch : undefined,
     viewport: typeof merged.viewport === 'string' ? merged.viewport : undefined,
     stream: (merged.stream as { shellDelayMs?: number } | undefined) ?? undefined,
+    typecheck: merged.typecheck === 'off' ? 'off' : 'on',
     routeRules: (merged.routeRules as RouteRule[] | undefined) ?? undefined,
     server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,
   };

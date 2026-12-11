@@ -11,7 +11,8 @@ import { pathToFileURL, fileURLToPath } from 'url';
 import { promisify } from 'util';
 import { AsyncLocalStorage } from 'async_hooks';
 import { Worker } from 'worker_threads';
-import { assertEmittedJsParseable, buildProject, resolveProjectLayers, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, __compileCacheStats, type RouteInfo } from '../compiler/index.js';
+import { assertEmittedJsParseable, buildProject, resolveProjectLayers, scanRoseFiles, scanComponentFiles, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, __compileCacheStats, type RouteInfo } from '../compiler/index.js';
+import { runCheck, printCheckIssues, checkErrors, projectTsconfig } from './check.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
 import { CacheIndex, installRevalidateHost, isrFileFor } from './cache-index.js';
 import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
@@ -412,6 +413,7 @@ async function build(planned?: RuntimePlan): Promise<void> {
   // `--pages /a,/blog/:id` prunes the tree to a route subset (a desktop
   // client ships no /admin document and no admin JS).
   const onlyPages = (flagArg('--pages') ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+  await typecheckBeforeBuild();
   const { routes, bundle, config } = await buildProject(SRC_DIR, OUT_DIR, { minify, incremental: devMode, pages: onlyPages.length ? onlyPages : undefined, cjs: argv.includes('--cjs'), sourcemap: argv.includes('--sourcemap'), cache: !argv.includes('--no-cache'), mode: devMode ? 'development' : 'production', onWarning: (message) => devtools?.addWarning(message) });
   // Dev: say which layer a page came from, so a multi-brand tree is debuggable
   // without opening routes.json.
@@ -3213,159 +3215,81 @@ runs before every request, \`src/pages/api/*.rose\` answers JSON.
 }
 
 /**
- * PROJECT's own TypeScript.
+ * PROJECT's own TypeScript and templates.
  *
  * esbuild strips types without checking them, so a wrong argument type or a
  * typo in an interface is invisible at build time: the build succeeds and the
- * bug ships. This closes that hole - it extracts the exact block the compiler
- * embeds (scriptOf, one regex, one truth), pads it so line and column numbers
- * still point at the .rose file, and runs the project's TypeScript over all
- * of them in one program, with rosetack's own globals in scope.
+ * bug ships. src/cli/check.ts owns the work: it extracts the script blocks at
+ * their true source positions, runs the project's TypeScript over them (the
+ * project's tsconfig when there is one, a conservative strict program when
+ * there is not), checks generated declarations under src/.rosetack, and walks
+ * templates for identifiers nothing declares. Everything comes back as one
+ * RoseError shape, so a diagnostic has the same file/line/column/code/frame
+ * whether it came from tsc or from the template pass.
  *
- * No TypeScript in the project is a hard error: a check that cannot run must
- * never pass silently. trade-off: no temp files, no tsconfig parsing - an
- * in-memory compiler host and fixed strict options, documented.
+ * No TypeScript in the project is a hard error for `check`: a check that
+ * cannot run must never pass silently. The build hook (below) skips instead.
  */
-async function check(): Promise<void> {
-  const files = [...(await scanRoseFiles(SRC_DIR)), ...(await scanComponentFiles(SRC_DIR))];
-  if (files.length === 0) {
-    console.error(`rosetack: no .rose pages found under ${path.join(SRC_DIR, 'src', 'pages')} - run rosetack check from a project root, or pass one: rosetack check <dir>`);
-    process.exit(1);
-  }
-
-  let tsMod: typeof ts | null = null;
-  // Resolve from the project root only. `rosetack check` must fail loudly when the checked
-  // project has no local TypeScript …
-  for (const root of [pathToFileURL(path.join(SRC_DIR, 'package.json')).href]) {
-    try {
-      const req = createRequire(root);
-      const mod = await import(pathToFileURL(req.resolve('typescript')).href) as typeof ts & { default?: typeof ts };
-      const api = (mod && mod.ScriptTarget ? mod : mod.default) as typeof ts | undefined;
-      if (api && api.ScriptTarget) { tsMod = api; break; }
-    } catch { /* try the next root */ }
-  }
-  if (!tsMod) {
-    console.error(`rosetack: type checking needs typescript in this project - npm i -D typescript`);
-    process.exit(1);
-  }
-
-  const nextTo = (rel: string[]) => rel.map((r) => fileURLToPath(new URL(r, import.meta.url))).find((p) => fs.existsSync(p));
-  const typesFile = nextTo(['./types/rosetack.d.ts', '../types/rosetack.d.ts', '../src/types/rosetack.d.ts']);
-  if (!typesFile) {
-    console.error('rosetack: the type definitions (src/types/rosetack.d.ts) were not found next to the compiler');
-    process.exit(1);
-  }
-  const runtimeSource = nextTo(['../runtime/index.ts', '../src/runtime/index.ts']);
-
-  const norm = (f: string) => path.resolve(f).replace(/\\/g, '/');
-  const virtual = new Map<string, string>();
-  let checked = 0;
-  for (const file of files) {
-    const source = await fs.promises.readFile(file, 'utf-8');
-    const m = /<script>/.exec(source);
-    const script = scriptOf(source);
-    if (!script) continue;
-    const tagLine = source.slice(0, m!.index + '<script>'.length).split('\n').length;
-    let wired = script;
-    // Import-path parity with the build (CarModster 2026-10-26): esbuild bundles every
-    // .rose into a FLAT build dir (.rosetack-build/<hash>/comp-N.ssr.js) …
-    const flatDir = path.join(SRC_DIR, '.rosetack-build', 'check-flat');
-    wired = wired.replace(/(from\s*['"])(\.{1,2}(?:\/[^'"]*)+)(['"])/g, (mm, pre: string, spec: string, post: string) => {
-      const abs = path.resolve(flatDir, spec);
-      const cand = [abs, `${abs}.ts`, `${abs}.js`, `${abs}.mjs`, path.join(abs, 'index.ts'), path.join(abs, 'index.js')]
-        .find((p) => fs.existsSync(p));
-      // The framework owns './runtime.js': the compiler writes that module into every build
-      // dir, so a script may import the runtime helpers from it.
-      if (!cand && runtimeSource && /(?:^|\/)runtime\.js$/.test(spec)) {
-        return pre + norm(runtimeSource) + post;
-      }
-      if (!cand) return mm; // unknown target: leave it, TS reports the honest error
-      return pre + cand.replace(/\\/g, '/') + post;
-    });
-    // Every .rose compiles to its own module, so a script with no import or export must
-    // still check as one: without the marker it lands in the program's shared global scope …
-    virtual.set(norm(file), '\n'.repeat(tagLine - 1) + wired + '\nexport {};');
-    checked++;
-  }
-  if (checked === 0) {
-    console.log('rosetack: no .rose scripts to check');
+async function checkCmd(): Promise<void> {
+  const result = await runCheck(SRC_DIR, { full: !argv.includes('--no-check') });
+  const errors = checkErrors(result);
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify({
+      ok: errors.length === 0,
+      checked: result.scripts,
+      templates: result.templates,
+      tsconfig: result.tsconfig ?? null,
+      typescript: !result.tsSkipped,
+      errors: errors.map((err) => err.info()),
+    })}\n`);
+    if (errors.length > 0) process.exitCode = 1;
     return;
   }
-
-  const propType = (def: string | null): string => {
-    if (!def) return 'unknown';
-    if (/^['"`]/.test(def)) return 'string';
-    if (/^-?\d+(\.\d+)?$/.test(def)) return 'number';
-    if (/^(true|false)$/.test(def)) return 'boolean';
-    return 'unknown';
-  };
-  const ROSE_IMPORT_RE = /['"](\.[^'"]+\.rose)['"]/g;
-  const declared = new Set<string>();
-  for (const file of [...virtual.keys()]) {
-    const script = scriptOf(await fs.promises.readFile(file, 'utf-8').catch(() => ''));
-    if (!script) continue;
-    for (const spec of script.matchAll(ROSE_IMPORT_RE)) {
-      const target = norm(path.resolve(path.dirname(file), spec[1]));
-      if (target === file || declared.has(target)) continue;
-      const targetSource = await fs.promises.readFile(target, 'utf-8').catch(() => null);
-      if (targetSource === null) continue;
-      
-      const props = extractExports(scriptOf(targetSource) ?? '').props;
-      virtual.set(`${target}.d.ts`, [
-        `declare function render(closes: unknown[], children: string, __props: { ${props.map((p) => `${p.name}?: ${propType(p.def)}`).join('; ')} }, __slots?: Record<string, unknown>): string;`,
-        'export default render;',
-        '',
-      ].join('\n'));
-      declared.add(target);
+  printCheckIssues(result.issues, SRC_DIR);
+  if (errors.length > 0) {
+    // Keep the historical summary text: tests and log scrapers look for
+    // "N type error(s) in M script(s)" and the word "no errors".
+    const typeErrors = result.issues.filter((i) => /^E-TS\d+$/.test(i.code)).length;
+    const templateErrors = result.issues.filter((i) => i.code === 'E-TMPL').length;
+    if (typeErrors > 0) {
+      console.error(`rosetack: ${typeErrors} type error${typeErrors === 1 ? '' : 's'} in ${result.scripts} script${result.scripts === 1 ? '' : 's'}`);
     }
-  }
-
-  const options: ts.CompilerOptions = {
-    noEmit: true,
-    strict: true,
-    target: tsMod.ScriptTarget.ES2022,
-    module: tsMod.ModuleKind.ESNext,
-    moduleResolution: tsMod.ModuleResolutionKind.Bundler,
-    lib: ['lib.es2022.d.ts', 'lib.dom.d.ts', 'lib.dom.iterable.d.ts'],
-    // The virtual files are named after the .rose files (so a diagnostic points at the real path); without this TypeScript refuses them.
-    allowNonTsExtensions: true,
-    
-    allowImportingTsExtensions: true,
-    skipLibCheck: true,
-  };
-  const host = tsMod.createCompilerHost(options);
-  // @types discovery starts at the project root, not the process cwd - the
-  host.getCurrentDirectory = () => path.resolve(SRC_DIR);
-  const realRead = host.readFile.bind(host);
-  const realGet = host.getSourceFile.bind(host);
-  host.readFile = (f) => virtual.get(norm(f)) ?? realRead(f);
-  host.fileExists = (f) => virtual.has(norm(f)) || tsMod.sys.fileExists(f);
-  host.getSourceFile = (f, version, onError, shouldCreate) => {
-    const src = virtual.get(norm(f));
-    return src ? tsMod.createSourceFile(f, src, version, true) : realGet(f, version, onError, shouldCreate);
-  };
-
-  // rosetack's ambient globals as a program root: a global .d.ts contributes its declarations to every file in the program.
-  const program = tsMod.createProgram([...virtual.keys(), typesFile], options, host);
-  // Only the project's own scripts: an error inside @types/node or inside rosetack's runtime source is not the user's bug (skipLibCheck already //).
-  const diagnostics = tsMod.getPreEmitDiagnostics(program)
-    .filter((d) => d.file && virtual.has(norm(d.file.fileName)));
-  if (diagnostics.length === 0) {
-    console.log(`rosetack: ${checked} script${checked === 1 ? '' : 's'} type-checked, no errors`);
+    const others = errors.length - typeErrors;
+    if (others > 0) {
+      const parts: string[] = [];
+      if (templateErrors > 0) parts.push(`${templateErrors} template error${templateErrors === 1 ? '' : 's'}`);
+      if (others - templateErrors > 0) parts.push(`${others - templateErrors} other error${others - templateErrors === 1 ? '' : 's'}`);
+      console.error(`rosetack: ${parts.join(', ')}`);
+    }
+    process.exitCode = 1;
     return;
   }
-  for (const d of diagnostics) {
-    const at = d.file ? tsMod.getLineAndCharacterOfPosition(d.file, d.start ?? 0) : null;
-    const where = d.file && at
-      ? `${path.relative(SRC_DIR, d.file.fileName)}(${at.line + 1},${at.character + 1})`
-      : 'rosetack';
-    const text = tsMod.flattenDiagnosticMessageText(d.messageText, '\n');
-    const kind = d.category === 1 ? 'error' : 'warning';
-    console.error(`${where}: ${kind} TS${d.code}: ${text}`);
-  }
-  const errors = diagnostics.filter((d) => d.category === 1).length;
-  console.error(`rosetack: ${errors} type error${errors === 1 ? '' : 's'} in ${checked} script${checked === 1 ? '' : 's'}`);
-  process.exit(1);
+  const configNote = result.tsconfig
+    ? ` against ${path.relative(SRC_DIR, result.tsconfig) || result.tsconfig}`
+    : ' against the built-in strict config';
+  console.log(`rosetack: ${result.scripts} script${result.scripts === 1 ? '' : 's'} type-checked${configNote}, ${result.templates} template${result.templates === 1 ? '' : 's'} checked, no errors`);
+}
+
+/**
+ * The build hook: a project that opted into TypeScript (it has a tsconfig)
+ * gets the same check before its bundle is written. Off by `typecheck: 'off'`
+ * in rosetack.config.js or `--no-check`; never runs in dev (a rebuild must not
+ * pay for a full program), and a project without a tsconfig is untouched.
+ */
+async function typecheckBeforeBuild(): Promise<void> {
+  if (devMode || argv.includes('--no-check') || !projectTsconfig(SRC_DIR)) return;
+  let config = {} as { typecheck?: 'on' | 'off' };
+  try { config = await loadConfig(SRC_DIR, 'production'); } catch { /* buildProject reports a broken config */ }
+  if (config.typecheck === 'off') return;
+  const result = await runCheck(SRC_DIR, { full: true, requireTypeScript: false });
+  const errors = checkErrors(result);
+  if (errors.length === 0) return;
+  printCheckIssues(result.issues, SRC_DIR);
+  throw new RoseError(
+    'E-TYPECHECK',
+    `${errors.length} type/template error${errors.length === 1 ? '' : 's'} - the build stopped before writing dist`,
+    { hint: "fix the errors above, or pass --no-check (or typecheck: 'off' in rosetack.config.js) to build without the check" },
+  );
 }
 
 /** `rosetack export <target|all> [dir] [--api <base>] [--out <dir>]`: compile the same
@@ -4133,7 +4057,7 @@ else if (cmd === 'build') void build().catch(reportFailure);
 else if (cmd === 'preview') void preview().catch(reportFailure);
 else if (cmd === 'serve') void serve().catch(reportFailure);
 else if (cmd === 'new') void scaffold().catch(reportFailure);
-else if (cmd === 'check') void check().catch(reportFailure);
+else if (cmd === 'check') void checkCmd().catch(reportFailure);
 else if (cmd === 'fmt') void import('./fmt.js').then((m) => m.fmtCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'doc') void import('./doc.js').then((m) => m.docCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'export') void exportCmd().catch(reportFailure);

@@ -35,6 +35,7 @@
     "test:query-isolation": "tsx tests/test-query-isolation.ts",
     "test:roseui": "tsx tests/test-roseui.ts && tsx tests/test-roseui-consistency.ts",
     "test:fmt": "tsx tests/test-fmt.ts",
+    "test:check": "tsx tests/test-check.ts",
     "test:doc": "tsx tests/test-doc.ts",
     "test:coalesce": "tsx tests/test-coalesce.ts",
     "test:plugin-caps": "tsx tests/test-plugin-caps.ts",

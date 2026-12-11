@@ -65,5 +65,8 @@ export declare function extractExports(script: string): { clean: string; exports
 export declare class RoseError extends Error {
   code: string;
   hint?: string;
-  constructor(code: string, message: string, detail?: { hint?: string; file?: string });
+  file?: string;
+  line?: number;
+  column?: number;
+  constructor(code: string, message: string, detail?: { hint?: string; file?: string; line?: number; column?: number });
 }

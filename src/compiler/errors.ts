@@ -4,6 +4,7 @@ export interface RoseErrorInfo {
   code: string;
   file?: string;
   line?: number;
+  column?: number;
   message: string;
   hint?: string;
 }
@@ -12,23 +13,26 @@ export class RoseError extends Error {
   readonly code: string;
   readonly file?: string;
   readonly line?: number;
+  readonly column?: number;
   readonly hint?: string;
 
-  constructor(code: string, message: string, opts: { file?: string; line?: number; hint?: string } = {}) {
+  constructor(code: string, message: string, opts: { file?: string; line?: number; column?: number; hint?: string } = {}) {
     super(message);
     this.name = 'RoseError';
     this.code = code;
     this.file = opts.file;
     this.line = opts.line;
+    this.column = opts.column;
     this.hint = opts.hint;
   }
 
   info(): RoseErrorInfo {
-    // code -> file -> line -> message -> hint: the order the prompt doc
-    // documents, so a reader parsing the envelope finds the location first
+    // code -> file -> line -> column -> message -> hint: the order the prompt
+    // doc documents, so a reader parsing the envelope finds the location first
     const info = { code: this.code } as RoseErrorInfo;
     if (this.file !== undefined) info.file = this.file;
     if (this.line !== undefined) info.line = this.line;
+    if (this.column !== undefined) info.column = this.column;
     info.message = this.message;
     if (this.hint !== undefined) info.hint = this.hint;
     return info;
