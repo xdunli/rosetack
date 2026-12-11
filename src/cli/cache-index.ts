@@ -27,6 +27,62 @@ interface CacheIndexDocument {
 }
 
 const INDEX_VERSION = 1;
+/**
+ * The index is one JSON document shared by every process of a deployment, so a
+ * read-modify-write must be serialized. A sibling lock file does that across
+ * processes (the servers and the build may run side by side); the retry loop
+ * rides out a short critical section, and a lock older than LOCK_STALE_MS is
+ * assumed dead and removed.
+ */
+const LOCK_TIMEOUT_MS = 10_000;
+const LOCK_STALE_MS = 30_000;
+
+function sleepSync(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* no Atomics: a short spin is still fine */ }
+  }
+}
+
+/** Run `fn` while holding <index>.lock. A lock older than LOCK_STALE_MS is a
+ *  dead holder's leftover and is removed; a live one is waited out briefly. */
+function withIndexLock<T>(indexFile: string, fn: () => T): T {
+  const lockFile = `${indexFile}.lock`;
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+  for (;;) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx');
+      fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      fs.closeSync(fd);
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        const age = Date.now() - fs.statSync(lockFile).mtimeMs;
+        if (age > LOCK_STALE_MS) { fs.rmSync(lockFile, { force: true }); continue; }
+      } catch { continue; /* removed between open and stat: retry */ }
+      if (Date.now() > deadline) {
+        // A holder that never releases must not wedge every later write: break it.
+        try { fs.rmSync(lockFile, { force: true }); } catch { /* raced */ }
+        continue;
+      }
+      sleepSync(5);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { fs.rmSync(lockFile, { force: true }); } catch { /* already gone */ }
+  }
+}
+
+/** Directories under dist that hold exported assets/build state, never prerendered routes. */
+const NON_DOCUMENT_DIRS = new Set([
+  '.rosetack', '.git', 'node_modules', 'public', 'locales', 'chunks', 'assets', 'icons', 'vendor',
+]);
 
 /** One canonical pathname: decoded, no query/hash, no trailing slash (except '/'). */
 export function normalizeCachePath(input: string): string {
@@ -69,6 +125,27 @@ export function isrFileCandidates(dir: string, pathname: string): string[] {
     for (const ext of ['.html', '.html.br', '.html.gz', '.json', '.json.br']) add(base + ext);
   }
   return [...out];
+}
+
+/** Every pathname under `dir` that has a baked document on disk. */
+export function bakedDocumentPaths(dir: string): string[] {
+  const root = path.resolve(dir);
+  const out: string[] = [];
+  const walk = (current: string, rel: string[]): void => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (NON_DOCUMENT_DIRS.has(entry.name)) continue;
+        walk(path.join(current, entry.name), [...rel, entry.name]);
+        continue;
+      }
+      if (entry.name !== 'index.html') continue;
+      out.push(rel.length ? '/' + rel.join('/') : '/');
+    }
+  };
+  walk(root, []);
+  return out;
 }
 
 /** The pathname with no query/hash and no trailing slash, still percent-encoded. */
@@ -162,10 +239,10 @@ export class CacheIndex {
     try { doc = JSON.parse(fs.readFileSync(this.file, 'utf-8')) as Partial<CacheIndexDocument>; } catch { return; }
     const diskEpoch = Number(doc.epoch) || 0;
     if (diskEpoch > this.epochValue) {
-      // Another process invalidated: its index is the truth, and everything this
-      // process held predates the invalidation.
+      // Another process invalidated: its entries are the truth for paths it did
+      // not touch. This process's own removals stay tombstoned - clearing them
+      // would let the bytes it just dropped be indexed again.
       this.entries.clear();
-      this.tombstones.clear();
       this.epochValue = diskEpoch;
     } else {
       this.epochValue = Math.max(this.epochValue, diskEpoch);
@@ -197,9 +274,13 @@ export class CacheIndex {
     } catch { /* a read-only dist: invalidation still works in memory */ }
   }
 
+  /** Read-merge-write under the index lock: two processes recording different
+   *  paths used to overwrite each other and lose an entry for good. */
   private persist(): void {
-    this.syncFromDisk();
-    this.writeDoc();
+    withIndexLock(this.file, () => {
+      this.syncFromDisk();
+      this.writeDoc();
+    });
   }
 
   tagsFor(pathname: string): string[] {
@@ -233,7 +314,12 @@ export class CacheIndex {
 
   /** Bump the epoch, drop entries for the paths and persist. */
   invalidate(pathnames: string[]): number {
-    this.epochValue++;
+    // Read the shared epoch first: another process may have bumped it past this
+    // one, and an invalidation must always publish a strictly greater value -
+    // otherwise an in-flight render holding the disk epoch passes the write-back
+    // check and restores the bytes this call removed.
+    const disk = this.readDiskEpoch();
+    this.epochValue = Math.max(this.epochValue, disk) + 1;
     for (const p of pathnames) {
       const key = normalizeCachePath(p);
       this.entries.delete(key);
@@ -241,6 +327,14 @@ export class CacheIndex {
     }
     this.persist();
     return pathnames.length;
+  }
+
+  /** The epoch on disk right now (0 when absent) - no merging, no clearing. */
+  private readDiskEpoch(): number {
+    try {
+      const doc = JSON.parse(fs.readFileSync(this.file, 'utf-8')) as Partial<CacheIndexDocument>;
+      return Number(doc.epoch) || 0;
+    } catch { return 0; }
   }
 
   /** Tags match exactly, or - with prefix - a tag that starts with the given text. */
@@ -358,9 +452,13 @@ export function installRevalidateHost(options: RevalidateHostOptions): Revalidat
     all(): number {
       index.reload();
       const paths = index.allPaths();
-      index.invalidate(paths);
+      // "Everything" must include baked documents no render indexed (an ISR page
+      // without tags never enters the index), so the document tree is swept too.
+      const onDisk = bakedDocumentPaths(dir);
+      const every = [...new Set([...paths, ...onDisk])];
+      index.invalidate(every);
       let dropped = 0;
-      for (const p of paths) dropped += deleteIsrFiles(dir, p);
+      for (const p of every) dropped += deleteIsrFiles(dir, p);
       try { dropped += invalidateHot?.(null) || 0; } catch { /* best effort */ }
       try { invalidateRender?.(); } catch { /* best effort */ }
       return dropped;

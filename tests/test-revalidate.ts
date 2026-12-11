@@ -125,6 +125,54 @@ const indexDoc = (dist: string): { epoch: number; entries: Record<string, { tags
   cleanupTmp(dist);
 }
 
+// == 1b. concurrent writers, epoch regressions and whole-tree all() ========
+{
+  const dist = mkdtempSync(join(tmpdir(), 'rosetack-reval-race-'));
+  const make = (): CacheIndex => new CacheIndex(dist);
+
+  // Two processes recording different paths: a lost read-modify-write used to
+  // erase the other's entry for good.
+  const a = make();
+  const b = make();
+  a.record('/one', ['t1']);
+  b.record('/two', ['t2']);
+  const disk = indexDoc(dist);
+  assert(!!disk.entries['/one'] && !!disk.entries['/two'], 'concurrent record() calls keep both paths');
+
+  // An invalidation must publish an epoch strictly above the disk's, even when
+  // this process's local value lags behind another process's bumps.
+  const c = make();
+  c.reload();
+  c.invalidate(['/two']);
+  const bumped = indexDoc(dist).epoch;
+  assert(bumped > disk.epoch, `an invalidation bumps past the disk epoch (${bumped} > ${disk.epoch})`);
+  const stale = make();
+  stale.reload();
+  const held = stale.currentEpoch();
+  // Two more invalidations elsewhere, then this process invalidates from its lagging copy.
+  make().invalidate(['/one']);
+  make().invalidate(['/x']);
+  stale.invalidate(['/y']);
+  const after = indexDoc(dist).epoch;
+  assert(after > held && after > bumped, `a lagging invalidation still publishes a greater epoch (${after})`);
+  assert(stale.currentEpoch() === after, 'the local epoch follows the published one');
+
+  // all() must reach baked documents no render ever indexed.
+  const app = mkdtempSync(join(tmpdir(), 'rosetack-reval-all-'));
+  const bake = (rel: string): void => {
+    const file = join(app, 'dist', rel, 'index.html');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '<html>stale</html>');
+  };
+  bake('plain');
+  bake('nested/page');
+  const host = installRevalidateHost({ dir: join(app, 'dist'), index: new CacheIndex(app) });
+  const outcome = host.run({ all: true });
+  assert(outcome.dropped >= 2 && !existsSync(join(app, 'dist', 'plain', 'index.html')),
+    `all() deletes baked documents that carry no tags (${outcome.dropped} dropped)`);
+  cleanupTmp(app);
+}
+
 // == 2. a real app: build, preview, endpoint, action, re-bake ===============
 const app = mkdtempSync(join(tmpdir(), 'rosetack-revalidate-'));
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..');
