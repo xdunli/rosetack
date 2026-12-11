@@ -1851,6 +1851,87 @@ const actionRoute = routeManifest.routes.find((r) => r.pattern === '/limited-act
 assert(actionRoute && actionRoute.limit && actionRoute.limit.max === 1, 'routes reports a page action limit');
 assert(routeManifest.routes.some((r) => r.pattern === '/' && r.csr === true), 'routes lists the home page as csr');
 assert(routeManifest.routes.some((r) => r.api === true), 'routes marks api handlers');
+
+// `routes --json` is the CI contract: every route carries the render facts the
+// compiler decided (renderMode, streaming, buffering, bake, tags, headers), and
+// `--diff` pins them against a saved snapshot.
+const routesCmdDir = path.join(tmp, 'routes-cmd');
+fs.mkdirSync(path.join(routesCmdDir, 'src', 'pages', 'api'), { recursive: true });
+fs.mkdirSync(path.join(routesCmdDir, 'src', 'pages', 'blog'), { recursive: true });
+fs.writeFileSync(path.join(routesCmdDir, 'rosetack.config.js'), `export default [];\nexport const routeRules = [
+  { pattern: '/docs', render: 'stream', headers: { 'x-section': 'docs' } },
+  { pattern: '/blog/:slug', render: 'isr', cache: { maxAge: 60, tags: ['blog'] } },
+];
+`);
+fs.writeFileSync(path.join(routesCmdDir, 'src', 'pages', 'index.rose'), `<script>
+  let n = $state(0);
+</script>
+<h1>home {n()}</h1>`);
+fs.writeFileSync(path.join(routesCmdDir, 'src', 'pages', 'zero.rose'), '<h1>no runtime here</h1>');
+fs.writeFileSync(path.join(routesCmdDir, 'src', 'pages', 'docs.rose'), '<h1>docs</h1>');
+fs.writeFileSync(path.join(routesCmdDir, 'src', 'pages', 'blog', '[slug].rose'), `<script>
+  export const tags = ['posts', 'post:' + id];
+</script>
+<h1>post</h1>`);
+fs.writeFileSync(path.join(routesCmdDir, 'src', 'pages', 'api', 'ping.rose'), `<script>
+  export async function GET() { return Response.json({ ok: true }); }
+</script>
+`);
+const routesCmdBuilt = await run(['build'], routesCmdDir);
+assert(routesCmdBuilt.code === 0, `the routes-cmd fixture builds (stderr: ${routesCmdBuilt.err.slice(0, 200)})`);
+const routesCmdJson = await run(['routes', '--json'], routesCmdDir);
+assert(routesCmdJson.code === 0, `routes --json reads the new fixture (stderr: ${routesCmdJson.err.slice(0, 200)})`);
+const routesCmdManifest = JSON.parse(routesCmdJson.out);
+const routeFactFields = ['pattern', 'routePath', 'file', 'layer', 'renderMode', 'isApi', 'isNoJs', 'isBuffered', 'canStream', 'prerender', 'revalidate', 'headers', 'cacheTags'];
+for (const r of routesCmdManifest.routes) {
+  const missing = routeFactFields.filter((f) => !(f in r));
+  assert(missing.length === 0, `routes --json carries ${routeFactFields.length} render facts for ${r.pattern} (missing: ${missing.join(', ') || 'none'})`);
+}
+const docRoute = routesCmdManifest.routes.find((r) => r.pattern === '/docs');
+const blogRoute = routesCmdManifest.routes.find((r) => r.pattern === '/blog/:slug');
+const zeroRoute = routesCmdManifest.routes.find((r) => r.pattern === '/zero');
+const apiRoute = routesCmdManifest.routes.find((r) => r.pattern === '/api/ping');
+assert(docRoute && docRoute.renderMode === 'stream' && docRoute.canStream === true, 'routes --json reports the stream rule as renderMode/canStream');
+assert(docRoute && docRoute.headers['x-section'] === 'docs', 'routes --json carries the rule headers the server sends');
+assert(blogRoute && blogRoute.renderMode === 'isr' && blogRoute.revalidate === 60, 'routes --json reports isr with its revalidate window');
+assert(blogRoute && Array.isArray(blogRoute.cacheTags) && blogRoute.cacheTags.includes('blog') && blogRoute.cacheTags.includes('posts'), 'routes --json carries rule and literal page cache tags');
+assert(zeroRoute && zeroRoute.isNoJs === true && zeroRoute.renderMode === 'zero-js', 'routes --json marks a zero-JS document');
+assert(apiRoute && apiRoute.isApi === true && apiRoute.renderMode === null, 'routes --json marks api handlers and gives them no document mode');
+const routesHuman = await run(['routes'], routesCmdDir);
+assert(routesHuman.code === 0, 'routes prints the human table');
+assert(/stream\s+\/docs\s+src[\\/]pages[\\/]docs\.rose/.test(routesHuman.out), 'the human table gained a mode column');
+assert(routesHuman.out.includes('tags:blog'), 'the human table gained a tags column');
+const routesSnap = path.join(tmp, 'routes-snapshot.json');
+fs.writeFileSync(routesSnap, routesCmdJson.out);
+const routesSame = await run(['routes', '--diff', routesSnap], routesCmdDir);
+assert(routesSame.code === 0, `routes --diff exits 0 when nothing changed (stderr: ${routesSame.err.slice(0, 200)})`);
+assert(routesSame.out.includes('no change'), 'routes --diff says the route table is unchanged');
+const routesDrift = JSON.parse(routesCmdJson.out);
+routesDrift.routes = routesDrift.routes.filter((r) => r.pattern !== '/docs');
+routesDrift.routes.push({ pattern: '/ghost', routePath: '/ghost', file: 'src/pages/ghost.rose', layer: null, renderMode: 'ssr', isApi: false, isNoJs: false, isBuffered: false, canStream: true, prerender: false, revalidate: null, headers: {}, cacheTags: [] });
+routesDrift.routes.find((r) => r.pattern === '/blog/:slug').revalidate = 5;
+const routesDriftFile = path.join(tmp, 'routes-drift.json');
+fs.writeFileSync(routesDriftFile, JSON.stringify(routesDrift));
+const routesDiff = await run(['routes', '--diff', routesDriftFile], routesCmdDir);
+assert(routesDiff.code === 1, `routes --diff exits 1 when the route table changed (got ${routesDiff.code})`);
+assert(routesDiff.out.includes('+ /docs'), 'routes --diff reports an added route');
+assert(routesDiff.out.includes('- /ghost'), 'routes --diff reports a removed route');
+assert(routesDiff.out.includes('~ /blog/:slug') && routesDiff.out.includes('revalidate'), 'routes --diff names a changed route and the field that moved');
+const routesJsonDiff = await run(['routes', '--json', '--diff', routesDriftFile], routesCmdDir);
+assert(routesJsonDiff.code === 1, 'routes --json --diff keeps the CI exit code');
+const routesJsonDiffBody = JSON.parse(routesJsonDiff.out);
+assert(routesJsonDiffBody.hasChanges === true && routesJsonDiffBody.added.length === 1 && routesJsonDiffBody.removed.length === 1, 'routes --json --diff is machine-readable (added/removed/changed)');
+assert(routesJsonDiffBody.changed.some((c) => c.pattern === '/blog/:slug' && c.fields.includes('revalidate')), 'the JSON diff names the changed fields');
+const routesStdin = await new Promise((resolve) => {
+  const p = spawn(process.execPath, [...TSX, 'routes', '--diff', '-'], { cwd: routesCmdDir });
+  let out = '';
+  let err = '';
+  p.stdout.setEncoding('utf8').on('data', (c) => { out += c; });
+  p.stderr.setEncoding('utf8').on('data', (c) => { err += c; });
+  p.on('close', (code) => resolve({ code, out, err }));
+  p.stdin.end(JSON.stringify(routesDrift));
+});
+assert(routesStdin.code === 1 && routesStdin.out.includes('+ /docs'), 'routes --diff - reads the snapshot from stdin');
 const tagPort = await takePort(0);
 const tagSrv = spawn(process.execPath, [path.join(tagDir, 'dist', 'prod.mjs')], {
   cwd: tagDir,

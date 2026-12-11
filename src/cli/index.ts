@@ -3422,63 +3422,62 @@ async function assetsCmd(): Promise<void> {
  *  (npx-curling a CLI that is not installed) never runs - the shell CLIs are
  *  only reported when they are installed locally. */
 /**
- * `rosetack routes [dir] [--json]` - what the build decided per route, without
- * rebuilding: bundle mode, JS shipped (chain bytes), bake params, revalidate,
- * rate limit. Reads the manifest the last build wrote to .rosetack-build/.
+ * `rosetack routes [dir] [--json] [--diff <file|->]` - what the build decided
+ * per route, without rebuilding: pattern, render mode, bundle mode, JS shipped
+ * (chain bytes), bake params, revalidate, headers, cache tags, rate limit.
+ * Reads the manifest the last build wrote to .rosetack-build/; `--diff`
+ * compares the route facts against a saved `routes --json` snapshot (`-` is
+ * stdin) and exits non-zero when the route table changed.
  */
-/**
- * `rosetack routes --diff <file|->`: compare the current route table with a saved
- * `routes --json` snapshot. Prints added / removed / changed patterns and exits 1
- * when anything differed, so a CI job can gate on a route-table change.
- */
-function printRoutesDiff(spec: string | undefined, current: Array<Record<string, unknown>>): void {
-  if (!spec) {
-    console.error('rosetack routes --diff: needs a file (or - for stdin) holding a previous `rosetack routes --json`');
-    process.exitCode = 2;
-    return;
+interface RouteRow {
+  pattern: string;
+  routePath?: string;
+  file?: string;
+  layer?: string | null;
+  renderMode?: string | null;
+  isApi?: boolean;
+  isNoJs?: boolean;
+  isBuffered?: boolean;
+  canStream?: boolean;
+  prerender?: boolean;
+  revalidate?: number | null;
+  headers?: Record<string, string>;
+  cacheTags?: string[];
+  [k: string]: unknown;
+}
+
+/** The facts that make two builds' route tables "different" for CI. The
+ *  build-time noise (jsBytes, baked, generatedAt) is deliberately left out:
+ *  one source edit would otherwise flag every route. */
+const ROUTE_DIFF_FIELDS = ['routePath', 'file', 'layer', 'renderMode', 'isApi', 'isNoJs', 'isBuffered', 'canStream', 'prerender', 'revalidate', 'headers', 'cacheTags'] as const;
+
+function routeField(route: RouteRow, field: (typeof ROUTE_DIFF_FIELDS)[number]): unknown {
+  const value = route[field];
+  return value === undefined ? null : value;
+}
+
+function diffRoutes(previous: RouteRow[], current: RouteRow[]): {
+  added: string[];
+  removed: string[];
+  changed: Array<{ pattern: string; fields: string[] }>;
+} {
+  const before = new Map(previous.map((r) => [r.pattern, r]));
+  const after = new Map(current.map((r) => [r.pattern, r]));
+  const added = [...after.keys()].filter((p) => !before.has(p));
+  const removed = [...before.keys()].filter((p) => !after.has(p));
+  const changed: Array<{ pattern: string; fields: string[] }> = [];
+  for (const [pattern, next] of after) {
+    const prev = before.get(pattern);
+    if (!prev) continue;
+    const fields = ROUTE_DIFF_FIELDS.filter((f) => JSON.stringify(routeField(prev, f)) !== JSON.stringify(routeField(next, f)));
+    if (fields.length) changed.push({ pattern, fields });
   }
-  let raw = '';
-  try {
-    raw = spec === '-' ? fs.readFileSync(0, 'utf-8') : fs.readFileSync(spec, 'utf-8');
-  } catch (err) {
-    console.error(`rosetack routes --diff: cannot read ${spec} (${err instanceof Error ? err.message : String(err)})`);
-    process.exitCode = 2;
-    return;
-  }
-  let previous: Array<Record<string, unknown>>;
-  try {
-    const parsed = JSON.parse(raw) as { routes?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
-    previous = Array.isArray(parsed) ? parsed : parsed.routes ?? [];
-  } catch {
-    console.error(`rosetack routes --diff: ${spec} is not a routes --json document`);
-    process.exitCode = 2;
-    return;
-  }
-  const byPattern = (list: Array<Record<string, unknown>>): Map<string, string> => {
-    const out = new Map<string, string>();
-    for (const r of list) out.set(String(r.pattern), JSON.stringify(r));
-    return out;
-  };
-  const now = byPattern(current);
-  const before = byPattern(previous);
-  const added = [...now.keys()].filter((p) => !before.has(p)).sort();
-  const removed = [...before.keys()].filter((p) => !now.has(p)).sort();
-  const changed = [...now.keys()].filter((p) => before.has(p) && before.get(p) !== now.get(p)).sort();
-  for (const p of added) console.log(`  + ${p}`);
-  for (const p of removed) console.log(`  - ${p}`);
-  for (const p of changed) console.log(`  ~ ${p}`);
-  const total = added.length + removed.length + changed.length;
-  if (total === 0) {
-    console.log('rosetack routes --diff: the route table is unchanged');
-    return;
-  }
-  console.log(`rosetack routes --diff: ${added.length} added, ${removed.length} removed, ${changed.length} changed`);
-  process.exitCode = 1;
+  return { added, removed, changed };
 }
 
 async function routesCmd(): Promise<void> {
   const file = path.join(SRC_DIR, '.rosetack-build', 'routes.json');
-  let data: { bundle?: string; generatedAt?: string; routes?: Array<Record<string, unknown>> };
+  let data: { bundle?: string; generatedAt?: string; routes?: RouteRow[] };
   try {
     data = JSON.parse(fs.readFileSync(file, 'utf-8'));
   } catch {
@@ -3487,67 +3486,86 @@ async function routesCmd(): Promise<void> {
     return;
   }
   const routes = data.routes ?? [];
+  const diffAt = argv.indexOf('--diff');
+  if (diffAt >= 0) {
+    const source = argv[diffAt + 1];
+    if (!source || source.startsWith('--')) {
+      console.error('rosetack routes --diff: needs a file (or - for stdin) holding a previous `rosetack routes --json`');
+      process.exitCode = 2;
+      return;
+    }
+    let raw: string;
+    try {
+      raw = fs.readFileSync(source === '-' ? 0 : source, 'utf-8');
+    } catch (err) {
+      console.error(`rosetack routes --diff: cannot read ${source === '-' ? 'stdin' : source} (${err instanceof Error ? err.message : err})`);
+      process.exitCode = 2;
+      return;
+    }
+    let parsed: { routes?: RouteRow[] } | RouteRow[];
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      console.error(`rosetack routes --diff: ${source === '-' ? 'stdin' : source} is not JSON (${err instanceof Error ? err.message : err})`);
+      process.exitCode = 2;
+      return;
+    }
+    const previous = Array.isArray(parsed) ? parsed : (parsed.routes ?? []);
+    const diff = diffRoutes(previous, routes);
+    const total = diff.added.length + diff.removed.length + diff.changed.length;
+    if (asJson) {
+      console.log(JSON.stringify({ ok: true, hasChanges: total > 0, count: total, added: diff.added, removed: diff.removed, changed: diff.changed }, null, 2));
+    } else if (total === 0) {
+      console.log(`rosetack routes: no change since ${source === '-' ? 'stdin' : source} (${routes.length} route(s))`);
+    } else {
+      console.log(`rosetack routes: ${routes.length} route(s), ${diff.added.length} added, ${diff.removed.length} removed, ${diff.changed.length} changed`);
+      for (const p of diff.added) console.log(`  + ${p}`);
+      for (const p of diff.removed) console.log(`  - ${p}`);
+      for (const c of diff.changed) console.log(`  ~ ${c.pattern}  (${c.fields.join(', ')})`);
+    }
+    if (total > 0) process.exitCode = 1;
+    return;
+  }
+  if (asJson) {
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
   // The compiled classes carry the decision the route rules made; the manifest
-  // above only names the page. Reading both keeps `routes` honest about what
-  // the server will actually do for each pattern.
+  // carries it too (the build derives both from the same inputs), so the server
+  // is consulted only when it exists and the manifest stays authoritative when
+  // there is no build. Either way the table cannot disagree with a request.
   let serverMod: any = null;
   try {
     const entry = path.join(OUT_DIR, 'server.js');
     if (fs.existsSync(entry)) serverMod = await import(pathToFileURL(entry).href + `?t=${Date.now()}`);
   } catch { /* no build: the manifest alone still prints */ }
-  const modeOf = (r: Record<string, unknown>): string => {
-    if (r.api) return 'api';
+  const modeOf = (r: RouteRow): string => {
+    if (r.isApi) return 'api';
     try {
       const mode = serverMod?.renderModeFor?.(String(r.pattern));
       if (typeof mode === 'string') return mode;
     } catch { /* fall through to the manifest */ }
-    if (r.csr === false) return 'zero-js';
-    return r.baked ? 'ssg' : 'ssr';
+    return r.renderMode ?? (r.isNoJs ? 'zero-js' : r.baked ? 'ssg' : 'ssr');
   };
-  const tagsOf = (r: Record<string, unknown>): string[] => {
-    try { return (serverMod?.cacheTagsFor?.(String(r.pattern)) ?? []) as string[]; } catch { return []; }
+  const tagsOf = (r: RouteRow): string[] => {
+    let fromServer: string[] = [];
+    try { fromServer = (serverMod?.cacheTagsFor?.(String(r.pattern)) ?? []) as string[]; } catch { /* manifest only */ }
+    return [...new Set([...(r.cacheTags ?? []), ...fromServer])];
   };
-  const headersOf = (r: Record<string, unknown>): Record<string, string> => {
-    try { return (serverMod?.headersFor?.(String(r.pattern)) ?? {}) as Record<string, string>; } catch { return {}; }
-  };
-  const flagOf = (fn: string, r: Record<string, unknown>): boolean | null => {
-    if (r.api) return null;
-    try {
-      const f = serverMod?.[fn];
-      return typeof f === 'function' ? !!f.call(serverMod, String(r.pattern)) : null;
-    } catch { return null; }
-  };
-  if (asJson) {
-    // One document, one truth: the manifest facts plus what the compiled server
-    // reports for the same pattern. Fields are null when no build answered.
-    const enriched = routes.map((r) => ({
-      ...r,
-      renderMode: modeOf(r),
-      isNoJs: flagOf('isNoJs', r),
-      isBuffered: flagOf('isBuffered', r),
-      canStream: flagOf('canStream', r),
-      headers: headersOf(r),
-      cacheTags: tagsOf(r),
-    }));
-    console.log(JSON.stringify({ ...data, routes: enriched }, null, 2));
-    const diffAt = argv.indexOf('--diff');
-    if (diffAt >= 0) printRoutesDiff(argv[diffAt + 1], enriched);
-    return;
-  }
   console.log(`rosetack routes (${routes.length}${data.bundle ? `, ${data.bundle} bundle` : ''}${data.generatedAt ? `, built ${data.generatedAt}` : ''}):`);
   console.log(`  ${'MODE'.padEnd(10)} ${'PATTERN'.padEnd(24)} ${'FILE'.padEnd(34)} FLAGS`);
   for (const r of routes) {
-    const tags = tagsOf(r);
     const flags = [
       r.api ? 'api' : r.csr ? 'csr' : 'zero-JS',
       `${Math.round(Number(r.jsBytes ?? 0) / 1024)} KB js`,
       r.baked ? 'baked' : r.params && (r.params as string[]).length ? `params:${(r.params as string[]).join(',')}` : 'dynamic',
-      r.revalidate !== undefined ? `revalidate:${r.revalidate}s` : '',
+      r.isBuffered ? 'buffered' : r.canStream ? 'stream' : '',
+      r.revalidate !== undefined && r.revalidate !== null ? `revalidate:${r.revalidate}s` : '',
       r.limit ? `limit:${(r.limit as { max: number }).max}/${(r.limit as { window: number }).window}s` : '',
       r.layer ? `layer:${r.layer}` : '',
-      tags.length ? `tags:${tags.join(',')}` : '',
     ].filter(Boolean);
-    console.log(`  ${modeOf(r).padEnd(10)} ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}`);
+    const tags = tagsOf(r);
+    console.log(`  ${modeOf(r).padEnd(10)} ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}${tags.length ? `  tags:${tags.join(',')}` : ''}`);
   }
 }
 
@@ -4125,4 +4143,4 @@ else if (cmd === 'pqc') void import('../pqc/cli.js').then((m) => m.pqcCmd(argv.s
 else if (cmd === 'db') void import('../data/cli.js').then((m) => m.dbCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'ui') void import('../roseui/cli.js').then((m) => m.roseuiCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'prompt') console.log(AI_PROMPT);
-else console.log('Usage: rosetack dev|build|preview|serve|routes|new|check|export|db|doc|prompt [dir] [--json] [--static] [--no-minify] [--strict-port] [--preset node|bun|deno] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --preset selects the runtime preset (default: auto-detect, also settable as `runtime` in rosetack.config.js); --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --no-cache (or ROSETACK_NO_COMPILE_CACHE=1) skips the persistent compile cache in .rosetack/cache/compile; --strict-port binds the asked port or exits instead of hopping; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin; `pqc <keygen|seal|open|sign|verify|inspect|migrate|info>` manages post-quantum keys and data migration; `db <migrate|status|generate> [name] [dir]` applies, reports or diffs the built-in data layer migrations)');
+else console.log('Usage: rosetack dev|build|preview|serve|routes|new|check|export|db|doc|prompt [dir] [--json] [--static] [--no-minify] [--strict-port] [--preset node|bun|deno] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --preset selects the runtime preset (default: auto-detect, also settable as `runtime` in rosetack.config.js); --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --no-cache (or ROSETACK_NO_COMPILE_CACHE=1) skips the persistent compile cache in .rosetack/cache/compile; --strict-port binds the asked port or exits instead of hopping; `routes [--json] [--diff <file|->]` lists the last build\'s route table, diffs it against a saved JSON snapshot (`-` is stdin) and exits 1 when the routes changed; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin; `pqc <keygen|seal|open|sign|verify|inspect|migrate|info>` manages post-quantum keys and data migration; `db <migrate|status|generate> [name] [dir]` applies, reports or diffs the built-in data layer migrations)');

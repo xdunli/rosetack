@@ -306,6 +306,10 @@ export interface CompileResult {
   headers?: Record<string, string>;
   /** Page-level rendering strategy (`export const render`), outranks config routeRules */
   render?: RenderMode;
+  /** `export const tags = [...]` when every element is a string literal: the
+   *  route's own cache tags, as statically known at build time. A tag that
+   *  reads state stays a runtime $cacheTag call and is not listed here. */
+  cacheTags?: string[];
   /**
    * per-request nonce policy instead of the hashed one. Never prerendered: a
    * baked file cannot carry a fresh nonce.
@@ -2397,6 +2401,20 @@ function parseHotVary(rawScript: string, filePath: string): string[] | undefined
 // document depends on. The declaration is NOT evaluated at module scope (it may
 // read state: `id` is a route param); it is cut out here and re-emitted as a
 // `$cacheTag(...)` call inside render, after every state declaration exists.
+/** The statically-known tags of a tags array literal: only plain string
+ *  literals count (a stateful `'post:' + id` is a runtime value the report
+ *  cannot name). */
+function staticTagsOf(expr: string): string[] {
+  const body = expr.trim();
+  if (!body.startsWith('[') || !body.endsWith(']')) return [];
+  const inner = body.slice(1, -1);
+  const tags: string[] = [];
+  const re = /(?:^|,)\s*(?:'([^'\\]*)'|"([^"\\]*)"|`([^`\\$]*)`)\s*(?=,|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(inner))) tags.push(m[1] ?? m[2] ?? m[3] ?? '');
+  return tags;
+}
+
 function extractTagsExport(script: string, filePath: string): { script: string; expr: string | null } {
   const masked = maskCommentsAndStrings(script);
   const m = /(?:^|\n)([ \t]*)export\s+const\s+tags\s*(?::[^=;\n]+)?=\s*/.exec(masked);
@@ -3454,6 +3472,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     jsWarnings,
     headers,
     render: renderMode as RenderMode | undefined,
+    cacheTags: cacheTagsExpr ? staticTagsOf(cacheTagsExpr) : undefined,
     cspNonce,
     usesrosetackAuth,
     props,
@@ -9759,7 +9778,9 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
   // `rosetack routes` reads this: the per-route facts a build already knows -
   // bundle mode, whether the route ships JS, its chain's JS bytes, bake params,
   // revalidate and any rate limit. It lives in the cache dir, so it never ships
-  // to a deploy and every rebuild refreshes it.
+  // to a deploy and every rebuild refreshes it. The render facts below are
+  // derived from the same `modeOf`/`ruleOf` inputs routeModes and routeHeaders
+  // are generated from, so `routes --json` can never disagree with the server.
   try {
     const routesReport = [...pages, ...apiRoutes].map(({ info, i }) => {
       const c = compiled[i];
@@ -9767,17 +9788,46 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
       const csr = c.csr !== false && !info.isApi;
       const jsBytes = csr ? chain.reduce((n, idx) => n + Buffer.byteLength(compiled[idx].client || '', 'utf8'), 0) : 0;
       const baked = info.paramNames.length === 0 && fs.existsSync(path.join(outDir, info.routePath === '/' ? 'index.html' : `${info.routePath.replace(/^\//, '')}/index.html`));
+      const rule = ruleOf(i);
+      const mode = modeOf(i);
+      // The declared mode is route rule / page export. Without one, the
+      // prerender pass's own predicate decides: a route it will not skip and
+      // can enumerate bakes (ssg), one that ships no runtime is zero-js, and
+      // everything else renders live.
+      const prerenderSkipped = !!(c.usesContext || c.cspNonce || c.buffer || c.controlSignal || ['ssr', 'stream', 'buffered', 'csp'].includes(mode ?? ''));
+      const isNoJs = !info.isApi && (mode === 'zero-js' || (!mode && routeShipsNoJs(infos, compiled, i)));
+      const willBake = !prerenderSkipped && (!info.paramNames.length || !!c.hasParams);
+      const renderMode = info.isApi
+        ? null
+        : mode ?? (isNoJs ? 'zero-js' : willBake ? 'ssg' : 'ssr');
+      const isBuffered = mode === 'buffered' || !!c.buffer || !!c.controlSignal;
+      // Mirrors routeClass(): a declared mode of anything but 'stream' turns
+      // streaming off; a rule-free live route streams; no-JS and buffered
+      // routes never do.
+      const canStream = !info.isApi && !isNoJs && !isBuffered && (mode === 'stream' || mode === undefined);
+      const headers: Record<string, string> = { ...(rule?.headers ?? {}), ...(c.headers ?? {}) };
+      if (rule?.cache?.maxAge !== undefined && mode !== 'ssg' && mode !== 'isr') headers['cache-control'] = `public, max-age=${rule.cache.maxAge}`;
+      const revalidate = c.revalidate ?? (mode === 'isr' ? (rule?.cache?.maxAge ?? 60) : null);
       return {
         pattern: info.pattern,
+        routePath: info.routePath,
         file: rels[i],
-        ...(info.layer ? { layer: info.layer } : {}),
+        layer: info.layer ?? null,
+        renderMode,
+        isApi: info.isApi,
+        isNoJs,
+        isBuffered,
+        canStream,
+        prerender: !!c.hasPrerender,
+        revalidate,
+        headers,
+        cacheTags: [...new Set([...(c.cacheTags ?? []), ...(rule?.cache?.tags ?? [])])],
         api: info.isApi,
         mode: bundleMode,
         csr,
         jsBytes,
         params: info.paramNames,
         baked,
-        ...(c.revalidate !== undefined ? { revalidate: c.revalidate } : {}),
         ...(c.limit ? { limit: c.limit } : {}),
         ...(c.sitemap === false ? { sitemap: false } : {}),
       };
