@@ -43,9 +43,13 @@ const secret = 'test-secret-do-not-use-in-production';
 }
 
 {
-  // 3. Expiry: ttl -1 is already expired.
+  // 3. Expiry: a non-positive ttl is already expired.
   const expired = $auth.signSession({ user: 'Ada' }, { secret, ttlSeconds: -1 });
   assert($auth.verifySession(expired, { secret }) === null, 'an expired session is rejected');
+  const zero = $auth.signSession({ user: 'Ada' }, { secret, ttlSeconds: 0 });
+  assert($auth.verifySession(zero, { secret }) === null, 'a zero-ttl session is rejected at once, not after a clock tick');
+  const live = $auth.signSession({ user: 'Ada' }, { secret, ttlSeconds: 60 });
+  assert($auth.verifySession(live, { secret }) !== null, 'a live session is accepted');
 }
 
 {

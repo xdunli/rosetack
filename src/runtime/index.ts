@@ -3739,7 +3739,10 @@ export const $auth: {
 
   const signSession = (payload: Record<string, unknown>, o: AuthCallOpts = {}): string => {
     const secret = secretOf(o);
-    const ttl = Math.max(0, Number(o.ttlSeconds ?? 86400));
+    // A negative ttl is a deliberate already-expired token (logout, tests):
+    // clamping it to 0 made exp === now, which verifySession accepted on the
+    // same millisecond - the check depended on the clock ticking.
+    const ttl = Number(o.ttlSeconds ?? 86400);
     const body = { ...payload, exp: Date.now() + ttl * 1000 };
     const payloadBytes = new TextEncoder().encode(JSON.stringify(body));
     const nc = nodeCrypto();
@@ -3765,7 +3768,7 @@ export const $auth: {
     } catch { return null; }
     let data: { exp?: number } & Record<string, unknown>;
     try { data = JSON.parse(new TextDecoder().decode(b64urlDecode(payloadPart))) as { exp?: number } & Record<string, unknown>; } catch { return null; }
-    if (typeof data.exp !== 'number' || data.exp < Date.now()) return null;
+    if (typeof data.exp !== 'number' || data.exp <= Date.now()) return null;
     return data as T;
   };
 
