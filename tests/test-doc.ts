@@ -143,6 +143,20 @@ export const $auth: {
   assert.ok(markdownA.get('components.md')?.includes('(unparsed)'));
   assert.ok([...markdownA.keys()].some((file) => file.startsWith('runtime/') && file.endsWith('.md')));
 
+  // A project WITHOUT its own src/types: the runtime API comes from the
+  // framework's declarations, so the doc is not empty for an ordinary app.
+  const bare = path.join(tmp, 'bare');
+  write(path.join(bare, 'src/pages/index.rose'), '<h1>{title}</h1>');
+  const bareRun = cli([bare, '--json']);
+  const bareDoc = JSON.parse(bareRun.stdout);
+  const bareApi = bareDoc.api.reduce((n: number, g: { entries: unknown[] }) => n + g.entries.length, 0);
+  assert.ok(bareApi > 50, `a project without its own types documents the framework API (${bareApi} entries)`);
+  assert.ok(
+    bareDoc.api.some((g: { module: string; entries: Array<{ name: string }> }) =>
+      g.module === 'rosetack:types/rosetack.d.ts' && g.entries.some((e) => e.name === '$state')),
+    'the fallback groups the runtime API by its framework module',
+  );
+
   // --json: the manifest structure, and a non-zero exit while a file fails.
   const jsonRun = cli([project, '--json']);
   assert.equal(jsonRun.status, 1);

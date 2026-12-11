@@ -101,3 +101,11 @@ rosetack doc: 1 file(s) failed:
 
 `rosetack doc --json` includes the same failures in `errors` and also exits
 non-zero.
+
+## Where the runtime API comes from
+
+A project may ship its own `src/types` and `src/runtime/index.ts`; when it does
+not, `rosetack doc` documents the **framework's** declarations instead, grouped
+as `rosetack:types/*.d.ts`. Without that fallback an ordinary app would get a
+pages-and-components doc and zero API entries — the API it calls every day would
+be missing.

@@ -3,6 +3,7 @@
 // Nothing here is a maintained list of names: every entry is read from a file.
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { RoseError, extractExports, resolveProjectLayers, scanComponentFiles, scanRoseFiles, scriptOf } from '../compiler/index.js';
 
 export interface DocProp { name: string; type: string | null; default: string | null; unparsed?: boolean }
@@ -468,24 +469,55 @@ function parseRuntimeSource(source: string): DocApiEntry[] {
   return entries.sort(compareEntries);
 }
 
+/**
+ * Where the runtime API is documented FROM. A project may have its own
+ * `src/types` and `src/runtime/index.ts` (an app that vendors the framework, or
+ * augments the surface); most projects do not, and documenting only the app
+ * would report zero API entries. The framework's own declarations are the
+ * fallback - that is the API every project actually calls.
+ */
+function apiSourceRoot(root: string): { root: string; label: string } {
+  if (fs.existsSync(path.join(root, 'src', 'types'))) return { root, label: '' };
+  // This file ships inside the framework: <pkg>/dist-cli or <repo>/src/cli.
+  const framework = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  // The framework root is its `src/` (types/ and runtime/ live directly in it);
+  // the repo layout is one level higher.
+  if (fs.existsSync(path.join(framework, 'types'))) return { root: framework, label: 'rosetack:' };
+  if (fs.existsSync(path.join(framework, 'src', 'types'))) return { root: path.join(framework, 'src'), label: 'rosetack:' };
+  return { root, label: '' };
+}
+
 function collectApi(root: string, errors: DocError[]): DocApiGroup[] {
   const groups: DocApiGroup[] = [];
-  const typesDir = path.join(root, 'src', 'types');
+  const source = apiSourceRoot(root);
+  const scopeRoot = source.root;
+  // `<project>/src/types`, or `<framework>/types` when the framework root IS its src/.
+  const typesDir = [
+    path.join(scopeRoot, 'src', 'types'),
+    path.join(scopeRoot, 'types'),
+  ].find((candidate) => fs.existsSync(candidate)) ?? path.join(scopeRoot, 'src', 'types');
+  // Module labels are relative to the project's root so a reader sees
+  // `src/types/...`; the framework fallback keeps its own names.
+  const labelRoot = source.root === root ? root : path.dirname(scopeRoot);
   let typeFiles: string[] = [];
   try { typeFiles = fs.readdirSync(typesDir).filter((name) => name.endsWith('.d.ts')).sort(); } catch { typeFiles = []; }
   for (const name of typeFiles) {
     const abs = path.join(typesDir, name);
-    const rel = posix(path.relative(root, abs));
+    const rel = source.root === root ? posix(path.relative(labelRoot, abs)) : posix(path.relative(scopeRoot, abs));
+    const label = source.label ? source.label + rel : rel;
     try {
       const entries = parseDts(readSource(abs));
-      if (entries.length) groups.push({ module: rel, entries });
+      if (entries.length) groups.push({ module: label, entries });
     } catch (error) {
       errors.push({ file: rel, message: messageOf(error) });
     }
   }
-  const runtimeFile = path.join(root, 'src', 'runtime', 'index.ts');
+  const runtimeFile = [
+    path.join(scopeRoot, 'src', 'runtime', 'index.ts'),
+    path.join(scopeRoot, 'runtime', 'index.ts'),
+  ].find((candidate) => fs.existsSync(candidate)) ?? path.join(scopeRoot, 'src', 'runtime', 'index.ts');
   if (fs.existsSync(runtimeFile)) {
-    const rel = posix(path.relative(root, runtimeFile));
+    const rel = posix(path.relative(scopeRoot, runtimeFile));
     try {
       const entries = parseRuntimeSource(readSource(runtimeFile));
       if (entries.length) groups.push({ module: rel, entries });
