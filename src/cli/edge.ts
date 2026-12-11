@@ -3,6 +3,7 @@
 import { pathToFileURL } from 'url';
 import { join } from 'path';
 import { buildShell, shellOpen, clientScriptTag, securityHeaders, mintNonce, getClientSource, setBundleMode, streamErrorDocument } from './shell.js';
+import { streamPprShell, readPprShell, pprShellFrom } from './ppr.js';
 import { hotVaryValues } from './hot-vary.js';
 import { checkLimit, clientIp } from './limit.js';
 
@@ -150,9 +151,25 @@ export function cspTailFromHeaders(baked: unknown): string {
 
 export async function createEdgeHandler(
   outDir: string,
-  preloaded?: { server?: ServerModule; client?: string; styles?: string; broken?: string[]; cspTail?: string; rateLimit?: boolean },
+  preloaded?: {
+    server?: ServerModule;
+    client?: string;
+    styles?: string;
+    broken?: string[];
+    cspTail?: string;
+    rateLimit?: boolean;
+    /** runtimes without fs: pathname -> its baked ppr shell (manifest shape from cli/ppr) */
+    ppr?: Record<string, { manifest: { ppr: number; holes: number; pattern?: string }; html: string }>;
+  },
 ): Promise<(request: Request) => Promise<Response>> {
   const mod: ServerModule = preloaded?.server ?? await import(pathToFileURL(join(outDir, 'server.js')).href);
+  const readPprShellFor = (pathname: string) => {
+    if (preloaded && 'ppr' in preloaded) {
+      const hit = preloaded.ppr?.[pathname];
+      return hit ? pprShellFrom(hit.manifest, pathname, pathname, mod, hit.html) : null;
+    }
+    try { return readPprShell(outDir, pathname, mod); } catch { return null; }
+  };
   let client: string | null = null;
   let styles = '';
   if (preloaded && 'client' in preloaded) {
@@ -333,6 +350,39 @@ export async function createEdgeHandler(
     if (form) {
       const fn = (mod as any).invalidateRenderCache;
       if (typeof fn === 'function') fn();
+    }
+    // PPR: a ppr route serves its baked shell (from disk, or from the
+    // preloaded map on a filesystem-less runtime) and streams only the holes.
+    // A pathname without a shell falls through to the ordinary render below.
+    const pprShell = !form && request.method === 'GET' && !request.headers.get('x-pjax')
+      ? readPprShellFor(pathname)
+      : null;
+    if (pprShell) {
+      const nonce = mod.cspNonce?.(pathname) ? mintNonce() : '';
+      const base = new Response(null, {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8', ...pageHeaders(pathname, nonce) },
+      });
+      const head = hookCtx ? await mod.runResponseHooks(hookCtx, base) : base;
+      const encoder = new TextEncoder();
+      let resolveDone!: () => void;
+      const done = new Promise<void>((r) => { resolveDone = r; });
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          const enqueue = (chunk: string) => {
+            try { controller.enqueue(encoder.encode(chunk)); } catch { /* client gone */ }
+          };
+          try {
+            await streamPprShell(mod, pathname, pprShell, enqueue, (err) => {
+              console.error(`rosetack(edge): ppr fill failed for ${pathname}`, err);
+            });
+          } finally {
+            try { controller.close(); } catch { /* already closed */ }
+            resolveDone();
+          }
+        },
+      });
+      return new Response(stream, { status: head.status, headers: head.headers });
     }
     if (!form && !broken.has(pathname) && !mod.isBuffered?.(pathname) && mod.canStream(pathname) && !mod.isNoJs(pathname) && !request.headers.get('x-pjax')) {
       const nonce = mod.cspNonce?.(pathname) ? mintNonce() : '';

@@ -401,7 +401,168 @@ export function esc(v: unknown): string {
 // === Generated-code marker helpers === Every reactive marker in every generated module is emitted through these functions.
 type Close = (s?: unknown) => unknown;
 
+/**
+ * Partial prerendering (PPR). The compiler wraps every DYNAMIC subtree of a
+ * `ppr = true` page in `pprHole(closes, fn)`:
+ *
+ * - A shell bake (the build's prerender pass, via `pprBakeRun`) switches on a
+ *   bake state: `pprHole` emits an empty if-marker pair `<!--⟦i:N⟧-->`/end and
+ *   counts the hole; every other marker still renders its build-time value, so
+ *   the shell is the static half only.
+ * - A fill run (`pprFillRun`, the per-request renderer) traverses the same
+ *   template structure but SKIPS the static leaves (they are already in the
+ *   shell bytes) and renders only the holes: each hole body is rendered with
+ *   its own closes array, so hole-internal marker indices stay independent of
+ *   the shell's outer sequence. That is what keeps the client's normal render,
+ *   whose `pprHole` registers exactly ONE outer close per hole, index-aligned.
+ * - A normal render (dev, plain SSR, the client) renders the hole inline as an
+ *   if-marker pair whose close returns `{ html, closes }` - the existing wire()
+ *   contract adopts the server's nodes in place by index, no new protocol.
+ */
+const PPR_BAKE = Symbol.for('rosetack.pprBake');
+const PPR_FILL = Symbol.for('rosetack.pprFill');
+type PprFn = (closes: unknown[]) => unknown;
+
+interface PprBakeState { holes: number[] }
+// Each hole's html at fill time: the index a hole's close was pushed under, and
+// where that close landed in the shell's `closes` array (built by the bake).
+interface PprFillState { depth: number; holes: string[]; emit: ((html: string) => void) | null }
+
+/**
+ * The PPR state of the CURRENT render chain. It rides the request's context
+ * store when one is installed (build prerender and the Node servers install
+ * one), so two concurrent renders - a background fill and a foreground one -
+ * never share a bake/fill state. Without a store (edge, the single-render
+ * fallback) one module-level pair is correct because renders are serialized.
+ */
+type PprSlot = { [PPR_BAKE]?: PprBakeState; [PPR_FILL]?: PprFillState };
+let pprFallbackState: PprSlot = {};
+function pprSlot(): PprSlot {
+  const scoped = contextStore?.getStore();
+  return (scoped as PprSlot | undefined) ?? pprFallbackState;
+}
+
+function pprBakeState(): PprBakeState | null {
+  return pprSlot()[PPR_BAKE] ?? null;
+}
+function pprFillState(): PprFillState | null {
+  return pprSlot()[PPR_FILL] ?? null;
+}
+/** Outside every hole during a fill: the leaves are shell bytes already. */
+function pprAtStatic(): boolean {
+  const fill = pprFillState();
+  return !!fill && fill.depth === 0;
+}
+
+/** Push a no-op close, so the outer marker indices stay aligned with the client's own render. */
+function pprKeep(closes: Close[]): number {
+  return closes.push(() => null) - 1;
+}
+
+export function pprHole(closes: Close[], fn: PprFn): string {
+  const bake = pprBakeState();
+  if (bake) {
+    // The shell bake keeps the hole's marker SLOT (index) but not its content:
+    // the request-time fill swaps the ⟦ppr⟧ placeholder for the rendered hole,
+    // and the client's own render pushes exactly one close here, so wire()
+    // adopts by the same index. The hole body uses its own closes array (a
+    // fresh one per render), so nothing inside can shift the outer sequence.
+    const i = closes.push(() => null) - 1;
+    bake.holes.push(i);
+    return `<!--\u27e6i:${i}\u27e7--><!--\u27e6ppr\u27e7--><!--\u27e6/i:${i}\u27e7-->`;
+  }
+  const fill = pprFillState();
+  if (fill && fill.depth === 0) {
+    // A fill keeps the outer index but renders only the hole body.
+    pprKeep(closes);
+    fill.depth = 1;
+    let html: string;
+    try {
+      const sub: unknown[] = [];
+      html = String(fn(sub) ?? '');
+    } finally {
+      fill.depth = 0;
+    }
+    fill.holes.push(html);
+    if (fill.emit) {
+      try { fill.emit(html); } catch { /* a dead stream never fails the fill */ }
+    }
+    return '';
+  }
+  // A normal render (dev, plain SSR, the client): the hole is an ordinary
+  // if-marker pair whose close renders the body against its OWN closes array -
+  // the exact {#if} adoption contract wire() already implements.
+  const render = (): { html: string; closes: unknown[] } => {
+    const sub: unknown[] = [];
+    return { html: String(fn(sub) ?? ''), closes: sub };
+  };
+  const i = closes.push(render) - 1;
+  const r = render();
+  return `<!--\u27e6i:${i}\u27e7-->` + r.html + `<!--\u27e6/i:${i}\u27e7-->`;
+}
+
+/** One shell bake: render with holes as placeholders; the hole close indices in order. */
+export async function pprBakeRun<T>(run: () => T | Promise<T>): Promise<{ result: T; holes: number[] }> {
+  const slot = pprSlot();
+  const state: PprBakeState = { holes: [] };
+  slot[PPR_BAKE] = state;
+  try {
+    return { result: await run(), holes: state.holes };
+  } finally {
+    delete slot[PPR_BAKE];
+  }
+}
+
+/**
+ * One per-request hole render: the static leaves are not evaluated (their
+ * bytes are in the shell), but their marker slots are kept so every index
+ * agrees with the client's own render. `emit` is called with each hole's html
+ * as it renders, which is what lets the server stream holes into the shell.
+ */
+export async function pprFillRun<T>(
+  run: () => T | Promise<T>,
+  emit?: (html: string) => void,
+): Promise<{ result: T; holes: string[] }> {
+  const slot = pprSlot();
+  const state: PprFillState = { depth: 0, holes: [], emit: emit ?? null };
+  slot[PPR_FILL] = state;
+  try {
+    return { result: await run(), holes: state.holes };
+  } finally {
+    delete slot[PPR_FILL];
+  }
+}
+
+export function isPprBaking(): boolean {
+  return !!pprBakeState();
+}
+export function isPprFilling(): boolean {
+  return !!pprFillState();
+}
+
+/**
+ * Splice a fill's hole html into a baked shell's placeholders, in order, and
+ * replace the shell's build-time state script with the request's state. Null
+ * when the counts disagree (a shell from another build): the caller then falls
+ * back to a full render rather than serving a half-filled document.
+ */
+export function pprFillDocument(shell: string, holes: string[], state: string): string | null {
+  const slots = (shell.match(/<!--\u27e6ppr\u27e7-->/g) ?? []).length;
+  if (slots !== holes.length) return null;
+  let i = 0;
+  let out = shell.replace(/<!--\u27e6ppr\u27e7-->/g, () => holes[i++] ?? '');
+  if (state) {
+    const safe = state.replace(/</g, '\\u003c');
+    out = out.replace(/(<script type="application\/json" id="__rosetack_state">)[\s\S]*?(<\/script>)/, (_m, open: string, close: string) => open + safe + close);
+  }
+  return out;
+}
+
 export function textMark(closes: Close[], fn: Close, pair?: boolean, arg?: unknown): string {
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   const i = closes.push(fn) - 1;
   return `<!--\u27e6m:${i}\u27e7-->` + esc(fn(arg)) + (pair ? `<!--\u27e6/m:${i}\u27e7-->` : '');
 }
@@ -424,6 +585,10 @@ export function attrValueString(name: string, v: unknown): string {
 }
 
 export function attrMark(closes: Close[], fn: Close, name: string, arg?: unknown): string {
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   const i = closes.push(fn) - 1;
   return `${name}="${esc(attrValueString(name, fn(arg)))}" data-b${i}="${name}"`;
 }
@@ -437,6 +602,10 @@ export function attrMark(closes: Close[], fn: Close, name: string, arg?: unknown
  * for no-JS parity.
  */
 export function boolAttrMark(closes: Close[], fn: Close, name: string, arg?: unknown): string {
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   const i = closes.push(fn) - 1;
   return (fn(arg) ? ` ${name}=""` : '') + ` data-b${i}="!${name}"`;
 }
@@ -447,6 +616,10 @@ export function ifMark(
   fn: (s: unknown, c: Close[]) => unknown,
   scope?: unknown
 ): string {
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   let snap: { html: string; closes: Close[] } | null = null;
   const i = closes.push(() => {
     if (!cond()) {
@@ -506,6 +679,10 @@ function lisOf(indices: number[]): number[] {
 }
 
 export function eachMark(closes: Close[], items: Close, fn: (s: unknown, c: Close[], vi: number) => unknown, key?: (s: unknown, vi: number) => unknown): string {
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   const i = closes.push(() => {
     const list = items() as unknown[];
     return untrack(() => list.map((v, vi) => {
@@ -519,6 +696,10 @@ export function eachMark(closes: Close[], items: Close, fn: (s: unknown, c: Clos
 }
 
 export function headMark(closes: Close[], fn: Close): string {
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   const i = closes.push(fn) - 1;
   return `<!--\u27e6h:${i}\u27e7-->` + fn() + `<!--\u27e6/h:${i}\u27e7-->`;
 }
@@ -543,6 +724,10 @@ export function headMark(closes: Close[], fn: Close): string {
  * against the row.
  */
 export function rawMark(closes: Close[], fn: Close, arg?: unknown): string {
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   const i = closes.push((s?: unknown) => ({ html: String((fn as (a?: unknown) => unknown)(s) ?? ''), closes })) - 1;
   const r = closes[i](arg) as { html: string };
   return `<!--\u27e6i:${i}\u27e7-->` + r.html + `<!--\u27e6/i:${i}\u27e7-->`;
@@ -822,6 +1007,10 @@ export function slotBlockMark(
   suffix?: string
 ): string {
   if (!hit) return '';
+  if (pprAtStatic()) {
+    pprKeep(closes);
+    return '';
+  }
   const i = closes.push(() => {
     if (!hit) return null;
     return { html: String(untrack(() => hit.fn(hit.o, closes, suffix))), closes, scope: hit.o };
@@ -2098,6 +2287,10 @@ export function resetEffects(): void {
 }
 
 export function $data<T>(fn: () => T | Promise<T>): Promise<T> {
+  // A PPR shell bake never runs a request read: the declarations still
+  // execute, but their value is empty at bake time (every expression reading
+  // them is a hole, so the shell never shows it).
+  if (pprBakeState()) return Promise.resolve(undefined as T);
   const cache = renderMaps().data;
   const key = fn.toString();
   let p = cache.get(key);

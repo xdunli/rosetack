@@ -16,6 +16,7 @@ import { runCheck, printCheckIssues, checkErrors, projectTsconfig } from './chec
 import { prunePrerendered } from '../compiler/rm-fast.js';
 import { CacheIndex, installRevalidateHost, isrFileFor } from './cache-index.js';
 import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
+import { streamPprShell, isPprPath, readPprShell } from './ppr.js';
 import { generatePwaFiles, injectPwaHead, type PwaOptions } from '../pwa.js';
 import { beginStageBatch, endStageBatch } from '../export/desktop-shell.js';
 import { AI_PROMPT } from './prompt.js';
@@ -942,10 +943,18 @@ function runtimePlan(configured?: unknown): RuntimePlan {
   return { env, preset, capabilities };
 }
 
+// === PPR (partial prerendering) === The build bakes a ppr page's STATIC SHELL:
+// renderPprShell renders with every dynamic hole as a ⟦ppr⟧ placeholder, so the
+// file on disk is the static half only. The sibling `<file>.ppr.json` names the
+// hole count and the build's route list, which is how a server knows the page
+// needs a fill (and can refuse a shell from another build).
+const pprManifestFile = (file: string): string => file + '.ppr.json';
+
 async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeCookie = ''): Promise<string[]> {
   const ssrModule = await loadServer();
   installContextStore(ssrModule);
   const skipped: string[] = [];
+  const pprList = new Set((ssrModule.pprRoutes as string[]) ?? []);
 
   // First pass: the exact files this prerender will write. The prune below then deletes
   // only prerendered files OUTSIDE that set (routes that vanished) …
@@ -953,6 +962,24 @@ async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeC
     routePath === '/' ? path.join(OUT_DIR, 'index.html') : path.join(OUT_DIR, routePath.slice(1), 'index.html');
   const planned: Array<{ routePath: string; file: string }> = [];
   for (const info of routes) {
+    if (pprList.has(info.routePath)) {
+      // ppr pages DO bake (their static shell) though they read request data.
+      if (info.paramNames.length === 0) {
+        planned.push({ routePath: info.routePath, file: targetFile(info.routePath) });
+      } else {
+        try {
+          const paramsExport = (ssrModule.routeParams as Record<string, unknown>)?.[info.routePath];
+          const raw = typeof paramsExport === 'function' ? await (paramsExport as () => unknown)() : paramsExport;
+          for (const p of enumerateParams(info.pattern, info.paramNames, (raw ?? {}) as Record<string, unknown>)) {
+            planned.push({ routePath: p, file: targetFile(p) });
+          }
+        } catch (err) {
+          console.error(`prerender skipped for ${info.routePath}: ${err instanceof Error ? err.message : err}`);
+          skipped.push(info.routePath);
+        }
+      }
+      continue;
+    }
     if (((ssrModule.prerenderSkipRoutes as string[]) ?? []).includes(info.routePath)) {
       console.log(`dynamic route ${info.routePath}: per-request state (getContext/$store), rendered on demand`);
       continue;
@@ -986,6 +1013,8 @@ async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeC
   keep.add(path.join(OUT_DIR, 'package.json'));
   // The image manifest (dimensions/format/hash per variant) is build metadata too.
   keep.add(path.join(OUT_DIR, 'images.json'));
+  // PPR shell manifests: build metadata beside their documents.
+  for (const { file } of planned) keep.add(pprManifestFile(file));
   await prunePrerendered(OUT_DIR, keep);
 
   const write = async (routePath: string, file: string, forced = false) => {
@@ -1008,7 +1037,8 @@ async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeC
       }
       if (forced) console.log(`forced prerender of ${routePath} (--static-routes): the document is the build-time render - per-request state inside it is frozen`);
       ssrModule.setQuery?.({});
-      const page = await ssrModule.renderPage(routePath);
+      const ppr = pprList.has(routePath);
+      const page = ppr ? await ssrModule.renderPprShell(routePath) : await ssrModule.renderPage(routePath);
       if (page.status === 500) {
         console.error(`prerender skipped for ${routePath}: render failed, the error page rendered`);
         skipped.push(routePath);
@@ -1021,6 +1051,18 @@ async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeC
       if (prev !== html) {
         await fs.promises.mkdir(path.dirname(file), { recursive: true });
         await fs.promises.writeFile(file, html);
+      }
+      if (ppr) {
+        // A shell's sibling manifest: the hole count the fill must supply. A
+        // document without it is never treated as a fillable shell.
+        const manifest = JSON.stringify({ ppr: 1, holes: Number(page.pprHoles) || 0 });
+        const manifestPath = pprManifestFile(file);
+        let prevManifest: string | null = null;
+        try { prevManifest = await fs.promises.readFile(manifestPath, 'utf-8'); } catch { /* new file */ }
+        if (prevManifest !== manifest) {
+          await fs.promises.mkdir(path.dirname(manifestPath), { recursive: true });
+          await fs.promises.writeFile(manifestPath, manifest);
+        }
       }
       // The state the export bakes: a device has no server to ask. shortcut: a zero-JS
       // route carries no state (there is no client to hydrate), so it bakes nothing …
@@ -2051,13 +2093,19 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
       }
 
       const isAsset = ASSET_EXT.has(path.extname(safe).toLowerCase());
+      const safe2 = pathnameOf(req.url || '/');
+      // PPR: a baked shell is filled per request, so the document is NOT served
+      // from disk as-is and never answers 304 against the shell's ETag - the
+      // body differs per request. Filled documents go through the stream path
+      // below (shell first, holes after).
+      const isPprShell = !isAsset && req.method === 'GET' && !devMode && isPprPath(ssrModule, safe2);
       const isDynamic = !isAsset && (ssrModule.dynamicRoutes as string[] | undefined)?.includes(pathnameOf(req.url));
       // Dev renders documents on demand, so a stale prerendered file never wins
       // over the freshly-recompiled server. Production still serves from disk.
       const isDocInDev = devMode && path.extname(filePath).toLowerCase() === '.html';
       // A --br-only tree carries the document once, as .br: decompress it into
       // the same cache entry so the negotiate/etag path below is unchanged.
-      if (!isDynamic && !isDocInDev && !fs.existsSync(filePath) && filePath.endsWith('.html') && fs.existsSync(filePath + '.br')) {
+      if (!isDynamic && !isPprShell && !isDocInDev && !fs.existsSync(filePath) && filePath.endsWith('.html') && fs.existsSync(filePath + '.br')) {
         const st = fs.statSync(filePath + '.br');
         let entry = fileCache.get(filePath);
         if (!entry || entry.mtimeMs !== st.mtimeMs) {
@@ -2100,7 +2148,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         }
         return;
       }
-      if (!isDynamic && !isDocInDev && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+      if (!isDynamic && !isPprShell && !isDocInDev && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
         const st = fs.statSync(filePath);
         const rev = isAsset ? undefined : ((ssrModule.revalidate as { pattern: string; seconds: number }[]) || [])
           .find((r) => ssrModule.matchRoute(r.pattern, pathnameOf(req.url)));
@@ -2206,13 +2254,56 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
       try {
         broken = new Set(JSON.parse(fs.readFileSync(path.join(dir, 'broken.json'), 'utf-8')));
       } catch { /* no manifest: nothing known-broken */ }
-      const safe2 = pathnameOf(req.url || '/');
       ssrModule.setQuery?.(queryOf(req.url));
       // A conditional GET cannot be streamed: the validator is a hash of the whole document
       // and a streamed render only knows its bytes at the end …
       const inm = req.headers['if-none-match'];
       const conditional = Array.isArray(inm) ? inm.length > 0 : typeof inm === 'string' && inm.length > 0;
-      if (!dev && !conditional && !broken.has(safe2) && !ssrModule.isBuffered?.(safe2) && ssrModule.canStream(safe2) && !ssrModule.isNoJs(safe2)) {
+      // PPR: the shell is baked bytes (static half only), the holes render now.
+      const pprShell = isPprShell ? readPprShell(dir, safe2, ssrModule) : null;
+      if (pprShell && !conditional) {
+        const nonce = nonceFor(ssrModule, safe2);
+        let headers: Record<string, any> = pageHeaders(ssrModule, safe2, nonce);
+        let status = 200;
+        if (hookCtx) {
+          const out = await ssrModule.runResponseHooks(hookCtx, new Response(null, { status, headers }));
+          status = out.status;
+          headers = webHeadersToNode(out);
+        }
+        res.statusCode = status;
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        cacheState(res, 'MISS');
+        for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+        addVary(res, 'Accept-Encoding');
+        const enc = pickEncoding(req);
+        let writePpr: (chunk: string) => void;
+        let donePpr: () => void;
+        if (enc) {
+          res.setHeader('Content-Encoding', enc);
+          const compressor = createCompressor(enc);
+          compressor.pipe(res);
+          let flushed = false;
+          writePpr = (chunk) => {
+            compressor.write(chunk);
+            if (!flushed) { flushed = true; compressor.flush(zlib.constants.Z_FULL_FLUSH); }
+          };
+          compressor.on('error', () => res.destroy());
+          donePpr = () => compressor.end();
+        } else {
+          writePpr = (chunk) => res.write(chunk);
+          donePpr = () => res.end();
+        }
+        await streamPprShell(ssrModule, safe2, pprShell, writePpr, (err) => {
+          console.error(`rosetack: ppr fill failed for ${safe2}:`, err instanceof Error ? err.message : err);
+        });
+        donePpr();
+        if (req.method === 'GET') {
+          const tags = tagsOf(renderStore, ssrModule);
+          if (tags.length) cacheIndex.record(safe2, tags, reqEpoch);
+        }
+        return;
+      }
+      if (!dev && !conditional && !broken.has(safe2) && !pprShell && !ssrModule.isBuffered?.(safe2) && ssrModule.canStream(safe2) && !ssrModule.isNoJs(safe2)) {
         const enc = pickEncoding(req);
         let status = 200;
         const nonce = nonceFor(ssrModule, safe2);

@@ -311,6 +311,21 @@ export interface CompileResult {
    *  reads state stays a runtime $cacheTag call and is not listed here. */
   cacheTags?: string[];
   /**
+   * `export const ppr = true` (or a route rule's `ppr: true`): partial
+   * prerendering. The build bakes the page's static shell; the dynamic holes
+   * (blocks reading $data/getContext/$query/a request-scoped store) stay
+   * placeholders and are rendered per request, only the hole content.
+   */
+  ppr?: boolean;
+  /** `ppr` resolved for this compiled file (a page export or a route rule) */
+  pprOn?: boolean;
+  /**
+   * The conservative hole analysis could not prove this route PPR-safe (a
+   * request read outside a recognisable block, a component, a mixed block):
+   * the build warns once and the route serves plain SSR - never a wrong page.
+   */
+  pprFallback?: string;
+  /**
    * per-request nonce policy instead of the hashed one. Never prerendered: a
    * baked file cannot carry a fresh nonce.
    */
@@ -741,8 +756,8 @@ function callifyStateReads(script: string, names: string[], rename?: Record<stri
  * each's key - evaluated inside the block, where the item shadows - is
  * rewritten after the scope opens.
  */
-const BLOCK_OPEN_RE = /^\s*#(?:if|each|await|key|snippet|boundary|island|defer)\b/;
-const BLOCK_CLOSE_RE = /^\s*\/(?:if|each|await|key|snippet|boundary|island|defer)\s*$/;
+const BLOCK_OPEN_RE = /^\s*#(?:if|each|await|key|snippet|boundary|island|defer|ppr)\b/;
+const BLOCK_CLOSE_RE = /^\s*\/(?:if|each|await|key|snippet|boundary|island|defer|ppr)\s*$/;
 const ELSE_BRANCH_RE = /^\s*:(?:else|then|catch|fallback)\b/;
 // Head shapes mirrored from parseBlockHead, so this pass and the block
 // machinery always agree on where the bindings are.
@@ -1424,6 +1439,12 @@ export interface RouteRule {
   headers?: Record<string, string>;
   cache?: { maxAge?: number; tags?: string[] };
   redirect?: string | { to: string; status?: number };
+  /**
+   * Partial prerendering: bake the page's static shell at build time, render
+   * its dynamic holes per request. Conflicts with `ssg` (both bake a whole
+   * document); allowed with `zero-js` (the holes ship as plain HTML).
+   */
+  ppr?: boolean;
 }
 
 export interface rosetackConfig {
@@ -2346,9 +2367,11 @@ async function compileComponentMemo(
   resolveFrom = filePath,
   imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null,
   ruleTagsExpr: string[] = [],
+  pprRule = false,
 ): Promise<CompileResult> {
   const key = compileMemoKey(filePath, publicDir, scopeKey, isApi, registry, plugins, resolveFrom)
-    + (ruleTagsExpr.length ? '|tags:' + JSON.stringify(ruleTagsExpr) : '');
+    + (ruleTagsExpr.length ? '|tags:' + JSON.stringify(ruleTagsExpr) : '')
+    + (pprRule ? '|ppr' : '');
   if (key) {
     const hit = __compileMemo.get(key);
     if (hit) return { ...hit };
@@ -2358,7 +2381,7 @@ async function compileComponentMemo(
       return { ...disk }; // shallow copy, exactly what an in-process hit returns
     }
   }
-  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry, resolveFrom, imageCtx, ruleTagsExpr);
+  const result = await compileComponent(filePath, publicDir, scopeKey, isApi, plugins, registry, resolveFrom, imageCtx, ruleTagsExpr, pprRule);
   if (key) {
     if (__compileMemo.size >= __memoCap) {
       const oldest = __compileMemo.keys().next().value;
@@ -2486,7 +2509,7 @@ function parseLimit(rawScript: string, filePath: string): { window: number; max:
   return { window: win, max: cap };
 }
 
-export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath, imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null, ruleTagsExpr: string[] = []): Promise<CompileResult> {
+export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath, imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null, ruleTagsExpr: string[] = [], pprRule = false): Promise<CompileResult> {
   let source = await fs.promises.readFile(filePath, 'utf-8');
   for (const p of plugins) {
     if (!p.transform) continue;
@@ -2642,6 +2665,13 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   // its GET body; a page combines it with render = 'ssg'/'isr'). Only a rule
   // conflict reads it for pages, so an app without rules is unchanged.
   const hasPrerender = /(?:^|\n)\s*export\s+(?:const|let|var)\s+prerender\s*=\s*true\b/.test(rawScript);
+  // `export const ppr = true`: partial prerendering (P2 -> P1). The page's
+  // static shell bakes; dynamic holes render per request. The compiler still
+  // validates the template conservatively below and may fall back to plain SSR.
+  const pprMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+ppr\s*=\s*(true|false)\s*;?/);
+  const ppr = pprMatch ? pprMatch[1] === 'true' : undefined;
+  // A route rule `ppr: true` opts in as well; a page's own `ppr = false` wins.
+  const pprOn = ppr !== false && (ppr === true || (pprRule && !isComponent && !isApi));
   const cacheMatch = rawScript.match(/(?:^|\n)\s*export\s+(?:const|let|var)\s+cache\s*=\s*(\d+)\s*;?/);
   const cacheSeconds = cacheMatch ? Number(cacheMatch[1]) : undefined;
   // Opt-in rate limit, per route: `export const limit = { window: 60, max: 20 }`.
@@ -3307,7 +3337,41 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
         ? `{__slotDefault(${JSON.stringify(fallback)})}`
         : '{__slot__}'), comps);
   const platformTemplate = ssrTemplate;
-  assertKnownDirectives(platformTemplate, filePath);
+  // PPR: the conservative hole analysis. `pprCtx` carries whether this file
+  // asks for partial prerendering and which names/components are request
+  // scoped; the file-level fallback is recorded for the build to warn about.
+  const pprComponents = new Set(
+    roseImports
+      .filter((r) => {
+        const abs = path.resolve(path.dirname(filePath), r.specifier);
+        const ent = registry.get(abs);
+        if (!ent) return true;
+        const target = [...registry.entries()].find(([, v]) => v === ent)?.[0] ?? abs;
+        return pprComponentReadsDynamic(target, registry);
+      })
+      .map((r) => r.name),
+  );
+  const pprAnalyzedNames = pprDynamicNames(rawScript, decls);
+  let pprFallback: string | undefined;
+  let pprTemplate = platformTemplate;
+  if (pprOn) {
+    // A <head> that reads request data would bake a title/description from the
+    // build's empty context. There is no hole mechanism in <head>, so the page
+    // degrades to plain SSR (one build warning) instead of baking a wrong head.
+    if (headContent.trim() && pprExprReads(headContent, pprAnalyzedNames)) {
+      pprFallback = 'the <head> block reads request data';
+    }
+    if (!pprFallback) {
+      const transformed = pprTransformRange(platformTemplate, 0, platformTemplate.length, {
+        names: pprAnalyzedNames,
+        components: pprComponents,
+      });
+      if (transformed.fallback) pprFallback = transformed.fallback;
+      else pprTemplate = transformed.text;
+    }
+  }
+  const finalTemplate = pprTemplate;
+  assertKnownDirectives(finalTemplate, filePath);
   // One file, one naming sequence: the internal {@const} thunk names restart here so they
   // are stable and reviewable in the emitted output.
   const plainConstDecls = new Set<string>();
@@ -3333,7 +3397,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   hoistedConstNames = new Set();
   hoistTopLevelConsts = true;
   plainConstNames = new Set(plainConstDecls);
-  const compiledTemplate = compileTemplate(platformTemplate, 'h', '__c', null, 0, true, comps);
+  const compiledTemplate = compileTemplate(finalTemplate, 'h', '__c', null, 0, true, comps);
   hoistTopLevelConsts = false;
   plainConstNames = new Set();
   // Capture and clear the module-level hoist state BEFORE any throw below: state left
@@ -3387,7 +3451,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     filePath,
     source,
     rawScript,
-    template: platformTemplate,
+    template: finalTemplate,
     eventBindings: wired.bindings.length,
     inlineEachHandlers: wired.inlineCount,
     bindHandlers: bindBindings.length + bindRowHandlers,
@@ -3462,6 +3526,9 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     style: scopedStyle,
     hasParams,
     hasPrerender,
+    ppr,
+    pprOn: pprOn ? true : undefined,
+    pprFallback,
     usesContext,
     usesStore,
     revalidate,
@@ -4140,7 +4207,7 @@ function expandKeyBlocks(template: string, filePath: string): string {
     const bodyStart = openEnd;
     // Bare candidates again: every nested opener is skipped by its true end,
     // so a head holding braces cannot mis-depth the walk.
-    const TOK_RE = /\{[#\/](?:key|if|each|boundary|island)\b/g;
+    const TOK_RE = /\{[#\/](?:key|if|each|boundary|island|ppr)\b/g;
     TOK_RE.lastIndex = bodyStart;
     let depth = 1;
     let closeAt = -1;
@@ -4191,7 +4258,7 @@ function expandKeyBlocks(template: string, filePath: string): string {
 function expandIfElseOnce(template: string): { template: string; changed: boolean } {
   // Open tokens are bare candidates: the walk advances each past its TRUE end
   // (blockOpenerEnd) because a head may hold braces - {#each [{id: 1}] as row} …
-  const TOK_RE = /\{#(?:if|each|boundary|island)\b|\{\/(?:if|each|boundary|island)\s*\}|\{:else(?:\s+if\s+[^}]*)?\}/g;
+  const TOK_RE = /\{#(?:if|each|boundary|island|ppr)\b|\{\/(?:if|each|boundary|island|ppr)\s*\}|\{:else(?:\s+if\s+[^}]*)?\}/g;
   let out = '';
   let pos = 0;
   let changed = false;
@@ -4891,8 +4958,8 @@ function expandAwaitBlocks(template: string, filePath: string): { template: stri
         hint: `write the branch on its own line inside the block:\n{#await ${expr.replace(/\s+(then|catch)\s+[A-Za-z_$][\w$]*\s*$/, '')}}\n  ...ending\n{:${inlineBranch[1]} ${inlineBranch[0].trim().split(/\s+/)[1]}}\n  ${inlineBranch[1] === 'then' ? 'fulfilled' : 'rejected'}\n{/await}`,
       });
     }
-    const blockOpenRe = /\{\#(if|each|boundary|island|await)\b/g;
-    const blockCloseRe = /\{\/(if|each|boundary|island|await)\}/g;
+    const blockOpenRe = /\{\#(if|each|boundary|island|await|ppr)\b/g;
+    const blockCloseRe = /\{\/(if|each|boundary|island|await|ppr)\}/g;
     const thenRe = /\{:then\b([^}]*)\}/g;
     const catchRe = /\{:catch\b([^}]*)\}/g;
     let d = 1;
@@ -5264,7 +5331,8 @@ export function rewriteServerIslandElements(template: string, filePath = '<templ
  * blockOpenerEnd, so its patterns may span braces: {#each [{id: 1}] as row}
  * has a head of " [{id: 1}] as row ".
  */
-function parseBlockHead(kind: 'if' | 'each' | 'boundary' | 'island' | 'snippet', head: string): string[] | null {
+function parseBlockHead(kind: 'if' | 'each' | 'boundary' | 'island' | 'snippet' | 'ppr', head: string): string[] | null {
+  if (kind === 'ppr') return head.trim() === '' ? [''] : null;
   if (kind === 'if') {
     const m = /^\s*([\s\S]+?)\s*$/.exec(head);
     return m ? [m[1]] : null;
@@ -5295,7 +5363,7 @@ function parseBlockHead(kind: 'if' | 'each' | 'boundary' | 'island' | 'snippet',
  * result until the cursor passes it, so a template is scanned once per level
  * instead of once per construct.
  */
-function findBlockFrom(src: string, kind: 'if' | 'each' | 'boundary' | 'island' | 'snippet', from: number): RegExpExecArray | null {
+function findBlockFrom(src: string, kind: 'if' | 'each' | 'boundary' | 'island' | 'snippet' | 'ppr', from: number): RegExpExecArray | null {
   const openCand = new RegExp(`\\{#${kind}\\b`, 'g');
   const closeRe = new RegExp(`\\{/${kind}\\}`, 'g');
   openCand.lastIndex = from;
@@ -5394,7 +5462,7 @@ function compileHead(head: string): string {
  * Adversarial probing found all three in one afternoon; a template compiler
  * that emits broken code silently is the worst failure mode it has.
  */
-const KNOWN_CLOSERS = new Set(['if', 'each', 'boundary', 'island', 'await', 'snippet']);
+const KNOWN_CLOSERS = new Set(['if', 'each', 'boundary', 'island', 'await', 'snippet', 'ppr']);
 const __blockResCache = new Map<string, { open: RegExp; close: RegExp }>();
 function blockCloseRes(kind: string): { open: RegExp; close: RegExp } {
   let hit = __blockResCache.get(kind);
@@ -5491,7 +5559,7 @@ function assertKnownDirectives(template: string, filePath: string): void {
       { file: filePath, line: lineAt(template, m), hint: 'rosetack templates support {#if}/{:else}, {#each} and {#boundary}' },
     );
   }
-  const OPENER_CAND = /\{#(if|each|boundary|island|await)\b/g;
+  const OPENER_CAND = /\{#(if|each|boundary|island|await|ppr)\b/g;
   while ((m = OPENER_CAND.exec(template))) {
     if (inRaw(m.index)) continue;
     const kind = m[1];
@@ -5603,6 +5671,337 @@ let sourceFilePath = '';
  *  prefix for server-island body keys, identical in the SSR and client modules. */
 let sourceScopeKey = '';
 
+/**
+ * Partial prerendering (PPR): the conservative hole analysis for a page that
+ * exports `ppr = true` (or a route rule sets `ppr: true`).
+ *
+ * What is a hole: any part of the template whose value can differ per
+ * request - a `$data` result, a `getContext()`/`$query()` read, a request
+ * scoped `$store`, a component that reads any of those. The analysis is
+ * conservative by design: when it cannot prove a request read lives in a
+ * localisable place (a raw <style>/<script> block that reads it), the whole
+ * page falls back to plain SSR with ONE build warning - the build never bakes
+ * a page that would lie.
+ *
+ * Granularity: the nearest BLOCK (element, component, {#if}/{#each}) is the
+ * hole. A block that reads request data anywhere becomes a hole whole (the
+ * fill run never descends static blocks); inside a static element only the
+ * dynamic child is wrapped, so a page's static chrome stays in the baked
+ * shell. A hole compiles to `{#ppr}...{/ppr}`, which at runtime is the
+ * existing if-marker adoption protocol pinned in place (see docs/ppr.md).
+ */
+const PPR_READ_RE = /\b(?:getContext|\$query|\$cookies|\$isLocal|\$sessionCookie|\$setCookie|\$store|\$data|\$db)\s*\(/;
+const PPR_VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+
+interface PprNode {
+  start: number;
+  end: number;
+  kind: 'text' | 'comment' | 'tag' | 'block' | 'ppr' | 'raw';
+  name?: string;
+  tagEnd?: number;
+  closeStart?: number;
+  broken?: boolean;
+}
+
+function pprMaskRaw(text: string): string {
+  let out = '';
+  let i = 0;
+  const raw = /<(style|script|noscript)\b[^>]*>/gi;
+  while (i < text.length) {
+    raw.lastIndex = i;
+    const m = raw.exec(text);
+    if (!m) { out += text.slice(i); break; }
+    out += text.slice(i, m.index);
+    const tag = m[1].toLowerCase();
+    const closeAt = text.toLowerCase().indexOf(`</${tag}`, m.index + m[0].length);
+    const gt = closeAt < 0 ? -1 : text.indexOf('>', closeAt);
+    const end = gt < 0 ? text.length : gt + 1;
+    out += text.slice(m.index, m.index + m[0].length) + text.slice(m.index + m[0].length, end).replace(/[^\n]/g, ' ');
+    i = end;
+  }
+  return out;
+}
+
+function pprMaskComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
+}
+
+/** Blank an explicit {#ppr}...{/ppr} range: those holes are already handled. */
+function pprMaskNestedHoles(text: string): string {
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    const open = text.indexOf('{#ppr}', pos);
+    if (open < 0) return out + text.slice(pos);
+    const close = text.indexOf('{/ppr}', open + 6);
+    if (close < 0) return out + text.slice(pos);
+    out += text.slice(pos, open) + ' '.repeat(close + 6 - open);
+    pos = close + 6;
+  }
+}
+
+/** Blank client-only attribute values (on:/bind:/use:/transition:/animate:): their
+ *  expressions wire the browser, they never contribute baked markup. */
+function pprMaskClientAttrs(text: string): string {
+  let out = '';
+  let i = 0;
+  const re = /\s(?:on:[a-z]+|bind:[a-z]+|use:[a-z-]+|transition:[a-z]+|animate:[a-z]+)\s*=\s*\{/g;
+  while (i < text.length) {
+    re.lastIndex = i;
+    const m = re.exec(text);
+    if (!m) { out += text.slice(i); break; }
+    out += text.slice(i, m.index);
+    const end = scanExprEnd(text, m.index + m[0].length - 1);
+    if (end < 0) { out += text.slice(m.index); break; }
+    out += m[0] + text.slice(m.index + m[0].length, end).replace(/[^\n]/g, ' ') + '}';
+    i = end + 1;
+  }
+  return out.length ? out : text;
+}
+
+function findElementClose(src: string, from: number, name: string): number {
+  const re = new RegExp(`<(/?)${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?=[\\s/>])`, 'gi');
+  re.lastIndex = from;
+  let depth = 1;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src))) {
+    const end = scanTagEnd(src, m.index);
+    if (end < 0) return -1;
+    if (m[1] === '/') {
+      depth--;
+      if (depth === 0) return m.index;
+    } else if (!/\/>$/.test(src.slice(m.index, end))) {
+      depth++;
+    }
+  }
+  return -1;
+}
+
+function splitPprNodes(src: string): PprNode[] {
+  const nodes: PprNode[] = [];
+  let i = 0;
+  const push = (node: PprNode) => { nodes.push(node); i = node.end; };
+  while (i < src.length) {
+    if (src.startsWith('<!--', i)) {
+      const end = src.indexOf('-->', i + 4);
+      push({ start: i, end: end < 0 ? src.length : end + 3, kind: 'comment' });
+      continue;
+    }
+    if (src[i] === '<') {
+      if (src[i + 1] === '/' || src[i + 1] === '!') {
+        const gt = src.indexOf('>', i);
+        push({ start: i, end: gt < 0 ? src.length : gt + 1, kind: 'text' });
+        continue;
+      }
+      const nm = /^<([a-zA-Z][\w-]*)/.exec(src.slice(i, i + 80));
+      if (!nm) { push({ start: i, end: i + 1, kind: 'text' }); continue; }
+      const name = nm[1];
+      const tagEnd = scanTagEnd(src, i);
+      if (tagEnd < 0) { push({ start: i, end: src.length, kind: 'text', broken: true }); continue; }
+      const openTag = src.slice(i, tagEnd);
+      if (/^(?:style|script|noscript)$/i.test(name)) {
+        const closeAt = src.toLowerCase().indexOf(`</${name.toLowerCase()}`, tagEnd);
+        const gt = closeAt < 0 ? -1 : src.indexOf('>', closeAt);
+        push({ start: i, end: gt < 0 ? src.length : gt + 1, kind: 'raw', name });
+        continue;
+      }
+      if (/\/>$/.test(openTag) || PPR_VOID.has(name.toLowerCase())) {
+        push({ start: i, end: tagEnd, kind: 'tag', name, tagEnd, closeStart: tagEnd });
+        continue;
+      }
+      const close = findElementClose(src, tagEnd, name);
+      if (close < 0) { push({ start: i, end: src.length, kind: 'tag', name, tagEnd, broken: true }); continue; }
+      const closeGt = src.indexOf('>', close);
+      push({ start: i, end: closeGt < 0 ? src.length : closeGt + 1, kind: 'tag', name, tagEnd, closeStart: close });
+      continue;
+    }
+    if (src[i] === '{') {
+      let block: PprNode | null = null;
+      for (const kind of ['ppr', 'if', 'each', 'boundary', 'island'] as const) {
+        if (!src.startsWith(`{#${kind}`, i)) continue;
+        const nx = src[i + 2 + kind.length] ?? '';
+        if (nx && !/[\s}]/.test(nx)) continue;
+        const m = findBlockFrom(src, kind, i);
+        if (!m || m.index !== i) continue;
+        const openEnd = blockOpenerEnd(src, i);
+        if (openEnd < 0) continue;
+        const end = i + m[0].length;
+        block = {
+          start: i, end, kind: kind === 'ppr' ? 'ppr' : 'block', name: kind,
+          tagEnd: openEnd, closeStart: end - (`{/${kind}}`).length,
+        };
+        break;
+      }
+      if (block) { push(block); continue; }
+    }
+    let j = i + 1;
+    while (j < src.length && src[j] !== '<' && src[j] !== '{') j++;
+    push({ start: i, end: j, kind: 'text' });
+  }
+  return nodes;
+}
+
+interface PprAnalysis {
+  names: Set<string>;
+  components: Set<string>;
+}
+
+/** Does this text read a request-scoped value, directly or through a dynamic name? */
+function pprExprReads(text: string, names: Set<string>): boolean {
+  const masked = pprMaskClientAttrs(pprMaskComments(pprMaskRaw(text)));
+  if (PPR_READ_RE.test(masked)) return true;
+  for (const span of templateExprSpans(masked)) {
+    const expr = maskCommentsAndStrings(span.expr);
+    if (PPR_READ_RE.test(expr)) return true;
+    for (const n of names) {
+      if (new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(expr)) return true;
+    }
+  }
+  return false;
+}
+
+/** Ask the same question about the OUTER text: explicit {#ppr} holes are already holes. */
+function pprNodeReads(src: string, names: Set<string>): boolean {
+  return pprExprReads(pprMaskNestedHoles(src), names);
+}
+
+const pprWrap = (src: string): string => `{#ppr}${src}{/ppr}`;
+
+function pprTransformRange(template: string, start: number, end: number, a: PprAnalysis): { text: string; fallback?: string } {
+  if (start >= end) return { text: '' };
+  const sub = splitPprNodes(template.slice(start, end));
+  let out = '';
+  let cursor = start;
+  for (const rel of sub) {
+    // Every offset a node carries is relative to the sliced text: shift the
+    // start/end AND the tag/block boundaries by the slice's origin.
+    const node: PprNode = {
+      ...rel,
+      start: rel.start + start,
+      end: rel.end + start,
+      ...(rel.tagEnd !== undefined ? { tagEnd: rel.tagEnd + start } : {}),
+      ...(rel.closeStart !== undefined ? { closeStart: rel.closeStart + start } : {}),
+    };
+    if (node.start > cursor) out += template.slice(cursor, node.start);
+    const r = pprTransformNode(template, node, a);
+    if (r.fallback) return { text: '', fallback: r.fallback };
+    out += r.text;
+    cursor = node.end;
+  }
+  if (cursor < end) out += template.slice(cursor, end);
+  return { text: out };
+}
+
+function pprTransformNode(template: string, node: PprNode, a: PprAnalysis): { text: string; fallback?: string } {
+  const raw = template.slice(node.start, node.end);
+  if (node.broken) return { text: raw, fallback: 'the template could not be split into blocks safely' };
+  if (node.kind === 'comment' || node.kind === 'ppr') return { text: raw };
+  if (node.kind === 'raw') {
+    if (pprNodeReads(raw, a.names)) return { text: raw, fallback: `a raw <${node.name}> block reads request data` };
+    return { text: raw };
+  }
+  if (node.kind === 'text') {
+    return { text: pprNodeReads(raw, a.names) ? pprWrap(raw) : raw };
+  }
+  if (node.kind === 'block') {
+    // A block is a fill-time skip boundary: anything dynamic inside makes the
+    // WHOLE block the hole (the fill run never descends a static block).
+    if (raw.includes('{#ppr}')) return { text: raw };
+    const openEnd = node.tagEnd ?? node.end;
+    const closeStart = node.closeStart ?? node.end;
+    const own = template.slice(node.start, openEnd);
+    if (pprNodeReads(raw, a.names) || pprNodeReads(own, a.names)) return { text: pprWrap(raw) };
+    // Recurse for DETECTION only: a dynamic child (a component, a $data read in
+    // text) under a static condition still forces the whole block to be a hole.
+    const inner = pprTransformRange(template, openEnd, closeStart, a);
+    if (inner.fallback) return { text: raw, fallback: inner.fallback };
+    if (inner.text.includes('{#ppr}')) return { text: pprWrap(raw) };
+    return { text: raw };
+  }
+  // tag: element or imported component
+  if (node.name && a.components.has(node.name)) return { text: pprWrap(raw) };
+  const openEnd = node.tagEnd ?? node.end;
+  const closeStart = node.closeStart ?? node.end;
+  // The element's OWN open tag reading request data is the nearest block for
+  // that read; a dynamic child alone is not (the child becomes the hole, the
+  // element's static content stays in the shell).
+  const own = template.slice(node.start, openEnd);
+  if (pprNodeReads(own, a.names)) return { text: pprWrap(raw) };
+  const inner = pprTransformRange(template, openEnd, closeStart, a);
+  if (inner.fallback) return { text: raw, fallback: inner.fallback };
+  return { text: template.slice(node.start, openEnd) + inner.text + template.slice(closeStart, node.end) };
+}
+
+/** Does an imported component (transitively) read request-scoped data? */
+const __pprDynamicComponents = new Map<string, boolean>();
+function pprComponentReadsDynamic(filePath: string, registry: RoseRegistry, seen = new Set<string>()): boolean {
+  const hit = __pprDynamicComponents.get(filePath);
+  if (hit !== undefined) return hit;
+  if (seen.has(filePath) || seen.size > 64) return true;
+  seen.add(filePath);
+  let source: string;
+  try { source = fs.readFileSync(filePath, 'utf-8'); } catch { return true; }
+  const parts = splitScriptBlocks(source);
+  const script = maskCommentsAndStrings(parts.script);
+  if (PPR_READ_RE.test(script)) { __pprDynamicComponents.set(filePath, true); return true; }
+  // A template read (getContext() in a span, a $store name) is dynamic too: a
+  // component renders synchronously inside its parent's render phase.
+  const rest = parts.rest.replace(/<style>[\s\S]*?<\/style>/g, '').replace(/<!--[\s\S]*?-->/g, '');
+  if (pprExprReads(rest, new Set())) { __pprDynamicComponents.set(filePath, true); return true; }
+  for (const m of script.matchAll(/import\s+(?:[\s\S]*?from\s*)?['"]([^'"]+\.rose)['"]/g)) {
+    const abs = path.resolve(path.dirname(filePath), m[1]);
+    const ent = registry.get(abs);
+    if (!ent) continue;
+    const target = [...registry.entries()].find(([, v]) => v === ent)?.[0];
+    if (target && pprComponentReadsDynamic(target, registry, seen)) { __pprDynamicComponents.set(filePath, true); return true; }
+  }
+  __pprDynamicComponents.set(filePath, false);
+  return false;
+}
+
+/**
+ * The dynamic-name set of a page/component script: `$data` names are always
+ * dynamic (their body fetches per render); other declarations are dynamic
+ * when their initializer/body reads request data or names an already-dynamic
+ * value (fixed point, so a derived value follows its source).
+ */
+function pprDynamicNames(rawScript: string, decls: Array<{ name: string; kind: string; expr: string }>): Set<string> {
+  const masked = maskCommentsAndStrings(rawScript);
+  const exprs = new Map<string, string[]>();
+  const add = (name: string, body: string) => {
+    const list = exprs.get(name) ?? [];
+    list.push(body);
+    exprs.set(name, list);
+  };
+  for (const d of decls) add(d.name, d.expr);
+  for (const m of masked.matchAll(/(?:^|[;}{\n])[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*/g)) {
+    const start = m.index + m[0].length;
+    const semi = masked.indexOf(';', start);
+    add(m[1], masked.slice(start, semi < 0 ? Math.min(masked.length, start + 2000) : semi));
+  }
+  for (const m of masked.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)) {
+    const open = masked.indexOf('{', m.index + m[0].length);
+    if (open < 0) continue;
+    const close = matchBracketMasked(masked, open);
+    if (close < 0) continue;
+    add(m[1], masked.slice(open, close + 1));
+  }
+  const names = new Set<string>();
+  for (const d of decls) if (d.kind === 'data') names.add(d.name);
+  for (let pass = 0; pass <= exprs.size + 1; pass++) {
+    let moved = false;
+    for (const [name, bodies] of exprs) {
+      if (names.has(name)) continue;
+      if (bodies.some((body) => PPR_READ_RE.test(body) || [...names].some((n) => new RegExp(`\\b${n}\\b`).test(body)))) {
+        names.add(name);
+        moved = true;
+      }
+    }
+    if (!moved) break;
+  }
+  return names;
+}
+
 function compileTemplate(
   template: string,
   acc: string,
@@ -5683,6 +6082,7 @@ function compileTemplate(
   const nextBoundary = ahead((from) => findBlockFrom(src, 'boundary', from));
   const nextIsland = ahead((from) => findBlockFrom(src, 'island', from));
   const nextSnippet = ahead((from) => findBlockFrom(src, 'snippet', from));
+  const nextPpr = ahead((from) => findBlockFrom(src, 'ppr', from));
   const nextExpr = ahead((from) => firstExprSpanFrom(src, from));
   const nextComp = ahead<{ index: number; tag: CompTag }>((from) => {
     const t = comps.size > 0 ? findCompTagFrom(src, from, comps) : null;
@@ -5711,11 +6111,13 @@ function compileTemplate(
     const compTag = nextComp()?.tag ?? null;
     const islandMatch = nextIsland();
     const snippetMatch = nextSnippet();
+    const pprMatch = nextPpr();
 
     const candidates: Array<{ type: string; match: RegExpExecArray; index: number; tag?: CompTag }> = [];
     if (ifMatch?.index !== undefined) candidates.push({ type: 'if', match: ifMatch, index: ifMatch.index });
     if (eachMatch?.index !== undefined) candidates.push({ type: 'each', match: eachMatch, index: eachMatch.index });
     if (boundaryMatch?.index !== undefined) candidates.push({ type: 'boundary', match: boundaryMatch, index: boundaryMatch.index });
+    if (pprMatch?.index !== undefined) candidates.push({ type: 'ppr', match: pprMatch, index: pprMatch.index });
     if (islandMatch?.index !== undefined) candidates.push({ type: 'island', match: islandMatch, index: islandMatch.index });
     if (snippetMatch?.index !== undefined) candidates.push({ type: 'snippet', match: snippetMatch, index: snippetMatch.index });
     if (exprMatch?.index !== undefined) candidates.push({ type: 'expr', match: exprMatch, index: exprMatch.index });
@@ -5853,6 +6255,21 @@ function compileTemplate(
         ? `try { $actionErrorOrThrow(); __bd${id} = __b${id}(${closes}); } catch (e) { $setBoundaryError(e); __bd${id} = ${fbBlock ? `__bf${id}(${closes})` : '$boundaryFallback(e)'}; }\n`
         : `try { __bd${id} = __b${id}(${closes}); } catch (e) { $setBoundaryError(e); __bd${id} = ${fbBlock ? `__bf${id}(${closes})` : JSON.stringify(BOUNDARY_FALLBACK)}; }\n`;
       result += `${acc} += __bd${id};\n`;
+      cursor = earliest.index + earliest.match[0].length;
+    } else if (earliest.type === 'ppr') {
+      // {#ppr}...{/ppr}: an explicit dynamic hole for a `ppr = true` page. The
+      // body compiles into a closure with its OWN closes array, so the hole's
+      // internal marker indices never join the outer sequence - the shell bake
+      // emits a marker PAIR here (placeholder between), and pprHole() at
+      // runtime decides: empty pair for the bake, the rendered body for a
+      // request, an adoptable if-marker pair on the client.
+      const [, , content] = earliest.match;
+      const before = src.slice(cursor, earliest.index);
+      if (before) result += emitChunk(before, acc, closes, scope);
+      const id = nextId();
+      const inner = compileTemplate(content.trim(), 'h', '__c', scope, depth + 1, effMarkers, comps, islandDepth, iidBase, rowExpr);
+      result += `const __ph${id} = (__c) => { let h = ''; ${inner} return h; };\n`;
+      result += `${acc} += pprHole(${closes}, __ph${id});\n`;
       cursor = earliest.index + earliest.match[0].length;
     } else if (earliest.type === 'snippet') {
       const [, name, params, content] = earliest.match;
@@ -6595,7 +7012,7 @@ function compileSlot(acc: string): string {
   return `${acc} += String(children);\n`;
 }
 
-const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, serverIsland, $island, beginServerIslands, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
+const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, serverIsland, $island, beginServerIslands, pprHole, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
 // Server-only cache invalidation helpers: kept out of RUNTIME_IMPORTS so the
 // client bundle never carries the tag machinery. Pages, middleware and API
 // routes all import them.
@@ -7166,9 +7583,26 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
     const rules = (config.routeRules ?? []).filter((r) => ruleMatches(r, info.pattern) || ruleMatches(r, info.routePath));
     return [...new Set(rules.flatMap((r) => r.cache?.tags ?? []))];
   };
+  const pprRuleForFile = (i: number): boolean => {
+    if (infos[i].isComponent || infos[i].isApi || infos[i].isLayout || infos[i].isMiddleware) return false;
+    const info = infos[i];
+    return (config.routeRules ?? []).some((r) => r.ppr === true && (ruleMatches(r, info.pattern) || ruleMatches(r, info.routePath)));
+  };
   const compiled = await Promise.all(
-    files.map((f, i) => compileComponentMemo(f, compilePublicDir, scopeKeys[i], infos[i].isApi, plugins, registry, mergedPaths[i], imageCtx, ruleTagsForFile(i)))
+    files.map((f, i) => compileComponentMemo(f, compilePublicDir, scopeKeys[i], infos[i].isApi, plugins, registry, mergedPaths[i], imageCtx, ruleTagsForFile(i), pprRuleForFile(i)))
   );
+  // A ppr page's LAYOUT chain is replayed on every render too: a layout that
+  // reads request data would bake one visitor's chrome into the shell. The
+  // conservative answer is a fallback to plain SSR (the build warns once).
+  for (let i = 0; i < infos.length; i++) {
+    const info = infos[i];
+    if (info.isLayout || info.isNotFound || info.isError || info.isApi || info.isMiddleware || info.isComponent) continue;
+    if (!compiled[i].pprOn || compiled[i].pprFallback) continue;
+    const dynamicLayout = layoutsOf(infos, i).find((li) => PPR_READ_RE.test(compiled[li].ssr || ''));
+    if (dynamicLayout !== undefined) {
+      compiled[i].pprFallback = `its layout ${path.basename(infos[dynamicLayout].filePath)} reads request data`;
+    }
+  }
   await esbuildWarm;
   // The convention, stated where it is decided: the table carries exactly the
   // rosetack_PUBLIC_* names that ARE SET.
@@ -7598,6 +8032,12 @@ if (typeof window !== 'undefined') {
         throw new RoseError('E-CONFIG-ROUTE', `${source}: route rule '${rule.pattern}' redirect status must be 301, 302, 303, 307 or 308`, { file: 'rosetack.config.js' });
       }
     }
+    if (rule.ppr !== undefined && typeof rule.ppr !== 'boolean') {
+      throw new RoseError('E-CONFIG-ROUTE', `${source}: route rule '${rule.pattern}' ppr must be true or false`, { file: 'rosetack.config.js', hint: 'ppr: true bakes the page shell at build time and renders its dynamic holes per request' });
+    }
+    if (rule.ppr === true && rule.render === 'ssg') {
+      throw new RoseError('E-ROUTE-RULES', `${source}: ppr conflicts with render = 'ssg' on '${rule.pattern}'`, { file: 'rosetack.config.js', hint: "ppr bakes the static shell and renders holes per request; ssg bakes the whole document - keep one, or use render = 'isr' if the page is fully static" });
+    }
   };
   for (let k = 0; k < (config.routeRules ?? []).length; k++) validateRouteRule(config.routeRules![k]!, `rosetack.config.js routeRules[${k}]`);
   // A page-level `export const render` outranks a config rule for the MODE;
@@ -7634,6 +8074,13 @@ if (typeof window !== 'undefined') {
     }
     if (c.needsClient && mode === 'zero-js') {
       throw new RoseError('E-ROUTE-RULES', `${info.filePath}: render = 'zero-js' conflicts with client-only code (${(c.clientReasons ?? ['needs the client']).join(' + ')})`, { file: info.filePath, hint: 'remove the client-only code, or choose another render mode' });
+    }
+    // PPR: partial prerendering bakes the static shell and renders dynamic
+    // holes per request. That is incompatible with a mode that bakes the WHOLE
+    // document (ssg), and with a mode that has no per-request renderer at all.
+    // zero-js is allowed: the holes ship as plain HTML, no script needed.
+    if (c.pprOn && mode === 'ssg') {
+      throw new RoseError('E-ROUTE-RULES', `${info.filePath}: export const ppr = true conflicts with render = 'ssg'`, { file: info.filePath, hint: "ppr bakes only the static shell and renders the dynamic holes per request; ssg bakes the whole document - keep one, or use render = 'isr' if the page needs no per-request content" });
     }
   };
   pages.forEach(({ i }) => assertNoConflict(i, modeOf(i)));
@@ -7844,11 +8291,12 @@ document.addEventListener('visibilitychange', function () {
       const ruleHeaders = rule?.headers ? `, ruleHeaders: ${JSON.stringify(rule.headers)}` : '';
       const ruleCache = rule?.cache?.maxAge !== undefined ? `, ruleCache: ${rule.cache.maxAge}` : '';
       const ruleTags = rule?.cache?.tags?.length ? `, ruleTags: ${JSON.stringify(rule.cache.tags)}` : '';
+      const pprFlag = compiled[i].pprOn && !compiled[i].pprFallback ? ', ppr: true' : '';
       const ruleRedirect = rule?.redirect ? `, ruleRedirect: ${JSON.stringify(typeof rule.redirect === 'string' ? { to: rule.redirect, status: 308 } : { status: 308, ...rule.redirect })}` : '';
       // Sliced mode: the pattern's inline-bundle file. A zero-JS route ships no
       // script at all, so it has no slice (its document boots nothing).
       const sliceFlag = sliced && !noJs ? `, slice: '${sliceKey(info.pattern)}'` : '';
-      return `{ pattern: '${info.pattern}', path: '${info.routePath}', render: ${compose(i)}, actions: ${actionMap ? `{ ${actionMap} }` : 'null'}${guardFlag}${csrFlag}${shellFlag}${bufferFlag}${signalFlag}${modeFlag}${ruleHeaders}${ruleCache}${ruleTags}${ruleRedirect}${sliceFlag} }`;
+      return `{ pattern: '${info.pattern}', path: '${info.routePath}', render: ${compose(i)}, actions: ${actionMap ? `{ ${actionMap} }` : 'null'}${guardFlag}${csrFlag}${shellFlag}${bufferFlag}${signalFlag}${modeFlag}${pprFlag}${ruleHeaders}${ruleCache}${ruleTags}${ruleRedirect}${sliceFlag} }`;
     })
     .join(',\n  ');
 
@@ -7862,7 +8310,7 @@ import { renderMarkdown } from './content-md.ts';
 ${appUsesAuth ? "import crypto from 'node:crypto';" : "// no route references __rosetackAuth: the node:crypto auth helpers are omitted, keeping the bundle edge-loadable"}
 ${appUsesNet ? "import * as __rosetackDgram from 'node:dgram';\nimport * as __rosetackNet from 'node:net';" : "// no route opens a network listener ($udp/$tcp/$listen): the node:dgram/node:net imports are omitted, keeping the bundle edge-loadable"}
 ${appUsesWs ? "import * as __rosetackHttp from 'node:http';\nimport * as __rosetackCrypto from 'node:crypto';" : "// no route opens a WebSocket server ($websocket): the node:http/node:crypto imports are omitted, keeping the bundle edge-loadable"}
-import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, takeCacheTags, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, beginServerIslands, resolveServerIslandsInline, flushServerIslands, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
+import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, takeCacheTags, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, beginServerIslands, resolveServerIslandsInline, flushServerIslands, pprBakeRun, pprFillRun, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
 export { __startNetwork, __stopNetwork };
 ${runtimePlugins.length > 0
     ? `import { hooks as __pluginHooks, hasRequestHooks as __hasRequestHooks, hasResponseHooks as __hasResponseHooks } from './plugins.js';`
@@ -7972,12 +8420,23 @@ export const routeParams = {
 
 // Routes whose component reads the request context (getContext()), mutates a shared store ($store()), reads the query ($query(), P0-1)
 export const dynamicRoutes = [
-  ${pages.filter(({ i }) => compiled[i].usesContext || compiled[i].cspNonce || compiled[i].buffer || compiled[i].controlSignal || compiled[i].needsClient).map(({ info }) => `'${info.routePath}'`).join(',\n  ')}
+  ${pages.filter(({ i }) => compiled[i].usesContext || compiled[i].cspNonce || compiled[i].buffer || compiled[i].controlSignal || compiled[i].needsClient || (compiled[i].pprOn && !compiled[i].pprFallback)).map(({ info }) => `'${info.routePath}'`).join(',\n  ')}
 ];
 
 // Routes that the prerender function should skip (not bake into static files).
 export const prerenderSkipRoutes = [
   ${pages.filter(({ i }) => compiled[i].usesContext || compiled[i].cspNonce || compiled[i].buffer || compiled[i].controlSignal || ['ssr', 'stream', 'buffered', 'csp'].includes(modeOf(i) ?? '')).map(({ info }) => `'${info.routePath}'`).join(',\n  ')}
+];
+// Partial prerendering: routePath -> true for pages whose STATIC SHELL bakes.
+// Such a route is in prerenderSkipRoutes too (its dynamic half is per-request),
+// and the host serves the baked shell and fills its holes - it must not full
+// render the route or skip the bake because of the request reads.
+export const pprRoutes = [
+  ${pages.filter(({ i }) => compiled[i].pprOn && !compiled[i].pprFallback).map(({ info }) => `'${info.routePath}'`).join(',\n  ')}
+];
+// ppr pages the conservative hole analysis refused: plain SSR + one build warning.
+export const pprFallbacks = [
+  ${pages.filter(({ i }) => compiled[i].pprOn && compiled[i].pprFallback).map(({ info, i }) => `{ path: '${info.routePath}', why: ${JSON.stringify(compiled[i].pprFallback)} }`).join(',\n  ')}
 ];
 // Render-mode map and rule metadata (headers, tags, redirect) used by the hosts.
 export const routeModes = [
@@ -7999,7 +8458,7 @@ export const apiPrerender = {
 
 
 export const revalidate = [
-  ${pages.filter(({ i }) => (compiled[i].revalidate !== undefined || modeOf(i) === 'isr') && !compiled[i].usesContext).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].revalidate ?? (ruleOf(i)?.cache?.maxAge ?? 60)} }`).join(',\n  ')}
+  ${pages.filter(({ i }) => (compiled[i].revalidate !== undefined || modeOf(i) === 'isr') && !compiled[i].usesContext && !compiled[i].pprOn).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].revalidate ?? (ruleOf(i)?.cache?.maxAge ?? 60)} }`).join(',\n  ')}
 ];
 
 // Per-request render memo (export const cache = N): a dynamic route's whole renderPage result is memoized for N seconds.
@@ -8009,7 +8468,7 @@ export const revalidate = [
 // another user's context, in the same slot. The revalidate list above
 // already refuses such a page; the memo did not, and now it does too.
 export const routeCaches = [
-  ${pages.filter(({ i }) => (compiled[i].cache !== undefined || modeOf(i) === 'ssr' || modeOf(i) === 'isr') && !compiled[i].usesContext).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].cache ?? (ruleOf(i)?.cache?.maxAge ?? 60)}, tags: ${JSON.stringify(ruleOf(i)?.cache?.tags ?? [])} }`).join(',\n  ')}
+  ${pages.filter(({ i }) => (compiled[i].cache !== undefined || modeOf(i) === 'ssr' || modeOf(i) === 'isr') && !compiled[i].usesContext && !compiled[i].pprOn).map(({ info, i }) => `{ pattern: '${info.pattern}', seconds: ${compiled[i].cache ?? (ruleOf(i)?.cache?.maxAge ?? 60)}, tags: ${JSON.stringify(ruleOf(i)?.cache?.tags ?? [])} }`).join(',\n  ')}
 ];
 
 // Opt-in rate limits (export const limit = { window, max }): enforced before a
@@ -8376,7 +8835,8 @@ export const routeHeaders = [
   ${pages.filter(({ i }) => compiled[i].headers || ruleOf(i)?.headers || modeOf(i) === 'ssr' || modeOf(i) === 'isr' || modeOf(i) === 'stream').map(({ info, i }) => {
     const cache = ruleOf(i)?.cache?.maxAge;
     const extra: Record<string, string> = {};
-    if (cache !== undefined && modeOf(i) !== 'ssg' && modeOf(i) !== 'isr') extra['cache-control'] = `public, max-age=${cache}`;
+    // A ppr document's body differs per request: never publish a max-age.
+    if (cache !== undefined && modeOf(i) !== 'ssg' && modeOf(i) !== 'isr' && !compiled[i].pprOn) extra['cache-control'] = `public, max-age=${cache}`;
     return `{ pattern: '${info.pattern}', headers: ${JSON.stringify({ ...(ruleOf(i)?.headers ?? {}), ...(compiled[i].headers ?? {}), ...extra })} }`;
   }).join(',\n  ')}
 ];
@@ -8591,7 +9051,7 @@ function routeClass(pathname) {
   for (const r of routeCaches) if (matchRoute(r.pattern, pathname)) { cache = r; break; }
   if (cache && ruleTags.length) cache = { ...cache, tags: ruleTags };
   if (ruleMode === 'csp') nonce = true;
-  c = { route, mode: ruleMode, redirect: ruleRedirect, stream, buffered, shell, noJs, nonce, headers, cache, lang, dir, slice: route ? (route.slice ?? null) : null };
+  c = { route, mode: ruleMode, redirect: ruleRedirect, stream, buffered, shell, noJs, nonce, headers, cache, lang, dir, slice: route ? (route.slice ?? null) : null, ppr: route ? (route.ppr === true) : false };
   if (__routeClass.size >= 2000) {
     const oldest = __routeClass.keys().next().value;
     if (oldest !== undefined) __routeClass.delete(oldest);
@@ -8745,6 +9205,35 @@ async function renderPageIsolated(pathname, form, options) {
       return { html: rendered.html, state, head: rendered.head, setCookies, status: actionStatus || 200, csr: route.csr !== false, shell: route.shell !== false, lang: docLang, dir: localeDir(docLang) };
   }
   return await notFoundPage(pathname);
+}
+
+// === PPR (partial prerendering) === The build bakes a ppr page's static shell
+// through renderPprShell; the request path calls renderPprFill, which
+// renders ONLY the hole content against the live request. The shell bytes are
+// the baked document itself (dist/<route>/index.html), so the static half is
+// never re-rendered at request time.
+/** The shell bake: holes become ⟦ppr⟧ placeholders. */
+export async function renderPprShell(pathname, form, options) {
+  const bake = await pprBakeRun(() => renderPage(pathname, form, options));
+  const page = bake.result;
+  // holes counts the placeholders: the same number every fill must supply.
+  return { ...page, pprHoles: bake.holes.length, pprBody: page.html };
+}
+
+/** Does this pathname match a route whose empty shell can be filled? */
+export function pprFor(pathname) {
+  const c = routeClass(pathname);
+  return c.ppr ? { ppr: true } : null;
+}
+
+/**
+ * The request-time half: render only the holes and report them in order.
+ * emit receives each hole's html as it renders (the server streams it into
+ * the baked shell); the returned STATE is request-accurate for the tail script.
+ */
+export async function renderPprFill(pathname, emit) {
+  const fill = await pprFillRun(() => renderPage(pathname), emit);
+  return { ...fill.result, pprHoles: fill.holes };
 }
 
 // Would renderPageStream handle this path? (matched route = stream, anything
@@ -10017,6 +10506,14 @@ export const navError = ${errIdx >= 0 ? `{ render: ${compose(errIdx)} }` : 'null
     const shown = parts.slice(0, 4).join(', ');
     const more = parts.length > 4 ? `, +${parts.length - 4} more files` : '';
     const message = `rosetack warning: ${allRoutes.size} routes ship zero JavaScript while their chain contains ${g.why} - ${shown}${more}`;
+    if (!opts.quiet) console.warn(message);
+    opts.onWarning?.(message);
+  }
+  // PPR fallbacks: the conservative hole analysis refused a ppr page, so it
+  // serves plain SSR. ONE warning names every such route (never a silent lie).
+  for (const { info, i } of pages) {
+    if (!compiled[i].pprOn || !compiled[i].pprFallback) continue;
+    const message = `rosetack warning: ${info.routePath} asked for ppr but its hole analysis could not prove the page safe (${compiled[i].pprFallback}) - the route serves plain SSR`;
     if (!opts.quiet) console.warn(message);
     opts.onWarning?.(message);
   }
