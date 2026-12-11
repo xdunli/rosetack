@@ -3565,7 +3565,9 @@ async function routesCmd(): Promise<void> {
       r.layer ? `layer:${r.layer}` : '',
     ].filter(Boolean);
     const tags = tagsOf(r);
-    console.log(`  ${modeOf(r).padEnd(10)} ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}${tags.length ? `  tags:${tags.join(',')}` : ''}`);
+    // One `tag:` per tag: a reader greps for a tag name and finds a line, and a
+    // tag that happens to be a prefix of another is not hidden inside the list.
+    console.log(`  ${modeOf(r).padEnd(10)} ${String(r.pattern).padEnd(24)} ${String(r.file ?? '').padEnd(34)} ${flags.join('  ')}${tags.map((t) => `  tag:${t}`).join('')}`);
   }
 }
 

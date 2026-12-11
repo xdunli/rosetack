@@ -18,7 +18,7 @@ rosetack routes [dir] --diff f   # compare with a saved --json (or - for stdin)
 | `MODE` | the compiled render strategy: `ssr`, `ssg`, `isr`, `stream`, `buffered`, `csp`, `zero-js`, or `api`. A page-level `export const render` or a matching `routeRules` entry wins; otherwise a baked document is `ssg`, a route that ships no runtime is `zero-js`, and the rest render live. |
 | `PATTERN` | the route pattern (`/blog/:id`). |
 | `FILE` | the source `.rose` file, relative to the project root. |
-| `FLAGS` | `api` / `csr` / `zero-JS`, the chain's JS bytes, `baked` or `params:…` or `dynamic`, `revalidate:N s`, a rate limit, `layer:…` for a page from a base layer, and `tags:…` for the cache tags the route declares. |
+| `FLAGS` | `api` / `csr` / `zero-JS`, the chain's JS bytes, `baked` or `params:…` or `dynamic`, `revalidate:N s`, a rate limit, `layer:…` for a page from a base layer, and one `tag:…` per cache tag the route declares. |
 
 ## JSON fields
 

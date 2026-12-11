@@ -1900,7 +1900,7 @@ assert(apiRoute && apiRoute.isApi === true && apiRoute.renderMode === null, 'rou
 const routesHuman = await run(['routes'], routesCmdDir);
 assert(routesHuman.code === 0, 'routes prints the human table');
 assert(/stream\s+\/docs\s+src[\\/]pages[\\/]docs\.rose/.test(routesHuman.out), 'the human table gained a mode column');
-assert(routesHuman.out.includes('tags:blog'), 'the human table gained a tags column');
+assert(routesHuman.out.includes('tag:blog') && routesHuman.out.includes('tag:posts'), 'the human table gained a per-tag column');
 const routesSnap = path.join(tmp, 'routes-snapshot.json');
 fs.writeFileSync(routesSnap, routesCmdJson.out);
 const routesSame = await run(['routes', '--diff', routesSnap], routesCmdDir);
