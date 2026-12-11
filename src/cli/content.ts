@@ -1,6 +1,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { isContentSchema, s, Schema } from "./content-schema.js";
 
 export interface ContentEntry {
@@ -149,9 +150,14 @@ function loadContentSchema(file: string): Schema<unknown> {
     // esbuild is a build-time dependency only: load it lazily so the edge
     // runtime bundle (which ships renderMarkdown from this module) never sees
     // it, nor a node:module import. This path runs on Node at build time.
+    // process.getBuiltinModule (Node 22.3+) is the primary route; the static
+    // createRequire import is the Bun/older-Node fallback, not a second copy
+    // of the module.
     const builtin = (process as NodeJS.Process & { getBuiltinModule?: (id: string) => { createRequire: (url: string) => (id: string) => unknown } }).getBuiltinModule;
-    if (!builtin) throw new Error("needs Node 22.3+ (process.getBuiltinModule)");
-    const req = builtin("module").createRequire(import.meta.url);
+    const requireFor = builtin
+      ? builtin("module").createRequire
+      : createRequire;
+    const req = requireFor(import.meta.url);
     const esbuild = req("esbuild") as { buildSync: (o: Record<string, unknown>) => { outputFiles?: Array<{ text: string }> } };
     const built = esbuild.buildSync({
       entryPoints: [file],
@@ -165,7 +171,7 @@ function loadContentSchema(file: string): Schema<unknown> {
     });
     const code = built.outputFiles![0]!.text;
     const mod: { exports: Record<string, unknown> } = { exports: {} };
-    const schemaRequire = builtin("module").createRequire(file);
+    const schemaRequire = requireFor(file);
     new Function("module", "exports", "require", code)(mod, mod.exports, (id: string) => {
       if (id === "rosetack/content" || id === "rosetack") return { s, Schema, default: s };
       return schemaRequire(id);

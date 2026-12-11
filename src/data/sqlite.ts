@@ -7,6 +7,7 @@
 import type { DataDriver, ExecuteResult } from './types.js';
 import { SerialQueue, normalizeParams } from './types.js';
 import { splitStatements } from './sql.js';
+import { detectRuntime, sqliteUnavailableHint } from '../runtime-env.js';
 
 interface SqliteStatement {
   run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
@@ -20,12 +21,6 @@ interface SqliteDatabase {
 }
 
 type DatabaseSyncCtor = new (file: string) => SqliteDatabase;
-
-const UNAVAILABLE_HINT =
-  'the SQLite driver needs node:sqlite, which ships with Node 22.5+ ' +
-  '(run `node --version`); no native dependency is involved. ' +
-  'Use the memory driver instead (ROSETACK_DB=:memory: or data.config.js `driver: "memory"`), ' +
-  'or upgrade Node.';
 
 async function loadDatabaseSync(): Promise<DatabaseSyncCtor> {
   // process.getBuiltinModule reaches a Node builtin with no `import()` in the
@@ -41,7 +36,7 @@ async function loadDatabaseSync(): Promise<DatabaseSyncCtor> {
     return mod.DatabaseSync;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    throw new Error(`RoseTack data: ${UNAVAILABLE_HINT} (${detail})`);
+    throw new Error(`RoseTack data: ${sqliteUnavailableHint(detectRuntime())} (${detail})`);
   }
 }
 

@@ -1416,6 +1416,11 @@ export interface rosetackConfig {
   pwa?: PwaInput;
   brotli?: BrotliConfig;
   csp?: CspConfig;
+  /**
+   * The runtime preset for dev/preview/serve: 'node' (the reference), 'bun'
+   * or 'deno'. Default: auto-detect. `--preset` on the CLI wins over this.
+   */
+  runtime?: 'node' | 'bun' | 'deno';
   /** Files a plugin reads at compile time (injected CSS, font maps...). Their
    *  mtimes join the compile memo key, so editing one recompiles the .rose
    *  files whose compiled output depends on it - BUG.md BB. Glob-less: list
@@ -1490,6 +1495,7 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
     pwa: (merged.pwa as PwaInput | undefined) ?? undefined,
     brotli: (merged.brotli as BrotliConfig | undefined) ?? undefined,
     csp: (merged.csp as CspConfig | undefined) ?? undefined,
+    runtime: (merged.runtime as rosetackConfig['runtime'] | undefined) ?? undefined,
     watch: (merged.watch as string[] | undefined) ?? undefined,
     stream: (merged.stream as { shellDelayMs?: number } | undefined) ?? undefined,
     server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,

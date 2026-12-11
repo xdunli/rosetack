@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as zlib from 'zlib';
 import { createHash } from 'crypto';
 import { createRequire } from 'module';
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import * as esbuild from 'esbuild';
 import { pathToFileURL, fileURLToPath } from 'url';
 import { promisify } from 'util';
@@ -29,6 +29,19 @@ import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
 import { createPluginContext } from './plugin-caps.js';
 import { Devtools, extractSerializedState, isLoopbackHost, redactUrl } from './devtools.js';
+import {
+  RUNTIME_CAPABILITIES,
+  denoServerSource,
+  effectiveCapabilities,
+  highResNow,
+  resolveRuntimePreset,
+  runtimeEnv,
+  runtimeLabel,
+  runtimeNotice,
+  type ResolvedRuntimePreset,
+  type RuntimeCapabilities,
+  type RuntimeEnv,
+} from '../runtime-env.js';
 
 import type * as ts from 'typescript';
 
@@ -361,13 +374,16 @@ async function writeIfChanged(file: string, content: string): Promise<void> {
   if (prev !== content) await fs.promises.writeFile(file, content);
 }
 
-async function build(): Promise<void> {
+async function build(planned?: RuntimePlan): Promise<void> {
   // Say WHICH tree is being compiled, out loud. A build that silently compiled a different
   // directory than the one on screen cost a downstream project a day of debugging …
   if (!asJson) {
     const realSrc = (() => { try { return fs.realpathSync(SRC_DIR); } catch { return SRC_DIR; } })();
     console.log(`build ${SRC_DIR}${realSrc === SRC_DIR ? '' : ` (realpath ${realSrc})`} -> ${OUT_DIR}`);
   }
+  // The runtime banner follows the tree line: the build's first line is its
+  // contract (tests and log scrapers read it), and the runtime is context.
+  const runtime = planned ?? runtimePlan();
   const minify = !devMode && !argv.includes('--no-minify');
   // --static-routes '/' ,'/admin' : force-bake the named routes even when the prerender
   // predicates skip them (a middleware wall, per-request state).
@@ -421,7 +437,7 @@ async function build(): Promise<void> {
       .replace('<div id="app"><!--rosetack:app--></div>', '<div id="app">\n    <!--rosetack:app-->\n  </div>')
       .replace('<script type="application/json" id="__rosetack_state">{}</script>', '<!--rosetack:tail-->')
       .replace('<title>RoseTack</title>', '<title>RoseTack</title>\n  <!--rosetack:head-->'));
-  if (!devMode) await writeBrotli(OUT_DIR, brotliQuality);
+  if (!devMode) await writeBrotli(OUT_DIR, brotliQuality, runtime.env);
   // --br-only: a desktop package ships the prerendered documents once, as their .br sibling
   // (a 2.3MB page + its 476KB copy becomes 476KB).
   if (argv.includes('--br-only') && !devMode) {
@@ -454,7 +470,7 @@ async function build(): Promise<void> {
       await generatePwaFiles(OUT_DIR, pwaOptions, mergedPublic ? path.dirname(mergedPublic) : SRC_DIR, await renderOfflineDocument(ssrModule, !!layers.resolve('src/pages/offline.rose')));
       // Head tags (manifest link + theme-color); registration rides the client bundle.
       await injectPwaIntoHtml(OUT_DIR, pwaOptions);
-      await writeBrotli(OUT_DIR, brotliQuality);
+      await writeBrotli(OUT_DIR, brotliQuality, runtime.env);
     } catch (e) {
       console.error('rosetack: PWA generation failed:', e instanceof Error ? e.message : String(e));
     }
@@ -559,7 +575,7 @@ parentPort.on('message', (file) => {
   };
 }
 
-async function writeBrotli(dir: string, quality = 11): Promise<void> {
+async function writeBrotli(dir: string, quality = 11, runtime = runtimeEnv()): Promise<void> {
   const targets: string[] = [];
   const walk = async (d: string): Promise<void> => {
     for (const e of await fs.promises.readdir(d, { withFileTypes: true })) {
@@ -585,7 +601,7 @@ async function writeBrotli(dir: string, quality = 11): Promise<void> {
   // Whether the worker pool is worth its ~80ms startup depends on how much work there is:
   // the in-process pool already runs on libuv's 4 threads …
   const size = Math.min(Math.max(2, os.cpus().length - 1), 12, Math.ceil(freshBytes / (4 * 1024 * 1024)));
-  if (size >= 2) {
+  if (size >= 2 && runtime.capabilities.workerThreads) {
     try {
       const pool = brotliPool(size, quality);
       for (const { file } of fresh) pool.run(file);
@@ -853,6 +869,41 @@ async function runPool(tasks: Array<() => Promise<void>>, limit: number): Promis
 function flagArg(name: string): string | undefined {
   const at = argv.indexOf(name);
   return at >= 0 ? argv[at + 1] : undefined;
+}
+
+interface RuntimePlan {
+  env: RuntimeEnv;
+  preset: ResolvedRuntimePreset;
+  capabilities: RuntimeCapabilities;
+}
+
+/**
+ * Detect the runtime once per command, resolve `--preset` / rosetack.config.js
+ * `runtime` against it, and say what is running. Capabilities are the
+ * intersection of what this runtime has and what the preset promises: a preset
+ * can narrow behaviour (no cluster under Bun), never pretend.
+ */
+function runtimePlan(configured?: unknown): RuntimePlan {
+  const env = runtimeEnv();
+  let preset: ResolvedRuntimePreset;
+  try {
+    preset = resolveRuntimePreset(flagArg('--preset') ?? configured, env.runtime);
+  } catch (err) {
+    throw new RoseError('E-CONFIG-RUNTIME', err instanceof Error ? err.message : String(err), {
+      file: configured !== undefined ? 'rosetack.config.js' : undefined,
+      hint: "set `runtime` (or --preset) to 'node', 'bun', 'deno' or 'auto'",
+    });
+  }
+  const capabilities = effectiveCapabilities(
+    env.capabilities,
+    preset.configured ? RUNTIME_CAPABILITIES[preset.preset] : undefined,
+  );
+  if (!asJson) {
+    console.log(`rosetack: runtime ${runtimeLabel(env)}${preset.configured ? ` (preset ${preset.preset})` : ''}`);
+    const notice = runtimeNotice(preset, env);
+    if (notice) console.warn(notice);
+  }
+  return { env, preset, capabilities };
 }
 
 async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeCookie = ''): Promise<string[]> {
@@ -1157,14 +1208,14 @@ function crossSiteWrite(req: any): { status: number; body: string } | null {
  * shapes - the greppable contract tests/test-cli asserts on.
  */
 function writeAccessLine(req: any, res: any, bytes: number, tag?: string, startedNs?: bigint): void {
-  const ms = Number(process.hrtime.bigint() - (startedNs ?? process.hrtime.bigint())) / 1e6;
+  const ms = Number(highResNow() - (startedNs ?? highResNow())) / 1e6;
   const dur = ms >= 1 ? `${ms.toFixed(3)}ms` : `${(ms * 1000).toFixed(0)}us`;
   console.log(`${new Date().toISOString().slice(0, 19)}Z${tag ? ` [${tag}]` : ''} ${req.method} ${req.url} ${res.statusCode} ${bytes}B ${dur}`);
 }
 
 function withAccessLog(handler: (req: any, res: any) => void, tag?: string): (req: any, res: any) => void {
   return (req, res) => {
-    const started = process.hrtime.bigint();
+    const started = highResNow();
     let bytes = 0;
     const write = res.write.bind(res);
     const end = res.end.bind(res);
@@ -2358,14 +2409,65 @@ function installServerLifecycle(
   };
   process.on('SIGINT', () => stop('SIGINT'));
   process.on('SIGTERM', () => stop('SIGTERM'));
-  process.on('message', (message: any) => {
-    if (message && message.type === 'rosetack:shutdown') stop(String(message.signal || 'SIGTERM'));
-  });
+  // Only a cluster worker has an IPC channel; a single-process Bun/Deno run
+  // has no 'message' event to subscribe to.
+  if (typeof (process as { send?: unknown }).send === 'function') {
+    process.on('message', (message: any) => {
+      if (message && message.type === 'rosetack:shutdown') stop(String(message.signal || 'SIGTERM'));
+    });
+  }
+}
+
+/**
+ * Watch the source tree. Recursive fs.watch is the fast path; a runtime whose
+ * node:fs lacks it gets a 500ms mtime poll, so dev still rebuilds instead of
+ * silently never seeing a save. Output trees are skipped in both modes.
+ */
+function watchSourceTree(
+  recursive: boolean,
+  onEvent: (event: string, filename: string | null) => void,
+): { close(): void } {
+  if (recursive) {
+    try {
+      return fs.watch(SRC_DIR, { recursive: true }, onEvent);
+    } catch (err) {
+      // A compat layer can advertise node:fs yet refuse the recursive flag.
+      console.warn(`rosetack: recursive watch failed (${err instanceof Error ? err.message : String(err)}) - polling instead`);
+    }
+  } else {
+    console.warn(`rosetack: recursive watch is unavailable on this runtime - polling ${SRC_DIR} every 500ms`);
+  }
+  const seen = new Map<string, number>();
+  const scan = (dir: string, report: boolean): void => {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (['node_modules', 'dist', '.git', '.rosetack', '.rosetack-build', '.rosetack-dev'].includes(entry.name)) continue;
+        scan(full, report);
+      } else if (SOURCE_EXT.has(path.extname(entry.name).toLowerCase())) {
+        try {
+          const mtime = fs.statSync(full).mtimeMs;
+          if (seen.get(full) === mtime) continue;
+          seen.set(full, mtime);
+          if (report) onEvent('change', path.relative(SRC_DIR, full));
+        } catch { /* vanished between readdir and stat */ }
+      }
+    }
+  };
+  scan(SRC_DIR, false);
+  const timer = setInterval(() => scan(SRC_DIR, true), 500);
+  timer.unref?.();
+  return { close: () => clearInterval(timer) };
 }
 
 async function dev(): Promise<void> {
   devMode = true;
   process.env.rosetack_DEV = '1';
+  let config: any = {};
+  try { config = await loadConfig(SRC_DIR); } catch { /* the build reports it */ }
+  const plan = runtimePlan(config.runtime);
   console.log(`🌹 RoseTack v${version()}${projectTag()} compiler ${compilerFingerprint()} dev server starting...`);
   // The panel exists only when the bind is loopback (the same host listenFree
   // will use), and `preview`/`serve` never construct it at all.
@@ -2378,7 +2480,7 @@ async function dev(): Promise<void> {
     : null;
   devtools?.startBuild([]);
   try {
-    await buildWithDevtoolsWarnings(build);
+    await buildWithDevtoolsWarnings(() => build(plan));
     devtools?.finishBuild(true, undefined, __compileCacheStats());
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -2392,7 +2494,7 @@ async function dev(): Promise<void> {
   }
 
   let timeout: any;
-  fs.watch(SRC_DIR, { recursive: true }, (_ev, filename) => {
+  watchSourceTree(plan.capabilities.recursiveWatch, (_ev, filename) => {
     // Build output must not retrigger the build: dist/ (prerendered HTML, bundles),
     // .rosetack-build/ (esbuild intermediates) …
     if (filename) {
@@ -2459,8 +2561,7 @@ async function dev(): Promise<void> {
     }
   } catch { /* a broken layer graph already failed the initial build */ }
 
-  let config: any = {};
-  try { config = await loadConfig(SRC_DIR); } catch { /* build already reported it */ }
+  // `config` was loaded at the top of dev(): reuse it (layers included).
   const serverOptions = resolveServerOptions({ https: tlsFromFlags() }, config.server ?? {});
   const timeouts = serverOptions.timeouts;
   serverWriteTimeout = timeouts.writeTimeout;
@@ -2482,9 +2583,11 @@ async function dev(): Promise<void> {
 }
 
 async function preview(): Promise<void> {
-  await build();
   let config: any = {};
   try { config = await loadConfig(SRC_DIR); } catch { /* build already reported it */ }
+  const plan = runtimePlan(config.runtime);
+  await build(plan);
+  if (plan.preset.preset === 'deno') { await serveDenoPreset(); return; }
   const serverOptions = resolveServerOptions({ https: tlsFromFlags() }, config.server ?? {});
   const timeouts = serverOptions.timeouts;
   serverWriteTimeout = timeouts.writeTimeout;
@@ -2502,6 +2605,49 @@ async function preview(): Promise<void> {
   });
 }
 
+/** Is an executable on PATH? (Used only to decide whether to start Deno.) */
+function commandAvailable(command: string): boolean {
+  const probe = spawnSync(command, ['--version'], { stdio: 'ignore' });
+  return probe.status === 0;
+}
+
+/**
+ * The Deno preset's launcher: write a Deno.serve entry beside dist/ and run it
+ * when Deno is installed. Without Deno the wrapper is still written, so the
+ * project can be served on a machine that has it, and the exact command is
+ * printed instead of a dead end.
+ */
+async function serveDenoPreset(): Promise<void> {
+  fs.mkdirSync(OUT_DIR, { recursive: true });
+  const wrapper = path.join(OUT_DIR, 'deno-serve.mjs');
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.ROSETACK_HOST || '127.0.0.1';
+  fs.writeFileSync(wrapper, denoServerSource({ port, hostname: host }));
+  const rel = path.relative(process.cwd(), wrapper) || wrapper;
+  const args = ['run', '--allow-net', '--allow-read', '--allow-env', rel];
+  if (!commandAvailable('deno')) {
+    console.log(`rosetack: wrote the Deno preset wrapper ${rel}`);
+    console.log(`rosetack: Deno is not on PATH - run: deno ${args.join(' ')}`);
+    return;
+  }
+  console.log(`rosetack: starting the Deno preset - deno ${args.join(' ')}`);
+  const child = spawn('deno', args, {
+    stdio: 'inherit',
+    env: { ...process.env, PORT: String(port), ROSETACK_HOST: host },
+  });
+  await new Promise<void>((resolve) => {
+    child.on('error', (err) => {
+      console.error('rosetack: could not start deno:', err.message);
+      process.exitCode = 1;
+      resolve();
+    });
+    child.on('exit', (code, signal) => {
+      process.exitCode = code ?? (signal ? 1 : 0);
+      resolve();
+    });
+  });
+}
+
 async function serve(): Promise<void> {
   if (!fs.existsSync(path.join(OUT_DIR, 'server.js'))) {
     console.error(`rosetack: ${OUT_DIR} has no server.js - run rosetack build first`);
@@ -2512,11 +2658,21 @@ async function serve(): Promise<void> {
   // exit 0 after the worker failed.
   const cliTls = tlsFromFlags();
   if (cliTls) resolveServerOptions({ https: cliTls });
-  const cluster = (await import('node:cluster')).default as any;
-  cluster.schedulingPolicy = cluster.SCHED_RR;
+  // The config decides the runtime preset too, so it is loaded before the
+  // cluster split; the worker reuses it instead of importing it twice.
+  let serveConfig: any = {};
+  let serveConfigError: unknown = null;
+  try { serveConfig = await loadConfig(SRC_DIR, devMode ? 'development' : 'production'); } catch (err) { serveConfigError = err; }
+  const plan = runtimePlan(serveConfig.runtime);
+  // Deno gets its own Web-standard entry (Deno.serve + the edge handler):
+  // node:cluster and the CLI's socket lifecycle do not exist there.
+  if (plan.preset.preset === 'deno') { await serveDenoPreset(); return; }
+  const clusterEnabled = plan.capabilities.cluster;
+  const cluster = clusterEnabled ? (await import('node:cluster')).default as any : null;
+  if (cluster) cluster.schedulingPolicy = cluster.SCHED_RR;
   const os = await import('node:os');
-  const workers = Math.max(1, Number(process.env.rosetack_WORKERS) || os.cpus().length);
-  if (cluster.isPrimary) {
+  const workers = clusterEnabled ? Math.max(1, Number(process.env.rosetack_WORKERS) || os.cpus().length) : 1;
+  if (cluster && cluster.isPrimary) {
     const port = await freePort(Number(process.env.PORT) || 3000);
     for (let i = 0; i < workers; i++) cluster.fork({ PORT: String(port) });
     cluster.on('message', (worker: any, msg: any) => {
@@ -2557,16 +2713,15 @@ async function serve(): Promise<void> {
     return;
   }
   
-  process.on('disconnect', () => process.exit(0));
- 
+  if (cluster) process.on('disconnect', () => process.exit(0));
+
   let servicePlugins: any[] = [];
-  let serveConfig: any = {};
-  try {
-    serveConfig = await loadConfig(SRC_DIR, devMode ? 'development' : 'production');
+  // serveConfig was loaded before the cluster split (the runtime preset needs it).
+  if (serveConfigError) {
+    console.error('rosetack: rosetack.config.js failed to load for the serve hooks:', serveConfigError instanceof Error ? serveConfigError.message : String(serveConfigError));
+  } else {
     setExtraCsp(serveConfig.csp?.connectSrc ?? '', serveConfig.csp?.imgSrc ?? '');
-    servicePlugins = serveConfig.plugins.filter((p: any) => p && p.onServe);
-  } catch (err) {
-    console.error('rosetack: rosetack.config.js failed to load for the serve hooks:', err instanceof Error ? err.message : String(err));
+    servicePlugins = (serveConfig.plugins ?? []).filter((p: any) => p && p.onServe);
   }
   const serverOptions = resolveServerOptions({ https: cliTls }, serveConfig.server ?? {});
   const timeouts = serverOptions.timeouts;
@@ -2637,7 +2792,7 @@ async function serve(): Promise<void> {
   };
   const server = createHttpServer(async (req: any, res: any) => {
     let bytesWritten = 0;
-    const started = process.hrtime.bigint();
+    const started = highResNow();
     trackResponseWrites(res, timeouts.writeTimeout);
     if ((req.url || '').startsWith('/__rosetack_store')) return storeStream(req, res);
     try {
@@ -3744,4 +3899,4 @@ else if (cmd === 'pqc') void import('../pqc/cli.js').then((m) => m.pqcCmd(argv.s
 else if (cmd === 'db') void import('../data/cli.js').then((m) => m.dbCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'ui') void import('../roseui/cli.js').then((m) => m.roseuiCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'prompt') console.log(AI_PROMPT);
-else console.log('Usage: rosetack dev|build|preview|serve|routes|new|check|export|db|prompt [dir] [--json] [--static] [--no-minify] [--strict-port] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --no-cache (or ROSETACK_NO_COMPILE_CACHE=1) skips the persistent compile cache in .rosetack/cache/compile; --strict-port binds the asked port or exits instead of hopping; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin; `pqc <keygen|seal|open|sign|verify|inspect|migrate|info>` manages post-quantum keys and data migration; `db <migrate|status|generate> [name] [dir]` applies, reports or diffs the built-in data layer migrations)');
+else console.log('Usage: rosetack dev|build|preview|serve|routes|new|check|export|db|prompt [dir] [--json] [--static] [--no-minify] [--strict-port] [--preset node|bun|deno] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --preset selects the runtime preset (default: auto-detect, also settable as `runtime` in rosetack.config.js); --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --no-cache (or ROSETACK_NO_COMPILE_CACHE=1) skips the persistent compile cache in .rosetack/cache/compile; --strict-port binds the asked port or exits instead of hopping; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin; `pqc <keygen|seal|open|sign|verify|inspect|migrate|info>` manages post-quantum keys and data migration; `db <migrate|status|generate> [name] [dir]` applies, reports or diffs the built-in data layer migrations)');
