@@ -277,7 +277,15 @@ Other state helpers:
 
 - `let theme = $persist('light')` persists one state key in browser storage;
 - `$setState('key', value)` updates a named signal across component boundaries;
-- `$store()` provides server-side shared state for dynamic runtimes.
+- `$store()` provides server-side shared state for dynamic runtimes;
+- `$shared(initial)` shares one reactive store across every island on a page (see [docs/shared-store.md](docs/shared-store.md)).
+
+## Authentication
+
+`$auth` signs sessions with HMAC-SHA256 and writes/reads them through an
+HttpOnly cookie (`$auth.signSession` / `verifySession` / `login` /
+`logout` / `user` / `requireUser`), keyed on `ROSETACK_AUTH_SECRET` with a
+dev temporary-key fallback. See [docs/auth.md](docs/auth.md).
 
 ### Content collections
 

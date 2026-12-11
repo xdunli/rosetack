@@ -2768,6 +2768,74 @@ export function applyStorePatch(name: string, value: unknown): void {
  * Values must be JSON-serializable: the transport serializes them, exactly
  * like the state patch that already rides in every document.
  */
+let __sharedSeq = 0;
+
+/**
+ * A cross-island reactive store. Every `$shared()` call creates one box keyed
+ * by a stable id (`__shared:1`, `__shared:2` ... in declaration order), stored
+ * in the same signal map `$state`/`$store` use - so it serializes with
+ * `serializeState()` and resumes with `resumeState()` exactly like any signal.
+ *
+ * The same `$shared()` value shared by every island on the page (one
+ * declaration, imported or captured by each island) is one instance: writes in
+ * any island fan out to every subscriber (wire() effects reading `{s.get()}`,
+ * plus `s.subscribe(fn)` listeners). SSR ships the value once in the document
+ * state script; clients resume it and then keep one live instance.
+ *
+ * Values must be JSON-serializable (the same limit as $store): functions,
+ * class instances, DOM nodes and other opaque values are stored as `null`.
+ */
+/** A value may cross the SSR boundary and the islands only if it is plain
+ *  JSON data: null / boolean / number / string / arrays / plain objects of
+ *  the same. Functions, Dates, class instances, Map / Set and DOM nodes are
+ *  rejected explicitly. */
+function isSharedValue(value: unknown): boolean {
+  if (value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') return true;
+  if (typeof value !== 'object' || value === undefined) return false;
+  if (Array.isArray(value)) return value.every(isSharedValue);
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const k of Object.keys(value as Record<string, unknown>)) {
+    if (!isSharedValue((value as Record<string, unknown>)[k])) return false;
+  }
+  return true;
+}
+
+export function $shared<T>(initial: T): {
+  get(): T;
+  set(v: T): void;
+  subscribe(fn: () => void): () => void;
+} {
+  if (!isSharedValue(initial)) throw new Error('[rosetack] $shared: only JSON-serializable values may be stored');
+  const id = `__shared:${++__sharedSeq}`;
+  const e = entry(id, initial);
+  return {
+    get: () => {
+      if (currentEffect) {
+        e.subs.add(currentEffect);
+        if (trackingDeps) trackingDeps.add(e);
+      }
+      return e.value as T;
+    },
+    set: (v: T) => {
+      if (Object.is(v, e.value)) return;
+      if (!isSharedValue(v)) throw new Error('[rosetack] $shared: only JSON-serializable values may be stored');
+      e.value = v;
+      const prevEffect = currentEffect;
+      const prevTracking = trackingDeps;
+      currentEffect = null;
+      trackingDeps = null;
+      for (const fn of [...e.subs] as Subscriber[]) fn();
+      currentEffect = prevEffect;
+      trackingDeps = prevTracking;
+    },
+    subscribe: (fn: () => void) => {
+      e.subs.add(fn);
+      return () => { e.subs.delete(fn); };
+    },
+  };
+}
+
 export function $store<T>(name: string, initial: T): { get(): T; set(v: T): void; update(fn: (v: T) => T): void } {
   let entry = STORES.get(name);
   if (!entry) {
@@ -3575,6 +3643,237 @@ export function $setCookie(name: string, value: string, opts: { path?: string; m
   const ctx = getContext() as Record<string, unknown>;
   const bag = (ctx.__rosetackSetCookies ??= []) as string[];
   if (!bag.includes(header)) bag.push(header);
+}
+
+/** Session cookie name $auth defaults to; override with $auth.cookieName or per call. */
+const DEFAULT_AUTH_COOKIE = 'session';
+
+function isNode(): boolean {
+  return typeof process !== 'undefined' && typeof process.versions?.node === 'string';
+}
+
+
+
+/** node:crypto on a Node host (the global `crypto` there is WebCrypto, which
+ *  has no HMAC). Returns null on edge / bundled / browser runtimes. */
+function nodeCrypto(): any {
+  if (!isNode()) return null;
+  try { return (import.meta as any).createRequire(import.meta.url)('node:crypto'); } catch { return null; }
+}
+
+/** Constant-time equality for two same-typed buffers. Falls back to a manual
+ *  XOR loop outside Node (edge / bundlers without node:crypto). */
+function constantTimeEqual(a: Buffer | Uint8Array, b: Buffer | Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  if (isNode() && typeof Buffer.from !== 'undefined' && typeof (crypto as any).timingSafeEqual === 'function') {
+    return (crypto as any).timingSafeEqual(a, b);
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+/** base64url without padding. */
+function b64url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return (typeof btoa === 'function' ? btoa : (s: string) => Buffer.from(s, 'latin1').toString('base64'))(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function b64urlDecode(input: string): Uint8Array {
+  let base64 = input.replace(/-/g, '+').replace(/_/g, '/');
+  while (base64.length % 4) base64 += '=';
+  if (isNode()) return new Uint8Array(Buffer.from(base64, 'base64'));
+  try { return new Uint8Array([...atob(base64)].map((c) => c.charCodeAt(0))); } catch { return new Uint8Array(); }
+}
+
+/** Resolve the signing secret: explicit argument > ROSETACK_AUTH_SECRET >
+ *  a temporary random key in dev (warning, invalidates on restart) >
+ *  a clear error in production. */
+function resolveAuthSecret(opts: { secret?: string }): { secret: string; source: 'arg' | 'env' | 'dev-temporary' } {
+  if (opts.secret) return { secret: opts.secret, source: 'arg' as const };
+  const env = typeof process !== 'undefined' && process.env ? (process.env as Record<string, string>) : {};
+  const fromEnv = env.ROSETACK_AUTH_SECRET;
+  if (fromEnv) return { secret: fromEnv, source: 'env' as const };
+  if (env.rosetack_DEV === '1') {
+    const tmp = isNode() ? (crypto as any).randomBytes(32) : (() => { const a = new Uint8Array(32); if (typeof crypto?.getRandomValues === 'function') crypto.getRandomValues(a); return a; })();
+    console.warn('[rosetack] $auth: ROSETACK_AUTH_SECRET is unset - issuing a temporary random key; all sessions are invalidated on restart');
+    const hex = Array.from(tmp as unknown as number[], (b: number) => b.toString(16).padStart(2, '0')).join('');
+    return { secret: hex, source: 'dev-temporary' };
+  }
+  throw new Error('[rosetack] $auth: no signing secret - set ROSETACK_AUTH_SECRET (or pass { secret }) before calling $auth.signSession / $auth.login / $auth.verifySession');
+}
+
+interface AuthCallOpts {
+  secret?: string;
+  ttlSeconds?: number;
+  path?: string;
+  maxAge?: number;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+  secure?: boolean;
+  httpOnly?: boolean;
+}
+
+/** Session helpers built on HMAC-SHA256 and $sessionCookie. Server-side only:
+   signSession / verifySession / login / logout / user / requireUser.
+   On the client $auth degrades to the SSR-injected read-only snapshot
+   (__rosetack_auth_user) plus $auth.refresh() navigation. */
+export const $auth: {
+  cookieName: string;
+  /** Sign `payload` into `payload.sig` token with an `exp` at `now + ttlSeconds`. */
+  signSession(payload: Record<string, unknown>, opts?: AuthCallOpts): string;
+  /** Verify a token, returning its payload or null (tampered / expired / malformed). Constant-time signature compare. */
+  verifySession<T = Record<string, unknown>>(token: string, opts?: { secret?: string }): T | null;
+  /** Set-Cookie the signed session onto `res` (default cookie name `session`, httpOnly / SameSite=Lax / Path=/). */
+  login(res: any, payload: Record<string, unknown>, opts?: AuthCallOpts): void;
+  /** Clear the session cookie on `res`. */
+  logout(res: any, opts?: { path?: string; cookieName?: string }): void;
+  /** Read + verify the session cookie from `request`; null when absent or invalid. */
+  user(request: Request, opts?: { secret?: string }): Record<string, unknown> | null;
+  /** Throw ActionError(401) when there is no valid session, else return its payload. */
+  requireUser(request: Request, opts?: { secret?: string }): Record<string, unknown>;
+} = (() => {
+  const cookieName = DEFAULT_AUTH_COOKIE;
+
+  const secretOf = (o: { secret?: string } = {}) => resolveAuthSecret(o).secret;
+
+  const signSession = (payload: Record<string, unknown>, o: AuthCallOpts = {}): string => {
+    const secret = secretOf(o);
+    const ttl = Math.max(0, Number(o.ttlSeconds ?? 86400));
+    const body = { ...payload, exp: Date.now() + ttl * 1000 };
+    const payloadBytes = new TextEncoder().encode(JSON.stringify(body));
+    const nc = nodeCrypto();
+    const sig = nc
+      ? new Uint8Array(nc.createHmac('sha256', secret).update(payloadBytes).digest())
+      : hmacSha256Sync(new TextEncoder().encode(secret), payloadBytes);
+    return b64url(payloadBytes) + '.' + b64url(sig);
+  };
+
+  const verifySession = <T = Record<string, unknown>>(token: string, o: { secret?: string } = {}): T | null => {
+    const secret = secretOf(o);
+    const dot = token.lastIndexOf('.');
+    if (dot < 1) return null;
+    const payloadPart = token.slice(0, dot);
+    const sigPart = token.slice(dot + 1);
+    const payloadBytes = b64urlDecode(payloadPart);
+    const nc = nodeCrypto();
+    const expect: Uint8Array = nc
+      ? new Uint8Array(nc.createHmac('sha256', secret).update(payloadBytes).digest())
+      : hmacSha256Sync(new TextEncoder().encode(secret), payloadBytes);
+    try {
+      if (!constantTimeEqual(b64urlDecode(sigPart), expect)) return null;
+    } catch { return null; }
+    let data: { exp?: number } & Record<string, unknown>;
+    try { data = JSON.parse(new TextDecoder().decode(b64urlDecode(payloadPart))) as { exp?: number } & Record<string, unknown>; } catch { return null; }
+    if (typeof data.exp !== 'number' || data.exp < Date.now()) return null;
+    return data as T;
+  };
+
+  const setCookieOn = (res: any, header: string): void => {
+    const h = res.headers;
+    if (h && typeof h.append === 'function') h.append('set-cookie', header);
+    else if (h && typeof h.set === 'function') h.set('set-cookie', header);
+    else if (Array.isArray(h)) (h as [string, string][]).push(['set-cookie', header]);
+  };
+
+  const login = (res: any, payload: Record<string, unknown>, o: AuthCallOpts = {}): void => {
+    const token = signSession(payload, { secret: o.secret, ttlSeconds: o.ttlSeconds });
+    setCookieOn(res, $sessionCookie(cookieName, token, { path: o.path ?? '/', maxAge: o.maxAge, sameSite: o.sameSite, secure: o.secure, httpOnly: o.httpOnly ?? true }));
+  };
+
+  const logout = (res: any, o: { path?: string; cookieName?: string } = {}): void => {
+    setCookieOn(res, $sessionCookie(o.cookieName ?? cookieName, '', { maxAge: 0, path: o.path ?? '/', sameSite: 'Lax', httpOnly: true }));
+  };
+
+  const user = (request: Request, o: { secret?: string } = {}): Record<string, unknown> | null => {
+    const token = $cookies(request)[cookieName];
+    if (!token) return null;
+    return verifySession(token, o);
+  };
+
+  const requireUser = (request: Request, o: { secret?: string } = {}): Record<string, unknown> => {
+    const u = user(request, o);
+    if (!u) throw new ActionError('Unauthorized', 401);
+    return u;
+  };
+
+  return { cookieName, signSession, verifySession, login, logout, user, requireUser };
+})();
+
+// Sync HMAC-SHA256 for runtimes without node:crypto and without
+// SubtleCrypto (e.g. some bundled clients). Pure JS, constant-time-compare safe.
+function hmacSha256Sync(key: Uint8Array, data: Uint8Array): Uint8Array {
+  const blockSize = 64;
+  const opad = new Uint8Array(blockSize);
+  const ipad = new Uint8Array(blockSize);
+  const k = key.length > blockSize ? sha256Sync(key) : key;
+  for (let i = 0; i < k.length; i++) { opad[i] = k[i] ^ 0x5c; ipad[i] = k[i] ^ 0x36; }
+  for (let i = k.length; i < blockSize; i++) { opad[i] = 0x5c; ipad[i] = 0x36; }
+  const inner = new Uint8Array(ipad.length + data.length);
+  inner.set(ipad); inner.set(data, ipad.length);
+  const outer = new Uint8Array(opad.length + sha256Sync(inner).length);
+  outer.set(opad); outer.set(sha256Sync(inner), opad.length);
+  return sha256Sync(outer);
+}
+
+/** SHA-256 (FIPS 180-4), pure JS - no node:crypto, no SubtleCrypto, so the
+ *  runtime stays edge-loadable. */
+function sha256Sync(data: Uint8Array): Uint8Array {
+  const bytes = [...data];
+  const bitLen = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  for (let i = 7; i >= 0; i--) bytes.push((bitLen >> (i * 8)) & 0xff);
+  const K = [
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+  ];
+  let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+  for (let i = 0; i < bytes.length; i += 64) {
+    const w = new Array(64);
+    for (let j = 0; j < 16; j++) w[j] = (bytes[i+j*4]<<24)|(bytes[i+j*4+1]<<16)|(bytes[i+j*4+2]<<8)|bytes[i+j*4+3];
+    for (let j = 16; j < 64; j++) {
+      const s0 = ((w[j-15]>>>7)|(w[j-15]<<25)) ^ ((w[j-15]>>>18)|(w[j-15]<<14)) ^ (w[j-15]>>>3);
+      const s1 = ((w[j-2]>>>17)|(w[j-2]<<15)) ^ ((w[j-2]>>>19)|(w[j-2]<<13)) ^ (w[j-2]>>>10);
+      w[j] = (w[j-16] + s0 + w[j-7] + s1) | 0;
+    }
+    let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,hh=h7;
+    for (let j = 0; j < 64; j++) {
+      const S1 = ((e>>>6)|(e<<26)) ^ ((e>>>11)|(e<<21)) ^ ((e>>>25)|(e<<7));
+      const ch = (e & f) ^ (~e & hh);
+      const temp1 = (hh + S1 + ch + K[j] + w[j]) | 0;
+      const S0 = ((a>>>2)|(a<<30)) ^ ((a>>>13)|(a<<19)) ^ ((a>>>22)|(a<<10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) | 0;
+      hh=g; g=f; f=e; e=(d + temp1)|0; d=c; c=b; b=a; a=(temp1 + temp2)|0;
+    }
+    h0=(h0+a)|0; h1=(h1+b)|0; h2=(h2+c)|0; h3=(h3+d)|0; h4=(h4+e)|0; h5=(h5+f)|0; h6=(h6+g)|0; h7=(h7+hh)|0;
+  }
+  const out = new Uint8Array(32);
+  const put = (v: number, o: number) => { out[o] = v >>> 24; out[o+1] = (v >>> 16) & 0xff; out[o+2] = (v >>> 8) & 0xff; out[o+3] = v & 0xff; };
+  put(h0,0); put(h1,4); put(h2,8); put(h3,12); put(h4,16); put(h5,20); put(h6,24); put(h7,28);
+  return out;
+}
+
+/** The SSR-injected, read-only auth snapshot the client reads without an extra request.
+ *  The server entry sets it from `$auth.user(request)` during render; the client
+ *  bootstrap picks it up from the document's state. */
+export const __rosetack_authUser = sharedCell<Record<string, unknown> | null>('__rosetack_auth_user', null);
+
+/** Client-side read of the SSR-injected auth snapshot (zero requests). */
+export function authUser(): Record<string, unknown> | null {
+  return __rosetack_authUser.value;
+}
+
+/** Client-side refresh: re-navigate the current route so the SSR gate re-runs. */
+export function authRefresh(): Promise<void> {
+  return refresh();
 }
 
 /** The Set-Cookie values $setCookie collected for this request, or null.
