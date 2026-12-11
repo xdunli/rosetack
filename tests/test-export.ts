@@ -8781,14 +8781,17 @@ h2 { font-size: 40px; }
     mkdirSync(join(sRoot, 'src/pages'), { recursive: true });
     writeFileSync(join(sRoot, 'src/pages/h.rose'), `<script>
   let items = $state(['a']);
+  let nums = $state([1]);
   function add() { setItems([...items(), 'new']); }
   function pre() { setItems(['top', ...items()]); }
+  function pushNum() { setNums([...nums(), 42]); }
 </script>
 <button on:click={add}>a</button>
 <button on:click={pre}>p</button>
+<button on:click={pushNum}>n</button>
 `);
     const needles: Array<[string, string, string[]]> = [
-      ['android', 'app/src/main/java/dev/rosetack/app/pages/HPage.kt', ['items = ((items as List<Any?>) + listOf("new")).map { it.toString() };', 'items = (listOf("top") + (items as List<Any?>)).map { it.toString() };']],
+      ['android', 'app/src/main/java/dev/rosetack/app/pages/HPage.kt', ['items = ((items as List<Any?>) + listOf("new")).map { it.toString() };', 'items = (listOf("top") + (items as List<Any?>)).map { it.toString() };', 'nums = (nums as List<Int>) + listOf(42);']],
       ['cpp', 'src/pages/HPage.cpp', ['rose_append(app.v("items"), "new")', 'rose_prepend(app.v("items"), "top")']],
       ['java', 'src/main/java/dev/rosetack/app/pages/HPage.java', ['RoseTheme.append(', 'RoseTheme.prepend(']],
       ['dotnet', 'Pages/HPage.cs', ['RoseTheme.Append(app.V("items"), "new")', 'RoseTheme.Prepend(app.V("items"), "top")']],

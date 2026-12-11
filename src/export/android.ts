@@ -5527,14 +5527,18 @@ function coerceTypedAssignments(text: string, stateTypes: Map<string, string>): 
     if (!r) return null;
     if (t === 'String') return /\.toString\(\)$/.test(r) ? null : `${name} = (${r}).toString()`;
     // Only a spread/append goes through List<Any?>: a `.map { }` the page wrote
-    // already answers the field's element type.
-    if (t === 'List<String>' && /as List<Any\?>|listOf\(/.test(r)) return `${name} = (${r}).map { it.toString() }`;
-    if (t === 'List<Map<String, Any?>>') return `${name} = (${r}).mapNotNull { it as? Map<String, Any?> }`;
+    // already answers the field's element type. The coercion's own output still
+    // matches `listOf(`/`as List<Any?>` inside, so an already-coerced value must
+    // be left alone - this pass rescans until nothing changes.
+    if (t === 'List<String>' && !/\)\.map \{ it\.toString\(\) \}$/.test(r) && /as List<Any\?>|listOf\(/.test(r)) return `${name} = (${r}).map { it.toString() }`;
+    if (t === 'List<Map<String, Any?>>') return /\)\.mapNotNull \{ it as\? Map<String, Any\?> \}$/.test(r) ? null : `${name} = (${r}).mapNotNull { it as? Map<String, Any?> }`;
     // Numbers and booleans are only narrowed when the value arrives untyped; a
-    // plain `count = count + 1` keeps the arithmetic the page wrote.
-    if (t === 'Int' && /\brose(?:Get|Index|Mul|Num)\(/.test(r)) return `${name} = ((roseNum(${r})).toInt())`;
-    if (t === 'Double' && /\brose(?:Get|Index|Mul|Num)\(/.test(r)) return `${name} = roseNum(${r})`;
-    if (t === 'Boolean' && /\brose(?:Get|Index)\(/.test(r)) return `${name} = roseTruth(${r})`;
+    // plain `count = count + 1` keeps the arithmetic the page wrote. Each
+    // coercion is idempotent: its own output still matches the pattern it was
+    // spelled from, and this pass rescans until nothing changes.
+    if (t === 'Int' && !/^\(\(roseNum\([\s\S]*\)\)\.toInt\(\)\)$/.test(r) && /\brose(?:Get|Index|Mul|Num)\(/.test(r)) return `${name} = ((roseNum(${r})).toInt())`;
+    if (t === 'Double' && !/^roseNum\([\s\S]*\)$/.test(r) && /\brose(?:Get|Index|Mul|Num)\(/.test(r)) return `${name} = roseNum(${r})`;
+    if (t === 'Boolean' && !/^roseTruth\([\s\S]*\)$/.test(r) && /\brose(?:Get|Index)\(/.test(r)) return `${name} = roseTruth(${r})`;
     return null;
   });
 }
@@ -6409,10 +6413,17 @@ function translateBodyRaw(body: string, file: string, stateNames: string[], warn
   // the Kotlin append/prepend through listOf …
   body = rewriteSpreadWrites(
     body,
-    (kind, key, list, item) =>
-      kind === 'append'
-        ? `${key} = (${list} as List<Any?>) + listOf(${item})`
-        : `${key} = listOf(${item}) + (${list} as List<Any?>)`,
+    (kind, key, list, item) => {
+      const t = stateTypes.get(key);
+      // A typed non-string list field keeps its own element type (so List<Int>
+      // stays List<Int> instead of List<Any?> that cannot be assigned back).
+      // List<String> and List<Any?> go through List<Any?> and the typed
+      // coercion below adds `.map { it.toString() }`.
+      const cast = /^List<(?:Int|Double|Boolean)>$/.test(t ?? '') ? `as ${t}` : 'as List<Any?>';
+      return kind === 'append'
+        ? `${key} = (${list} ${cast}) + listOf(${item})`
+        : `${key} = listOf(${item}) + (${list} ${cast})`;
+    },
     // The auto-setter form (`setItems([...items(), 'new'])`) rides the
     // same spelling - it is what real handlers write.
     (setter) => {
