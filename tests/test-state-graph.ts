@@ -229,4 +229,20 @@ const installDom = (): void => {
   assert(removed, 'first false condition clears stale SSR content');
 }
 
+// ---- the state size budget ------------------------------------------------
+{
+  const rt = await import('../src/runtime/index.ts');
+  rt.setState('small', { a: 1 });
+  assert(rt.serializeState().includes('"small"'), 'a small snapshot serializes normally');
+  // A big value crosses the default 1 MiB budget: the document must ship EMPTY
+  // state rather than a multi-megabyte inline blob (or a truncated, corrupt one).
+  rt.setState('big', 'x'.repeat(1_200_000));
+  assert(rt.serializeState() === '{}', 'an oversized snapshot ships as an empty state');
+  process.env.ROSETACK_STATE_MAX_BYTES = '0';
+  assert(rt.serializeState().includes('"big"'), 'ROSETACK_STATE_MAX_BYTES=0 disables the cap');
+  process.env.ROSETACK_STATE_MAX_BYTES = '4000000';
+  assert(rt.serializeState().includes('"big"'), 'a raised cap admits the same snapshot');
+  delete process.env.ROSETACK_STATE_MAX_BYTES;
+}
+
 console.log(`\nAll state graph checks passed - ${checks} assertions.`);

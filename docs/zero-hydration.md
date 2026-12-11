@@ -709,3 +709,14 @@ npx tsx tests/test-each-adopt.ts
 npx tsx tests/test-state-graph.ts
 npx tsx tests/test-effect-deps.ts
 ```
+
+## The state size budget
+
+The document's state script is inline, so an oversized value assigned to
+`$state` (a huge table, a base64 blob) would inflate every response and every
+ISR file. Past `ROSETACK_STATE_MAX_BYTES` (1 MiB by default) the document ships
+with an empty snapshot and the client starts from a fresh render - exactly what
+it does when a snapshot is absent. The value is never truncated: a half-written
+array would be corrupt. The server logs one warning naming the size. Setting the
+variable to `0` disables the cap, and large data belongs in `$data` or `$kv`,
+which are fetched rather than inlined.

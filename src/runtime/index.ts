@@ -2755,8 +2755,40 @@ type StateGraphNode = StateGraphTag | number | string | boolean | null;
 type StateGraphDocument = { __rosetackGraph: 1; root: Record<string, StateGraphNode> };
 
 /** Escape `<` so a serialized state script can never close its own element. */
+/**
+ * A document's serialized state rides inline in the HTML, so an oversized value
+ * (a 200k-row data table assigned to $state, a base64 blob) would inflate every
+ * response and every ISR file. The cap is a byte budget, not a semantic limit:
+ * past it the document ships with an EMPTY state and resumes from a fresh
+ * render, which is exactly what the client does when a snapshot is absent.
+ * Silent truncation would be worse - a half-serialized array is corrupt.
+ *
+ * `ROSETACK_STATE_MAX_BYTES` overrides the default (1 MiB); `0` disables the cap
+ * for a deployment that deliberately ships large snapshots.
+ */
+const DEFAULT_STATE_MAX_BYTES = 1024 * 1024;
+let stateOversizeWarned = false;
+function stateMaxBytes(): number {
+  const raw = typeof process !== 'undefined' ? process.env?.ROSETACK_STATE_MAX_BYTES : undefined;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_STATE_MAX_BYTES;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_STATE_MAX_BYTES;
+}
 function safeStateJson(value: unknown): string {
-  return JSON.stringify(value).replace(/</g, '\\u003c');
+  const json = JSON.stringify(value).replace(/</g, '\\u003c');
+  const max = stateMaxBytes();
+  if (max > 0 && json.length > max) {
+    if (!stateOversizeWarned) {
+      stateOversizeWarned = true;
+      console.warn(
+        `rosetack: the serialized state is ${json.length} bytes, past ROSETACK_STATE_MAX_BYTES=${max} - ` +
+        'the document ships with no snapshot and the client starts fresh. Keep large data out of $state ' +
+        '(use $data or $kv), or raise the cap.',
+      );
+    }
+    return '{}';
+  }
+  return json;
 }
 
 /**
