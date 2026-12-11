@@ -425,9 +425,11 @@ async function tryHot(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (enc) {
     res.setHeader('Content-Encoding', enc);
     const body = await encodedBodyAsync(entry, enc);
+    res.setHeader('Content-Length', String(body.length));
     res.end(body);
     writeAccessLine(req, res, body.length);
   } else {
+    res.setHeader('Content-Length', String(entry.raw.length));
     res.end(entry.raw);
     writeAccessLine(req, res, entry.raw.length);
   }
@@ -771,9 +773,11 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
   if (enc) {
     res.setHeader('Content-Encoding', enc);
     const body = encodedBody(entry, enc);
+    res.setHeader('Content-Length', String(body.length));
     res.end(body);
     writeAccessLine(req, res, body.length);
   } else {
+    res.setHeader('Content-Length', String(entry.raw.length));
     res.end(entry.raw);
     writeAccessLine(req, res, entry.raw.length);
   }
@@ -900,10 +904,12 @@ const server = createHttpServer(async (req, res) => {
         ? pickEncoding(raw, accept)
         : null;
       const body = enc ? await encodedBodyAsync(memo, enc) : raw;
+      // The bytes are fully buffered, so the length is known: without it Node frames
+      // the response as chunked, which reads as a stream on the wire.
       if (enc) {
         res.setHeader('Content-Encoding', enc);
-        res.setHeader('Content-Length', String(body.length));
       }
+      res.setHeader('Content-Length', String(body.length));
       if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, memo, etag, reqGen);
       res.end(body);
       writeAccessLine(req, res, body.length);

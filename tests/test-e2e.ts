@@ -116,6 +116,14 @@ const dom = new JSDOM(classic, {
 const { document } = dom.window;
 
 const tick = () => new Promise((r) => setTimeout(r, 20));
+// A navigation finishes when its route module and head markers are applied, which
+// is not a fixed time: a busy machine (another suite exporting in parallel) blows
+// past a single 20ms tick. Wait for the condition, then assert on it - a real
+// failure still fails, it just stops being a coin flip.
+const waitFor = async (cond: () => boolean, ms = 5000): Promise<void> => {
+  const until = Date.now() + ms;
+  while (Date.now() < until && !cond()) await tick();
+};
 
 await tick();
 
@@ -186,7 +194,7 @@ assert(!/<title|<meta/i.test(unmarked), 'no head content leaks outside the strea
 assert(/rel="icon"[^>]*href="data:image\/png;base64,/.test(html), 'inline favicon served in <head>');
 
 aboutLink.click();
-await tick();
+await waitFor(() => document.title === 'About RoseTack - RoseTack');
 assert(document.body.textContent!.includes('About RoseTack'), 'client-side nav rendered /about');
 assert(document.body.textContent!.includes('File-system routing with nested layouts'), '$data resolved on the client');
 assert(dom.window.location.pathname === '/about', 'URL updated via pushState');
@@ -199,7 +207,7 @@ assert(document.querySelector('img.rmark')?.getAttribute('src')?.startsWith('dat
 
 const homeLink = [...document.querySelectorAll('nav a')].find((a) => a.getAttribute('href') === '/')!;
 homeLink.click();
-await tick();
+await waitFor(() => document.title === 'RoseTack');
 assert(document.querySelector('p strong')!.textContent === '0', 'per-route state reset on navigation home');
 assert(document.title === 'RoseTack', 'layout <title> restored on navigation home');
 assert(document.querySelector('meta[name="description"]') === null, 'page meta removed when leaving /about');
@@ -471,6 +479,7 @@ assert(sdom.window.document.title === 'Admin - RoseTack', 'the client applies th
 const blogRes = await fetch(BASE + '/blog/3');
 assert(blogRes.status === 200, 'the content route serves with 200');
 assert(blogRes.headers.get('transfer-encoding') !== 'chunked', 'a zero-JS route is buffered, never streamed');
+assert(blogRes.headers.get('content-length') !== null, 'a zero-JS route declares its Content-Length');
 const blogHtml = await blogRes.text();
 assert(blogHtml.includes('<title>Not found - RoseTack blog</title>'), 'the buffered zero-JS document carries its full <head> inline');
 assert(blogHtml.includes('Blog Post #<!--\u27e6m:0\u27e7-->3'), 'the zero-JS document carries the rendered route');
@@ -482,6 +491,7 @@ const feedRes = await fetch(BASE + '/feed');
 assert(feedRes.status === 200, 'GET /feed -> 200');
 const feedHtml = await feedRes.text();
 assert(feedRes.headers.get('transfer-encoding') !== 'chunked', 'the zero-JS dynamic route is buffered, never streamed (its <head> must be complete)');
+assert(feedRes.headers.get('content-length') !== null, 'the zero-JS dynamic route declares its Content-Length');
 assert(feedHtml.includes('The dynamic half'), 'the DB rows are in the first response (read per request, not baked)');
 assert(feedHtml.includes('Hello RoseTack'), 'every row of the query is in the document');
 assert(feedHtml.includes('ada'), 'the row author is in the document');
@@ -550,8 +560,13 @@ const wire304 = await rawGet('/blog/1', { 'if-none-match': etag! });
 assert(wire304.status === 304, 'If-None-Match -> 304');
 assert(wire304.body.length === 0, 'the 304 carries no body');
 
+const wireBuffered = await rawGet('/blog/3');
+assert(wireBuffered.headers['content-length'] === String(wireBuffered.body.length), 'a buffered page declares its exact Content-Length on the wire (identity)');
+assert(wireBuffered.headers['transfer-encoding'] === undefined, 'a buffered page is not chunked on the wire (identity)');
 const wireStream = await rawGet('/blog/3', { 'accept-encoding': 'gzip' });
 assert(wireStream.headers['content-encoding'] === 'gzip', 'the buffered content route is compressed');
+assert(wireStream.headers['content-length'] === String(wireStream.body.length), 'the compressed buffered page declares the compressed Content-Length on the wire');
+assert(wireStream.headers['transfer-encoding'] === undefined, 'the compressed buffered page is not chunked on the wire');
 const wireStreamDoc = gunzipSync(wireStream.body).toString();
 assert(!wireStreamDoc.includes('id="__rosetack_state"'), 'the buffered zero-JS+gzip document carries no state script');
 assert((wireStreamDoc.match(/<script/g) || []).length === 0, 'the buffered zero-JS+gzip document carries no scripts');

@@ -128,10 +128,17 @@ async function sendHtml(req: any, res: any, status: number, html: string, extraH
     return;
   }
   const enc = devMode ? null : pickEncoding(req, Buffer.byteLength(html));
+  // The document is complete before the first byte leaves, so say how long it is:
+  // without Content-Length Node frames the body as Transfer-Encoding: chunked,
+  // which is indistinguishable on the wire from a real stream (and costs caches
+  // and download progress their size). A streamed page never comes through here.
   if (enc) {
+    const body = await compressAsync(enc, html);
     res.setHeader('Content-Encoding', enc);
-    res.end(await compressAsync(enc, html));
+    res.setHeader('Content-Length', String(body.length));
+    res.end(body);
   } else {
+    res.setHeader('Content-Length', String(Buffer.byteLength(html)));
     res.end(html);
   }
 }

@@ -14,6 +14,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import * as zlib from 'node:zlib';
+import { request } from 'node:http';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { cleanupTmp, rmTree } from './cleanup.mjs';
@@ -556,6 +557,18 @@ const takePort = async (fixed) => {
   });
 };
 
+/** Raw HTTP, so the assertions see the wire framing (transfer-encoding, content-length) Node wrote. */
+const rawGet = (base, pathname, headers = {}) => new Promise((resolve, reject) => {
+  const where = new URL(base);
+  const req = request({ host: where.hostname, port: Number(where.port), path: pathname, headers }, (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+  });
+  req.on('error', reject);
+  req.end();
+});
+
 const hooksDir = path.join(tmp, 'hooked');
 fs.mkdirSync(path.join(hooksDir, 'src', 'pages', 'api'), { recursive: true });
 fs.writeFileSync(path.join(hooksDir, 'rosetack.config.js'), `
@@ -639,6 +652,27 @@ try {
   assert(stored.status === 200 && stored.headers.get('x-plugin-hits') === '1', 'onResponse runs on the streamed path (status + headers, before the first flush)');
   const missing = await fetch(hookBase + '/nope');
   assert(missing.status === 404 && missing.headers.get('x-plugin-hits') === '1', 'onResponse runs on the buffered 404 render');
+  // A buffered document is complete before its first byte leaves: it must declare its
+  // length instead of falling back to chunked framing (which reads as a stream on the
+  // wire and costs caches/download progress their size). /nope is the buffered 404
+  // render; /store is streamed, and a real stream must stay chunked.
+  const bufferedIdentity = await rawGet(hookBase, '/nope', { 'accept-encoding': 'identity' });
+  assert(
+    bufferedIdentity.headers['content-length'] === String(bufferedIdentity.body.length) && bufferedIdentity.headers['transfer-encoding'] === undefined,
+    `a buffered HTML page declares its exact Content-Length and is not chunked (cl=${bufferedIdentity.headers['content-length']}, body=${bufferedIdentity.body.length}B, te=${bufferedIdentity.headers['transfer-encoding']})`,
+  );
+  const bufferedGzip = await rawGet(hookBase, '/nope', { 'accept-encoding': 'gzip' });
+  assert(
+    bufferedGzip.headers['content-encoding'] === 'gzip'
+      && bufferedGzip.headers['content-length'] === String(bufferedGzip.body.length)
+      && bufferedGzip.headers['transfer-encoding'] === undefined,
+    `the compressed buffered page declares the compressed Content-Length and is not chunked (cl=${bufferedGzip.headers['content-length']}, body=${bufferedGzip.body.length}B, te=${bufferedGzip.headers['transfer-encoding']})`,
+  );
+  const streamedPage = await rawGet(hookBase, '/store');
+  assert(
+    streamedPage.headers['transfer-encoding'] === 'chunked' && streamedPage.headers['content-length'] === undefined,
+    `a streamed page stays chunked with no Content-Length (te=${streamedPage.headers['transfer-encoding']}, cl=${streamedPage.headers['content-length']})`,
+  );
 } finally {
   prev.kill();
 }
