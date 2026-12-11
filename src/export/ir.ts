@@ -192,7 +192,14 @@ export function parseRose(source: string, file = '<template>', platform?: string
   // Comments are removed BEFORE the block split: a comment that mentions `<style>` (or
   // quotes a tag) must not be mistaken for the real block …
   const sourceResolved = resolveCommentBlocks(source, platform ?? 'web', warnings, file);
-  let rest = sourceResolved.replace(/<!--[\s\S]*?-->/g, '');
+  // A SERVER island is a web-only streaming construct: every non-web target
+  // degrades it to plain markup - its content renders inline, buffered, exactly
+  // like the element it wraps. (The same rewrite the web compiler runs makes the
+  // two spellings one construct; here it only needs to unwrap.)
+  let rest = sourceResolved
+    .replace(/<Island\b(?:[^>"']|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\{[\s\S]*?\})*>/g, '')
+    .replace(/<\/Island>/g, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
   const take = (tag: 'script' | 'style' | 'head'): string | null => {
     const re = new RegExp(`<${tag}(\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`);
     const m = re.exec(rest);

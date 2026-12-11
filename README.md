@@ -194,7 +194,7 @@ Beyond `{#if}` and `{#each}`, the template supports the blocks and directives be
 
 | Construct | What it does |
 |-----------|--------------|
-| `{#island name="x" hydrate="visible"}` | Hydration boundary: the subtree wires on its own; `visible` / `idle` defer until it scrolls into view or the browser is idle, `media` (with `media="(max-width: 600px)"`) loads only when the query matches, `only` skips SSR and mounts on the client (`fallback` is its noscript text); `client:*` aliases work too |
+| `{#island name="x" hydrate="visible"}` | Hydration boundary: the subtree wires on its own; `visible` / `idle` defer until it scrolls into view or the browser is idle, `media` (with `media="(max-width: 600px)"`) loads only when the query matches, `only` skips SSR and mounts on the client (`fallback` is its noscript text), `server` streams a server-rendered region after the shell and adopts it in place (see [docs/server-islands.md](docs/server-islands.md)); `client:*` aliases work too |
 | `{#defer hold=N}` | Leaves a `.rv-defer-loading` placeholder in the SSR document and swaps the body in after mount; `hold` keeps the placeholder for at least `N` ms |
 | `{#await p}…{:then v}…{:catch e}…{/await}` | Server renders the pending branch; the client flips to the resolved value or the error |
 | `{#key expr}` | Re-creates the body whenever `expr` changes |
@@ -443,6 +443,8 @@ Component-level boundaries are template blocks:
 ```
 
 A throw inside the boundary replaces only that segment. Route-level errors are handled by `pages/500.rose`; unknown paths use `pages/404.rose`. The same pages are used on the server and during client navigation.
+
+Server islands (`{#island hydrate="server"}` or `<Island server>`) stream a slow server-rendered region after the shell and adopt its markup in place - see [docs/server-islands.md](docs/server-islands.md).
 
 ## Zero-JavaScript pages
 

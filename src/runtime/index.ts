@@ -567,6 +567,248 @@ export function onlyIsland(
 }
 
 /**
+ * A SERVER island's wrapper. The page render writes the placeholder inline and
+ * queues the island's body as a task; the host decides when it runs:
+ *
+ * - 'buffer' (the non-streaming path, every non-web export, a zero-JS page,
+ *   prerender/bake): the render epilogue awaits the tasks and splices the
+ *   content into the placeholder - plain buffered rendering, no streaming
+ *   machinery.
+ * - 'stream' (renderPageStream): the placeholder goes out with the page, and
+ *   the host writes one `<template data-rv-island-content="slot">` per island
+ *   once its body has run. The `<template>` is written BEFORE the client
+ *   script, so the bootstrap sees the content and adopts it in place.
+ * - 'client' (the browser bundle): the placeholder only. The body never runs
+ *   on the client for its content: the server's markup is adopted, and the
+ *   body function runs once to mint the same close list for wire().
+ */
+export type ServerIslandTask = {
+  slot: string;
+  key: string;
+  name: string;
+  fallback: string;
+  placeholder: string;
+  run: () => { html: string; propsJson: string; error: boolean };
+};
+
+const SERVER_ISLANDS_SLOT = Symbol('serverIslands');
+type ServerIslandState = { mode: 'client' | 'buffer' | 'stream'; seq: number; tasks: ServerIslandTask[] };
+const fallbackServerIslands: ServerIslandState = shared('__rosetack_serverIslands', () => ({ mode: 'client', seq: 0, tasks: [] }));
+
+function serverIslandState(): ServerIslandState {
+  // The queue rides the request's async chain like every other render map: two
+  // overlapping renders must never flush each other's islands.
+  const bag = contextStore?.getStore() as Record<symbol, unknown> | undefined;
+  if (!bag) return fallbackServerIslands;
+  return (bag[SERVER_ISLANDS_SLOT] ??= { mode: 'client', seq: 0, tasks: [] }) as ServerIslandState;
+}
+
+/** Reset the per-render island queue and select how its bodies are delivered. */
+export function beginServerIslands(mode: 'client' | 'buffer' | 'stream'): void {
+  const st = serverIslandState();
+  st.mode = mode;
+  st.seq = 0;
+  st.tasks.length = 0;
+}
+
+/** The mode the current render selected (the devtools seam and tests read it). */
+export function serverIslandMode(): 'client' | 'buffer' | 'stream' {
+  return serverIslandState().mode;
+}
+
+/** Deep-check that a props value really is JSON data (no functions/DOM/class instances). */
+function isIslandProps(value: unknown, seen: Set<object> = new Set()): boolean {
+  if (value === null) return true;
+  const t = typeof value;
+  if (t === 'string' || t === 'boolean') return true;
+  if (t === 'number') return Number.isFinite(value);
+  if (t !== 'object' || value === undefined) return false;
+  if (seen.has(value as object)) return false;
+  seen.add(value as object);
+  const proto = Object.getPrototypeOf(value);
+  if (Array.isArray(value)) {
+    return (value as unknown[]).every((v) => v !== undefined && isIslandProps(v, seen));
+  }
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const key of Object.keys(value as Record<string, unknown>)) {
+    const v = (value as Record<string, unknown>)[key];
+    if (v === undefined || typeof v === 'function' || typeof v === 'symbol' || typeof v === 'bigint') return false;
+    if (!isIslandProps(v, seen)) return false;
+  }
+  return true;
+}
+
+/** Server-side props validation: a non-JSON value is a thrown island error, not a page crash. */
+export function serverIslandProps(value: unknown): unknown {
+  if (!isIslandProps(value)) {
+    throw new Error('[rosetack] a server island\'s props must be JSON-serializable (functions, class instances, Map/Set/Date/undefined and DOM nodes cannot cross the server boundary)');
+  }
+  return value;
+}
+
+function serverIslandErrorHtml(fallback: string, err?: unknown): string {
+  const text = fallback ? esc(fallback) : '<p>This section failed to render.</p>';
+  // Dev only: name the failure in the island's fallback so the page reports WHY
+  // that one section is empty. The page itself still completes with its status.
+  const isDev = typeof process !== 'undefined' && !!process.env && process.env.rosetack_DEV === '1';
+  if (!isDev || err === undefined) return text;
+  const message = err instanceof Error ? err.message : String(err);
+  return text + '<div class="rosetack-island-error" style="margin:8px 0;padding:8px 12px;background:#7f1d1d;color:#fff;font:12px/1.5 ui-monospace,monospace">server island failed: ' + esc(message) + '</div>';
+}
+
+/** The structural id of a server-island body closure - identical in the SSR and client modules. */
+/** The props of the server island whose body is rendering right now. */
+let currentIslandProps: unknown = null;
+export function $island<T = unknown>(): T {
+  return currentIslandProps as T;
+}
+
+type IslandBody = (c: Close[], props?: unknown) => { html: string; closes: Close[] };
+/** Body closures minted by the last render, by structural key - the client half of the adopt contract. */
+const islandBodies: Map<string, { fn: IslandBody; last: { html: string; closes: Close[] } }> =
+  shared('__rosetack_islandBodies', () => new Map());
+
+function serverIslandPlaceholder(name: string, key: string, slot: string, fallback: string, propsJson: string): string {
+  return `<div data-rv-island="${esc(name)}" data-rv-island-hydrate="server" data-rv-island-body="${esc(key)}" data-rv-island-slot="${esc(slot)}"` +
+    (propsJson ? ` data-rv-island-props="${esc(propsJson)}"` : '') +
+    `>${fallback ? esc(fallback) : ''}</div>`;
+}
+
+function runIslandBody(body: IslandBody, propsJson: string): { html: string; closes: Close[] } {
+  let props: unknown = null;
+  if (propsJson) {
+    try { props = JSON.parse(propsJson); } catch { props = null; }
+  }
+  const prev = currentIslandProps;
+  currentIslandProps = props;
+  try {
+    const r = body([], props);
+    return { html: String(r?.html ?? ''), closes: (r?.closes ?? []) as Close[] };
+  } finally {
+    currentIslandProps = prev;
+  }
+}
+
+/**
+ * Emit a server island's placeholder and queue its body. `props` is a thunk so
+ * a bad value fails INSIDE the island (its error fallback ships) rather than
+ * aborting the page render. The body runs with its OWN closes array: its
+ * marker indices are local to the island and identical on both halves.
+ */
+export function serverIsland(
+  name: string,
+  fallback: string,
+  props: () => unknown,
+  key: string,
+  body: IslandBody,
+): string {
+  const st = serverIslandState();
+  const slot = `${++st.seq}`;
+  if (st.mode === 'client') {
+    // The document already carries the server's content: mint the island-local
+    // closures once (they match the server's markers by construction) so wire()
+    // can adopt that DOM instead of painting a second copy. The rendered html is
+    // kept too - a client-side navigation paints this exact body.
+    let propsJson = '';
+    let run: { html: string; closes: Close[] };
+    try {
+      const value = serverIslandProps(props());
+      if (value !== null && value !== undefined) propsJson = JSON.stringify(value);
+      run = runIslandBody(body, propsJson);
+    } catch (err) {
+      console.error('rosetack: server island failed on the client', name || key, err instanceof Error ? err.message : err);
+      run = { html: serverIslandErrorHtml(fallback), closes: [] };
+    }
+    islandBodies.set(key, { fn: body, last: run });
+    return `<div data-rv-island="${esc(name)}" data-rv-island-hydrate="server" data-rv-island-body="${esc(key)}" data-rv-island-slot="${esc(slot)}"` +
+      (propsJson ? ` data-rv-island-props="${esc(propsJson)}"` : '') +
+      `>${run.html}</div>`;
+  }
+  const placeholder = serverIslandPlaceholder(name, key, slot, fallback, '');
+  st.tasks.push({
+    slot,
+    key,
+    name,
+    fallback,
+    placeholder,
+    run: () => {
+      let propsJson = '';
+      let value: unknown = null;
+      try {
+        value = serverIslandProps(props());
+        if (value !== null && value !== undefined) propsJson = JSON.stringify(value);
+      } catch (err) {
+        console.error('rosetack: server island props rejected', name || key, err instanceof Error ? err.message : err);
+        return { html: serverIslandErrorHtml(fallback, err), propsJson: '', error: true };
+      }
+      currentIslandProps = value;
+      try {
+        const r = body([], value);
+        return { html: String(r?.html ?? ''), propsJson, error: false };
+      } catch (err) {
+        // Containment: the island's failure is THIS island's fallback. It never
+        // propagates to the page render - the rest of the document completes
+        // with its normal status, exactly like a {#boundary} fallback.
+        console.error('rosetack: server island failed', name || key, err instanceof Error ? err.message : err);
+        return { html: serverIslandErrorHtml(fallback, err), propsJson, error: true };
+      } finally {
+        currentIslandProps = null;
+      }
+    },
+  });
+  return placeholder;
+}
+
+function islandWrapper(task: ServerIslandTask, html: string, propsJson: string, error: boolean): string {
+  // The buffered replacement keeps the island's structural key and slot: the
+  // client mints the same island-local closures and adopts this exact DOM.
+  return `<div data-rv-island="${esc(task.name)}" data-rv-island-hydrate="server" data-rv-island-body="${esc(task.key)}" data-rv-island-slot="${esc(task.slot)}"` +
+    (propsJson ? ` data-rv-island-props="${esc(propsJson)}"` : '') +
+    (error ? ' data-rv-island-error="1"' : '') +
+    ` data-rv-island-ready="1">${html}</div>`;
+}
+
+/**
+ * The buffered epilogue: resolve every queued island into its placeholder, in
+ * declaration order, so a document rendered without streaming machinery
+ * carries the final content inline (and the client adopts it from the DOM).
+ */
+export async function resolveServerIslandsInline(html: string): Promise<string> {
+  const st = serverIslandState();
+  if (st.mode !== 'buffer' || st.tasks.length === 0) return html;
+  const tasks = st.tasks.splice(0, st.tasks.length);
+  let out = html;
+  for (const task of tasks) {
+    const { html: body, propsJson, error } = task.run();
+    out = out.split(task.placeholder).join(islandWrapper(task, body, propsJson, error));
+  }
+  return out;
+}
+
+/**
+ * The streaming epilogue: hand every queued island's `<template>` to `write`
+ * in declaration order. Each call is its own chunk, so content genuinely
+ * arrives after the page's placeholder. Returns the concatenated html (tests
+ * and hosts that assemble the document themselves use it).
+ */
+export async function flushServerIslands(write: (chunk: string) => void): Promise<string> {
+  const st = serverIslandState();
+  if (st.mode !== 'stream' || st.tasks.length === 0) return '';
+  const tasks = st.tasks.splice(0, st.tasks.length);
+  let all = '';
+  for (const task of tasks) {
+    const { html, propsJson, error } = task.run();
+    const tpl = `<template data-rv-island-content="${esc(task.slot)}"` +
+      (propsJson ? ` data-rv-island-props="${esc(propsJson)}"` : '') +
+      (error ? ' data-rv-island-error="1"' : '') +
+      `>${html}</template>`;
+    all += tpl;
+    write(tpl);
+  }
+  return all;
+}
+
+/**
  * A named slot's block. The child rendered its slot content into the
  * render's shared array scoped to the slot object; the block wraps it in
  * markers from the SAME index space, so the ids stay unique across the whole
@@ -595,6 +837,64 @@ const wired: WeakSet<Node> = shared('__rosetack_wired', () => new WeakSet());
 const pendingIslandObservers: Set<IntersectionObserver> = shared('__rosetack_pendingIslandObservers', () => new Set());
 const pendingIslandMedia: Set<{ mm: MediaQueryList; onChange: (e: MediaQueryListEvent) => void }> = shared('__rosetack_pendingIslandMedia', () => new Set());
 const activeIslands: WeakSet<Element> = shared('__rosetack_activeIslands', () => new WeakSet());
+
+/**
+ * Adopt a server island's content IN PLACE. The server ships the island's body
+ * either inline (buffered renders) or as a `<template data-rv-island-content>`
+ * appended after the page (streamed renders); both carry the server-rendered
+ * island DOM. This never repaints the island from a second render: it moves the
+ * server's nodes into the placeholder (identity preserved - focus, iframes and
+ * scroll survive), then wires the island's existing DOM with the closures the
+ * island body minted on this client. When the content has not arrived yet, a
+ * MutationObserver adopts the template the moment it appears.
+ */
+function adoptServerIsland(isl: Element, closes: Array<unknown>, scope: unknown): void {
+  const key = isl.getAttribute('data-rv-island-body') ?? '';
+  const slot = isl.getAttribute('data-rv-island-slot') ?? '';
+  isl.removeAttribute('data-rv-island-body');
+  activeIslands.add(isl);
+  const finish = () => {
+    isl.setAttribute('data-rv-island-ready', '1');
+    const body = islandBodies.get(key);
+    wire(isl, body ? body.last.closes : closes, scope);
+  };
+  if (isl.getAttribute('data-rv-island-ready') === '1') {
+    // Buffered render (a non-web target, a zero-JS page, prerender): the wrapper
+    // already holds the server DOM - adopt it as it stands.
+    finish();
+    return;
+  }
+  const findTemplate = (): HTMLTemplateElement | null =>
+    slot === '' ? null : document.querySelector(`template[data-rv-island-content="${cssEscape(slot)}"]`) as HTMLTemplateElement | null;
+  const tpl = findTemplate();
+  if (tpl) {
+    // Streamed render, content arrived before the bootstrap ran: adopt its
+    // DocumentFragment - the nodes are the server's, moved not re-parsed.
+    isl.replaceChildren(tpl.content);
+    tpl.remove();
+    finish();
+    return;
+  }
+  if (typeof MutationObserver === 'undefined') {
+    finish();
+    return;
+  }
+  const mo = new MutationObserver(() => {
+    const hit = findTemplate();
+    if (!hit) return;
+    mo.disconnect();
+    isl.replaceChildren(hit.content);
+    hit.remove();
+    finish();
+  });
+  mo.observe(document.documentElement ?? document.body, { childList: true, subtree: true });
+}
+
+function cssEscape(value: string): string {
+  const g = globalThis as { CSS?: { escape?: (v: string) => string } };
+  if (g.CSS?.escape) return g.CSS.escape(value);
+  return value.replace(/[^a-zA-Z0-9_-]/g, (c) => `\\${c}`);
+}
 
 /**
  * Whether a node inside an island may run its client code. A deferred island
@@ -901,7 +1201,9 @@ function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHe
     for (const isl of islandEls) {
       const fire = () => { activeIslands.add(isl); return wire(isl, closes, scope); };
       const mode = isl.getAttribute('data-rv-island-hydrate');
-      if (mode === 'only') {
+      if (mode === 'server') {
+        adoptServerIsland(isl, closes, scope);
+      } else if (mode === 'only') {
         // The SSR document carries no body: mount the registered closure now.
         activeIslands.add(isl);
         const bodyIdx = isl.getAttribute('data-rv-island-body');

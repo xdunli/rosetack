@@ -21,6 +21,7 @@
     "test:als": "node tests/test-dev-als.mjs",
     "test:edge": "tsx tests/test-edge.ts",
     "test:server": "tsx tests/test-server-hardening.ts",
+    "test:server-islands": "tsx tests/test-server-islands.ts",
     "test:harness": "tsx tests/test-harness.ts",
     "test:sliced": "tsx tests/test-sliced.ts",
     "test:export": "tsx tests/test-export.ts",

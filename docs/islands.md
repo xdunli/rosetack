@@ -30,6 +30,7 @@ JavaScript runs:
 | `hydrate="idle"` / `client:idle` | In `requestIdleCallback`; immediate when the API is missing |
 | `hydrate="media" media="(max-width: 600px)"` / `client:media="..."` | The first time the media query matches; never before |
 | `hydrate="only"` / `client:only` | Immediately, mounting the body on the client (no SSR body) |
+| `hydrate="server"` / `<Island server>` | Server-rendered content, buffered or streamed after the page shell - see [server-islands.md](server-islands.md) |
 
 The SSR document always contains the island's static markup for `visible`,
 `idle` and `media`: the content is visible, only its JS is deferred. An
@@ -75,12 +76,13 @@ client evidence, even when the island has no event handlers.
 
 ## Combining directives
 
-Precedence is explicit and documented: **only > media > visible > idle**. A
-media query present in any spelling (`media=` or `client:media=`) means media
-gating, so `hydrate="visible" media="..."` is media. `client:only` with
-`client:visible` is `only` (the body never reaches SSR anyway). Unknown modes
-are compile errors, and `hydrate="media"` without a query is a compile error
-naming the fix - never a silently immediate island.
+Precedence is explicit and documented: **server > only > media > visible > idle**.
+A server island is server data by definition, so it outranks every hydration
+schedule. A media query present in any spelling (`media=` or `client:media=`)
+means media gating, so `hydrate="visible" media="..."` is media. `client:only`
+with `client:visible` is `only` (the body never reaches SSR anyway). Unknown
+modes are compile errors, and `hydrate="media"` without a query is a compile
+error naming the fix - never a silently immediate island.
 
 ## Testing
 
@@ -88,4 +90,6 @@ naming the fix - never a silently immediate island.
 click is inert; the first match wires it and disconnects) and `only` mounting
 with a noscript fallback. `tests/test-island-content.ts` covers the compile
 errors, the precedence, and island output across three export targets.
-`docs/zero-hydration.md` (sections 2.7 and 4.6) has the marker-level details.
+`tests/test-server-islands.ts` covers the server-island streaming, adoption and
+degradation contract. `docs/zero-hydration.md` (sections 2.7 and 4.6) has the
+marker-level details.

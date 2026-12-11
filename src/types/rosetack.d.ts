@@ -57,6 +57,14 @@ declare function revalidatePath(pathname: string, options?: { prefix?: boolean }
 
 declare function $data<T>(fn: () => T | Promise<T>): Getter<T>;
 
+/**
+ * The props of the server island whose body is rendering. On the server this is
+ * the value the page passed to `<Island server props={...}>` (or
+ * `{#island hydrate="server" props={...}}`); on the client it is the same JSON
+ * the server embedded in the wrapper. Reads plain JSON data only.
+ */
+declare function $island<T = Record<string, unknown>>(): T;
+
 /** The per-request bag filled by `pages/_middleware.rose` (auth, db, cache). */
 declare function getContext<T = Record<string, unknown>>(): T;
 

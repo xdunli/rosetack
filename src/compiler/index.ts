@@ -3276,7 +3276,8 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // Conditional compilation FIRST, before `expandIfElse` rewrites every `{:else}` into a
   // nested `{#if}` (which would shred an `{#ifdef}` block and drop both its branches).
   const platformExpanded = resolveBraceBlocks(useExpanded, 'web', [], filePath);
-  const classExpanded = expandClassDirectives(platformExpanded, filePath);
+  const serverIslandExpanded = rewriteServerIslandElements(platformExpanded, filePath, compNames);
+  const classExpanded = expandClassDirectives(serverIslandExpanded, filePath);
   const classMerged = mergeStaticClass(classExpanded);
   const styleExpanded = expandStyleDirectives(classMerged, filePath);
   const transExpanded = expandTransitionDirectives(styleExpanded, filePath);
@@ -3328,6 +3329,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // buildProject compiles every file in one Promise.all …
   constUid = 0;
   sourceFilePath = filePath;
+  sourceScopeKey = scopeKey;
   hoistedConstNames = new Set();
   hoistTopLevelConsts = true;
   plainConstNames = new Set(plainConstDecls);
@@ -5008,25 +5010,78 @@ function maskHeadComments(head: string): string {
  * error naming the fix, not a silently-immediate island.
  */
 function parseIslandHead(head: string): string[] | null {
-  const attrs = new Map<string, string>();
-  const attrRe = /([A-Za-z_][\w:-]*)(?:\s*=\s*"([^"]*)")?/g;
-  let consumed = 0;
-  let m: RegExpExecArray | null;
-  while ((m = attrRe.exec(head))) {
-    if (head.slice(consumed, m.index).trim()) return null;
-    consumed = attrRe.lastIndex;
-    attrs.set(m[1], m[2] ?? 'true');
+  // A hand scanner, not a regex: a directive value is an EXPRESSION
+  // (`props={{ post: id() }}`), whose braces must balance before the head's own
+  // closing brace is read.
+  const attrs = new Map<string, { kind: 'str' | 'expr' | 'bool'; value: string }>();
+  let i = 0;
+  const skipWs = () => { while (i < head.length && /\s/.test(head[i])) i++; };
+  const scanValue = (): { kind: 'str' | 'expr'; value: string } | null => {
+    if (head[i] === '"' || head[i] === "'") {
+      const q = head[i++];
+      let out = '';
+      while (i < head.length && head[i] !== q) {
+        if (head[i] === '\\') out += head[i++];
+        out += head[i++] ?? '';
+      }
+      if (i >= head.length) return null;
+      i++;
+      return { kind: 'str', value: out };
+    }
+    if (head[i] === '{') {
+      const start = i;
+      let depth = 0;
+      while (i < head.length) {
+        const ch = head[i];
+        if (ch === '"' || ch === "'") {
+          i++;
+          while (i < head.length && head[i] !== ch) { if (head[i] === '\\') i++; i++; }
+          i++;
+          continue;
+        }
+        if (ch === '`') {
+          i++;
+          while (i < head.length && head[i] !== '`') { if (head[i] === '\\') i++; i++; }
+          i++;
+          continue;
+        }
+        if (ch === '{') depth++;
+        else if (ch === '}') { depth--; if (depth === 0) { i++; return { kind: 'expr', value: head.slice(start + 1, i - 1) }; } }
+        i++;
+      }
+      return null;
+    }
+    return null;
+  };
+  for (;;) {
+    skipWs();
+    if (i >= head.length) break;
+    const nm = /^[A-Za-z_][\w:-]*/.exec(head.slice(i));
+    if (!nm) return null;
+    i += nm[0].length;
+    skipWs();
+    if (head[i] === '=') {
+      i++;
+      skipWs();
+      const value = scanValue();
+      if (value === null) return null;
+      attrs.set(nm[0], value);
+    } else {
+      attrs.set(nm[0], { kind: 'bool', value: 'true' });
+    }
   }
-  if (head.slice(consumed).trim()) return null;
-  if (attrs.size === 0 && head.trim()) return null;
 
-  const hydrate = attrs.get('hydrate') ?? '';
-  const known = new Set(['visible', 'idle', 'media', 'only']);
+  const plain = (key: string): string => {
+    const a = attrs.get(key);
+    return a && a.kind !== 'expr' ? a.value : a?.kind === 'expr' ? `{${a.value}}` : '';
+  };
+  const hydrate = plain('hydrate');
+  const known = new Set(['visible', 'idle', 'media', 'only', 'server']);
   if (hydrate && !known.has(hydrate)) {
     throw new RoseError(
       'E-TEMPLATE',
       `{#island ... hydrate="${hydrate}"} is not an island mode`,
-      { file: sourceFilePath, hint: `use hydrate="visible" (scroll into view), "idle" (browser idle), "media" (with media="...") or "only" (client-mounted, no SSR body)` },
+      { file: sourceFilePath, hint: `use hydrate="visible" (scroll into view), "idle" (browser idle), "media" (with media="..."), "only" (client-mounted, no SSR body) or "server" (server-rendered, streamed content)` },
     );
   }
   for (const key of attrs.keys()) {
@@ -5042,16 +5097,20 @@ function parseIslandHead(head: string): string[] | null {
   }
 
   // A valueless directive parses as "true"; a media query is never that.
-  const mediaRaw = attrs.get('media') ?? attrs.get('client:media') ?? '';
+  const mediaRaw = plain('media') || plain('client:media');
   const media = mediaRaw === 'true' ? '' : mediaRaw;
   const wantsMedia = hydrate === 'media' || attrs.has('client:media') || mediaRaw !== '';
   const wantsOnly = hydrate === 'only' || attrs.has('client:only');
+  // A SERVER island is a buffer/stream decision, not a hydration schedule: it
+  // outranks every client mode (its content is server data by definition).
+  const wantsServer = hydrate === 'server' || attrs.has('server');
   // only wins over every other mode; media wins over visible/idle.
-  const mode = wantsOnly ? 'only'
-    : wantsMedia ? 'media'
-      : hydrate === 'idle' || attrs.has('client:idle') ? 'idle'
-        : hydrate === 'visible' || attrs.has('client:visible') ? 'visible'
-          : '';
+  const mode = wantsServer ? 'server'
+    : wantsOnly ? 'only'
+      : wantsMedia ? 'media'
+        : hydrate === 'idle' || attrs.has('client:idle') ? 'idle'
+          : hydrate === 'visible' || attrs.has('client:visible') ? 'visible'
+            : '';
   if (mode === 'media' && !media.trim()) {
     throw new RoseError(
       'E-TEMPLATE',
@@ -5059,8 +5118,142 @@ function parseIslandHead(head: string): string[] | null {
       { file: sourceFilePath, hint: `write media="(max-width: 600px)" (or client:media="...") - the island's JS loads the first time the query matches` },
     );
   }
-  const fallback = attrs.get('fallback') ?? attrs.get('noscript') ?? '';
-  return [attrs.get('name') ?? '', mode, media, fallback];
+  const fallback = plain('fallback') || plain('noscript');
+  // The props expression (`props={{ post: id() }}`) travels to the island body in
+  // the server render, is validated as JSON data, and rides the wrapper to the
+  // client, where `$island()` reads it inside the island body. A quoted props
+  // value is plain string data, not an expression.
+  const rawProps = attrs.get('props');
+  let props = '';
+  if (rawProps?.kind === 'expr') props = rawProps.value.trim();
+  else if (rawProps?.kind === 'str') props = JSON.stringify(rawProps.value);
+  else if (rawProps?.kind === 'bool') props = '';
+  return [plain('name'), mode, media, fallback, props];
+}
+
+/**
+ * Rewrite `<Island server ...>body</Island>` into the equivalent
+ * `{#island name="..." hydrate="server" props={...}}body{/island}` block, before
+ * the directive pipeline runs. The two spellings are the same construct; the
+ * element form is the one the component story reads naturally
+ * (`<Island server>` next to `<Comments/>`), and the block form lets a page
+ * keep its markup inside a standard block.
+ *
+ * `server` may be bare (`<Island server>`) or `="true"`; `props={expr}` keeps
+ * its expression. The inner content is returned verbatim - the block compiler
+ * handles nesting.
+ */
+export function rewriteServerIslandElements(template: string, filePath = '<template>', componentNames: ReadonlySet<string> = new Set()): string {
+  if (!/<Island\b/.test(template)) return template;
+  // An app may import its own component named `Island`: that tag is a component
+  // call, not this element, and must be left to the component machinery.
+  if (componentNames.has('Island')) return template;
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    const at = template.indexOf('<Island', pos);
+    if (at < 0) break;
+    // Only a real tag: `<Island>` or `<Island ` - not `<IslandX>`.
+    const after = template[at + '<Island'.length];
+    if (after !== undefined && !/[\s/>]/.test(after)) {
+      out += template.slice(pos, at + '<Island'.length);
+      pos = at + '<Island'.length;
+      continue;
+    }
+    // The tag's end, with attribute values respected (`props={{...}}`).
+    let i = at + '<Island'.length;
+    let depth = 0;
+    let quote: string | null = null;
+    let selfClosing = false;
+    for (; i < template.length; i++) {
+      const ch = template[i];
+      if (quote) { if (ch === quote) quote = null; continue; }
+      if (ch === '"' || ch === "'") { quote = ch; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') depth--;
+      else if (ch === '>' && depth === 0) {
+        selfClosing = template[i - 1] === '/';
+        break;
+      }
+    }
+    if (i >= template.length) {
+      throw new RoseError('E-TEMPLATE', `${filePath}: unterminated <Island> tag`, { hint: 'close the tag with > or /> and, for content, a matching </Island>' });
+    }
+    const attrsSrc = template.slice(at + '<Island'.length, selfClosing ? i - 1 : i);
+    // An `<Island>` tag that does NOT ask for the server spelling is not ours:
+    // leave it for the component compiler (an imported `Island`, or a typo the
+    // component error will name). This keeps the element rewrite opt-in.
+    if (!/(?:^|\s)server(?:\s*=|\s|$)/.test(attrsSrc) && !/(?:^|\s)hydrate\s*=\s*["']server["']/.test(attrsSrc)) {
+      out += template.slice(pos, i + 1);
+      pos = i + 1;
+      continue;
+    }
+    const closeAt = selfClosing ? i + 1 : template.indexOf('</Island>', i + 1);
+    if (!selfClosing && closeAt < 0) {
+      throw new RoseError('E-TEMPLATE', `${filePath}: <Island> has no matching </Island>`, { hint: 'close the island body with </Island>, or write <Island server /> when it takes no children' });
+    }
+    const content = selfClosing ? '' : template.slice(i + 1, closeAt);
+    const bodyEnd = selfClosing ? i + 1 : closeAt + '</Island>'.length;
+
+    // The attributes become island directives: server is REQUIRED (the element
+    // spelling is the server island), name/fallback/props pass through.
+    const attrs = new Map<string, string>();
+    {
+      let k = 0;
+      const s = attrsSrc;
+      const skip = () => { while (k < s.length && /\s/.test(s[k])) k++; };
+      while (k < s.length) {
+        skip();
+        if (k >= s.length) break;
+        const nm = /^[A-Za-z_][\w:-]*/.exec(s.slice(k));
+        if (!nm) throw new RoseError('E-TEMPLATE', `${filePath}: <Island> has an attribute that is not a name`, { hint: 'island attributes are name="...", fallback="...", props={expr} and server' });
+        k += nm[0].length;
+        skip();
+        let value = 'true';
+        if (s[k] === '=') {
+          k++;
+          skip();
+          if (s[k] === '"' || s[k] === "'") {
+            const q = s[k++];
+            const start = k;
+            while (k < s.length && s[k] !== q) { if (s[k] === '\\') k++; k++; }
+            value = `"${s.slice(start, k)}"`;
+            k++;
+          } else if (s[k] === '{') {
+            const start = k;
+            let d = 0;
+            for (; k < s.length; k++) {
+              if (s[k] === '{') d++;
+              else if (s[k] === '}') { d--; if (d === 0) { k++; break; } }
+            }
+            value = `{${s.slice(start + 1, k - 1)}}`;
+          }
+        }
+        attrs.set(nm[0], value);
+      }
+    }
+    if (!attrs.has('server') && !attrs.has('hydrate')) {
+      throw new RoseError('E-TEMPLATE', `${filePath}: <Island> must be a server island`, { hint: 'write <Island server>...</Island> (the element form only exists for server islands; use {#island ...} for client hydration modes)' });
+    }
+    if (componentNames.has('Island')) {
+      out += template.slice(pos, bodyEnd);
+      pos = bodyEnd;
+      continue;
+    }
+    const name = attrs.get('name') ?? '';
+    const fallback = attrs.get('fallback') ?? attrs.get('noscript') ?? '';
+    const props = attrs.get('props') ?? '';
+    const headParts = [
+      name && name !== 'true' ? `name=${name}` : '',
+      'hydrate="server"',
+      fallback && fallback !== 'true' ? `fallback=${fallback}` : '',
+      props && props !== 'true' ? `props=${props}` : '',
+    ].filter(Boolean).join(' ');
+    out += template.slice(pos, at) + `{#island ${headParts}}` + content + '{/island}';
+    pos = bodyEnd;
+  }
+  out += template.slice(pos);
+  return out;
 }
 
 /**
@@ -5406,6 +5599,9 @@ let hoistedConstDup: string | null = null;
 // The file being compiled. compileTemplate has no filePath parameter, but one of its error
 // paths (a keyed {#each} over a destructuring pattern) names the file …
 let sourceFilePath = '';
+/** The current file's structural scope key (mirrors sourceFilePath): a stable
+ *  prefix for server-island body keys, identical in the SSR and client modules. */
+let sourceScopeKey = '';
 
 function compileTemplate(
   template: string,
@@ -5719,7 +5915,7 @@ function compileTemplate(
       const iidExpr = `(${iidBase} + ${JSON.stringify('/c' + tag.start)}${rowExpr ? ` + (${rowExpr})` : ''})`;
       result += `${acc} += ${tag.name}(${closes}, ${childrenArg}, { ${propsObj} }, { ${slotFns.join(', ')} }, ${iidExpr});\n`;
     } else if (earliest.type === 'island') {
-      const [, name, mode, media, fallback, content] = earliest.match;
+      const [, name, mode, media, fallback, propsExpr, content] = earliest.match;
       const before = src.slice(cursor, earliest.index);
       if (before) result += emitChunk(before, acc, closes, scope);
       if (mode === 'only') {
@@ -5729,6 +5925,26 @@ function compileTemplate(
         const inner = compileTemplate(content.trim(), 'h', '__c', '__s', depth + 1, markers, comps, islandDepth + 1, iidBase, rowExpr);
         result += `const __ib${id} = (__c, __s) => { let h = ''; ${inner} return h; };\n`;
         result += `${acc} += onlyIsland(${closes}, ${JSON.stringify(name || '')}, __ib${id}, ${scope ?? 'undefined'}, ${JSON.stringify(fallback)});\n`;
+      } else if (mode === 'server') {
+        // SERVER island: the body is a server-only fragment whose content is
+        // buffered or streamed by the host. The body compiles to its own close
+        // list (markers are local to the island), so the client can adopt the
+        // server's DOM and re-mint the SAME closures for wire().
+        if (propsExpr && /=>|\bfunction\b|\bnew\s+[A-Za-z_$]|\bundefined\b|\bSymbol\s*\(|\bBigInt\s*\(|\bNaN\b|\bInfinity\b/.test(propsExpr)) {
+          throw new RoseError(
+            'E-TEMPLATE',
+            `{#island ... props={${propsExpr}}} is not JSON data`,
+            { file: sourceFilePath, hint: 'a server island\'s props are serialized to the document: use plain data (strings, numbers, booleans, arrays, plain objects) - pass functions or class instances as normal island props instead' },
+          );
+        }
+        const id = nextId();
+        const key = `${sourceScopeKey}/${id}`;
+        // The island body declares its OWN two params (never `__s`, which is the
+        // enclosing block's scope variable - an island inside an {#each} closes
+        // over the row and a same-named param would shadow it).
+        const inner = compileTemplate(content.trim(), 'h', '__ic', scope, depth + 1, markers, comps, islandDepth + 1, iidBase, rowExpr);
+        result += `const __ib${id} = (__ic, __ip) => { let h = ''; ${inner} return { html: h, closes: __ic }; };\n`;
+        result += `${acc} += serverIsland(${JSON.stringify(name || '')}, ${JSON.stringify(fallback)}, () => (${propsExpr || 'null'}), ${JSON.stringify(key)}, __ib${id});\n`;
       } else {
         const hydrateAttr = mode === 'visible' || mode === 'idle'
           ? ` data-rv-island-hydrate="${mode}"`
@@ -6379,7 +6595,7 @@ function compileSlot(acc: string): string {
   return `${acc} += String(children);\n`;
 }
 
-const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
+const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, serverIsland, $island, beginServerIslands, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
 // Server-only cache invalidation helpers: kept out of RUNTIME_IMPORTS so the
 // client bundle never carries the tag machinery. Pages, middleware and API
 // routes all import them.
@@ -7637,8 +7853,8 @@ document.addEventListener('visibilitychange', function () {
     .join(',\n  ');
 
   const appUsesAuth = compiled.some((c) => c.usesrosetackAuth);
-  const appUsesNet = compiled.some((c) => /\$(?:udp|tcp|listen|mqtt)\s*\(/.test((c.ssr || '') + (c.client || '') + (c.api || '')));
-  const appUsesWs = compiled.some((c) => /\$websocket\s*\(/.test((c.ssr || '') + (c.client || '') + (c.api || '')));
+  const appUsesNet = compiled.some((c) => /(?:^|[^\w$])\$(?:udp|tcp|listen|mqtt)\s*\(/.test((c.ssr || '') + (c.client || '') + (c.api || '')));
+  const appUsesWs = compiled.some((c) => /(?:^|[^\w$])\$websocket\s*\(/.test((c.ssr || '') + (c.client || '') + (c.api || '')));
 
   const serverEntry = `
 ${serverImports}
@@ -7646,7 +7862,7 @@ import { renderMarkdown } from './content-md.ts';
 ${appUsesAuth ? "import crypto from 'node:crypto';" : "// no route references __rosetackAuth: the node:crypto auth helpers are omitted, keeping the bundle edge-loadable"}
 ${appUsesNet ? "import * as __rosetackDgram from 'node:dgram';\nimport * as __rosetackNet from 'node:net';" : "// no route opens a network listener ($udp/$tcp/$listen): the node:dgram/node:net imports are omitted, keeping the bundle edge-loadable"}
 ${appUsesWs ? "import * as __rosetackHttp from 'node:http';\nimport * as __rosetackCrypto from 'node:crypto';" : "// no route opens a WebSocket server ($websocket): the node:http/node:crypto imports are omitted, keeping the bundle edge-loadable"}
-import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, takeCacheTags, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
+import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, takeCacheTags, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, beginServerIslands, resolveServerIslandsInline, flushServerIslands, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
 export { __startNetwork, __stopNetwork };
 ${runtimePlugins.length > 0
     ? `import { hooks as __pluginHooks, hasRequestHooks as __hasRequestHooks, hasResponseHooks as __hasResponseHooks } from './plugins.js';`
@@ -7737,6 +7953,12 @@ export function __deliverStorePatch(name: string, value: unknown): void {
   applyStorePatch(name, value);
   __broadcastStore(name, value);
 }
+
+// === Server islands === The page render writes each island's placeholder
+// inline; the host then either splices the buffered content into it
+// (renderPage, prerender, every non-web target) or streams each island's
+// <template> after the shell (renderPageStream). beginServerIslands selects
+// which, and resets the per-render queue.
 
 export { localeList };
 export const defaultLocale = '${defaultLocale}';
@@ -8406,6 +8628,9 @@ export async function renderPage(pathname, form, options) {
 
 async function renderPageIsolated(pathname, form, options) {
   clearRequestState();
+  // The buffered island mode: a server island's body is rendered here, inline,
+  // in declaration order - no streaming machinery on this path.
+  beginServerIslands('buffer');
   // Cold-start readiness gate (Oboext #8): await the app's published DB-ready promise before any $data() read.
   const appReady = globalThis.__rosetackAppReady;
   if (appReady) await appReady;
@@ -8462,7 +8687,7 @@ async function renderPageIsolated(pathname, form, options) {
       }
       let rendered;
       try {
-        rendered = extractHead(await route.render([], ''));
+        rendered = extractHead(await resolveServerIslandsInline(await route.render([], '')));
       } catch (err) {
         // The control-flow pair: redirect() and notFound() are THROWN from inside the render (a $data body resolving a slug that no longer exists).
         const signal = err && err.__rosetack;
@@ -8715,6 +8940,10 @@ async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag, o
   if (appReady) await appReady;
   const route = routeClass(pathname).route;
   if (route) {
+      // A zero-JS document has no client to adopt a streamed template: its
+      // islands resolve inline like any buffered render. Every other route
+      // streams each island's template after the shell.
+      beginServerIslands(route.csr === false ? 'buffer' : 'stream');
       const patternParts = route.pattern.split('/');
       const pathParts = pathname.split('/');
       for (let i = 0; i < patternParts.length; i++) {
@@ -8763,6 +8992,9 @@ async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag, o
       }
       try {
         html = finish(await renderP);
+        // A zero-JS document has no client to adopt a streamed template: resolve
+        // its islands inline, exactly like a buffered render.
+        if (route.csr === false) html = await resolveServerIslandsInline(html);
       } catch (err) {
         console.error('rosetack: render failed for', pathname, err instanceof Error ? err.message : err);
         devDetail = detail(err);
@@ -8783,11 +9015,16 @@ async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag, o
       }
       if (!shellWritten) write(shellOpen);
       write(html);
- // Csr: false ( auto since #29): a no-JS route's document ends here - no state script, no inlined bundle.
       if (route.csr === false) {
+        // A zero-JS document has no client to adopt a template: its islands
+        // resolved inline above.
         write('</div>\\n</body>\\n</html>');
         return 200;
       }
+      // Server islands: each body renders now, in declaration order, and its
+      // template rides its own chunk - genuinely after the page's placeholder.
+      // Written BEFORE the client tag, so the bootstrap can adopt it in place.
+      await flushServerIslands(write);
       const state = JSON.stringify({ __route: pathname, ...JSON.parse(serializeState()) });
       // P1-6 (bug report): the JSON data block is embedded in the document.
       const stateSafe = state.replace(/</g, '\\\\u003c');
@@ -8977,7 +9214,7 @@ reportVitals();
   const clientEntryFor = (v: { imports: string; routes: string; publish: string; nav: string; notFoundTable: string; errorRender: string; prefetchDoor?: string }): string => `
 ${v.imports}
 ${onErrorBlock}
-import { state, setState, resumeState, clearRequestState, resetEffects, wire, islandActive, isolateStateAsync, restoreState, setRefreshHook, clearMounts, flushMounts, adoptCleanups, handlers, setActionDispatcher, setLocales, setLocalePacks, ensureLocale, isLocale, localeDir, setPrefetchOverride, serializeState, setFxOwner, resetContainerFx, clearHead, esc, applyStorePatch } from './runtime.js';
+import { state, setState, resumeState, clearRequestState, resetEffects, wire, islandActive, isolateStateAsync, restoreState, setRefreshHook, clearMounts, flushMounts, adoptCleanups, handlers, setActionDispatcher, setLocales, setLocalePacks, ensureLocale, isLocale, localeDir, setPrefetchOverride, serializeState, setFxOwner, resetContainerFx, clearHead, esc, applyStorePatch, beginServerIslands } from './runtime.js';
 ${v.publish}
 ${compiled.some((c) => c.usesStore) ? `
 // Live store channel: an app that reads a shared $store() keeps one EventSource to
@@ -9362,6 +9599,7 @@ async function __swap(container, html) {
 }
 
 export async function start(container, pathname, initial, skipGate) {
+  beginServerIslands('client');
   clearMounts(); 
   // stale mounts from a failed render never fire
   // App-level onLaunch (src/app.rose): exactly once per page load, after the
@@ -9486,6 +9724,7 @@ ${hasLang ? ` // the same app-root gate as above - a mount never touches the
 export async function adopt(container, html, stateJson, pathname) {
  
   const route0 = pathname || location.pathname;
+  beginServerIslands('client');
   __navReset(container);
   clearMounts(); 
   // stale mounts from a failed render never fire
