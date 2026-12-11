@@ -983,6 +983,7 @@ Common commands:
 | `npm run benchmark` | Run size and throughput benchmarks |
 | `npm run test:all` | Run all test suites |
 | `rosetack fmt` | Conservatively format `.rose` files ([docs](docs/fmt.md)) |
+| `rosetack doc` | Generate API docs for pages, components and the runtime ([docs](docs/doc-command.md)) |
 
 ## Repository layout
 
