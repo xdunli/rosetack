@@ -6,6 +6,7 @@
 
 import type { DataDriver, ExecuteResult } from './types.js';
 import { SerialQueue, normalizeParams } from './types.js';
+import { splitStatements } from './sql.js';
 
 interface SqliteStatement {
   run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
@@ -59,33 +60,51 @@ export class SqliteDriver implements DataDriver {
     const DatabaseSync = await loadDatabaseSync();
     const db = new DatabaseSync(file);
     try { db.exec('PRAGMA foreign_keys = ON'); } catch { /* an old SQLite without the pragma still runs */ }
+    // A second connection (a CLI migrate beside a running server, two dev
+    // processes) waits for the lock instead of failing at once.
+    try { db.exec('PRAGMA busy_timeout = 5000'); } catch { /* older SQLite: immediate SQLITE_BUSY */ }
     return new SqliteDriver(db);
   }
 
   async execute(sql: string, params?: readonly unknown[]): Promise<ExecuteResult> {
-    return this.queue.run(() => this.rawExecute(sql, normalizeParams(params)));
+    return this.queue.run(() => { this.checkOpen(); return this.rawExecute(sql, normalizeParams(params)); });
   }
 
   async query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<T[]> {
-    const rows = await this.queue.run(() => this.rawQuery(sql, normalizeParams(params)));
+    const rows = await this.queue.run(() => { this.checkOpen(); return this.rawQuery(sql, normalizeParams(params)); });
     return rows as T[];
   }
 
+  /**
+   * BEGIN IMMEDIATE takes the write lock up front, so two migrating
+   * connections serialize instead of one upgrading mid-transaction and
+   * deadlocking; busy_timeout makes the second wait for the first.
+   */
   async transaction<T>(fn: (tx: DataDriver) => T | Promise<T>): Promise<T> {
     return this.queue.run(async () => {
+      this.checkOpen();
       this.db.exec('BEGIN IMMEDIATE');
-      const tx = this.scoped();
+      let active = true;
+      const guarded = (): void => {
+        if (!active) throw new Error('data: this transaction handle is no longer active');
+      };
+      const tx = this.scoped(guarded);
       try {
         const out = await fn(tx);
+        active = false;
         this.db.exec('COMMIT');
         return out;
       } catch (err) {
+        active = false;
         try { this.db.exec('ROLLBACK'); } catch { /* the engine may already have rolled back */ }
         throw err;
       }
     });
   }
 
+  /** Idempotent. A close while a statement or transaction runs waits for it
+   *  (the queue); after it, every new statement is refused - SQLite would
+   *  answer "database is not open". */
   async close(): Promise<void> {
     await this.queue.run(() => {
       if (this.closed) return;
@@ -94,25 +113,42 @@ export class SqliteDriver implements DataDriver {
     });
   }
 
+  private checkOpen(): void {
+    if (this.closed) throw new Error('data: the SQLite driver is closed (database is not open)');
+  }
+
   /** The handle a transaction callback gets: same connection, no queue (the
-   *  transaction already owns it), no second BEGIN. */
-  private scoped(): DataDriver {
+   *  transaction already owns it), no second BEGIN, and dead once it ends. */
+  private scoped(guarded: () => void): DataDriver {
     return {
       kind: 'sqlite',
-      execute: async (sql, params) => this.rawExecute(sql, normalizeParams(params)),
-      query: async <T>(sql: string, params?: readonly unknown[]): Promise<T[]> => this.rawQuery(sql, normalizeParams(params)) as T[],
+      execute: async (sql, params) => { guarded(); return this.rawExecute(sql, normalizeParams(params)); },
+      query: async <T>(sql: string, params?: readonly unknown[]): Promise<T[]> => { guarded(); return this.rawQuery(sql, normalizeParams(params)) as T[]; },
       transaction: async () => { throw new Error('data: nested transactions are not supported'); },
-      close: async () => {},
+      close: async () => { guarded(); },
     };
   }
 
   private rawExecute(sql: string, params: unknown[]): ExecuteResult {
     // A parameterless multi-statement string is a migration body or setup
-    // script: node:sqlite's exec runs it whole. Everything else is one
-    // prepared statement with bound values.
-    if (params.length === 0 && /;\s*[^;\s]/.test(sql)) {
-      this.db.exec(sql);
-      return { changes: 0, lastInsertRowid: null };
+    // script. Count real statements with the same SQL-aware splitter the
+    // migration runner uses: a semicolon inside a string literal, a comment or
+    // a trigger body is not a second statement, so a single INSERT such as
+    // `VALUES ('a;b')` still goes through prepare().run() and reports its
+    // changes and lastInsertRowid (like the memory driver).
+    if (params.length === 0) {
+      const statements = splitStatements(sql);
+      if (statements.length === 0) return { changes: 0, lastInsertRowid: null };
+      if (statements.length > 1) {
+        let changes = 0;
+        let lastInsertRowid: number | bigint | null = null;
+        for (const statement of statements) {
+          const info = this.db.prepare(statement).run();
+          changes += Number(info.changes ?? 0);
+          if (info.lastInsertRowid !== undefined && info.lastInsertRowid !== null) lastInsertRowid = info.lastInsertRowid;
+        }
+        return { changes, lastInsertRowid };
+      }
     }
     const info = this.db.prepare(sql).run(...params);
     return {

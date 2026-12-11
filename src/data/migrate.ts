@@ -65,12 +65,61 @@ async function appliedRows(driver: DataDriver): Promise<Map<string, AppliedMigra
   return new Map(rows.map((row) => [row.name, { name: row.name, appliedAt: row.applied_at, checksum: row.checksum }]));
 }
 
+/** Run `fn`, retrying while the database is locked by another connection.
+ *  BEGIN IMMEDIATE plus the driver's busy_timeout already wait; this covers a
+ *  holder that outlasts the timeout. */
+const BUSY_RETRIES = 5;
+
+function isBusy(err: unknown): boolean {
+  const text = err instanceof Error ? `${err.message} ${(err as { code?: string }).code ?? ''}` : String(err);
+  return /database is locked|SQLITE_BUSY/i.test(text);
+}
+
+async function retryBusy<T>(fn: () => Promise<T>, label: string, log: (line: string) => void): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (!isBusy(err) || attempt >= BUSY_RETRIES) throw err;
+      log(`waiting for the database lock (${label}, attempt ${attempt + 1}/${BUSY_RETRIES})`);
+      await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+    }
+  }
+}
+
+/** Run one migration in its own transaction. BEGIN IMMEDIATE serializes
+ *  concurrent migrators; inside the lock the applied set is read again, so a
+ *  file another connection just applied is skipped instead of re-run. */
+async function applyOne(
+  driver: DataDriver,
+  name: string,
+  sql: string,
+  checksum: string,
+  log: (line: string) => void,
+): Promise<'applied' | 'skipped'> {
+  try {
+    return await retryBusy(() => driver.transaction(async (tx) => {
+      const rows = await tx.query<{ name: string }>(`SELECT "name" FROM "${MIGRATIONS_TABLE}" WHERE "name" = ?`, [name]);
+      if (rows.length) return 'skipped' as const;
+      for (const statement of splitStatements(sql)) await tx.execute(statement);
+      await tx.execute(
+        `INSERT INTO "${MIGRATIONS_TABLE}" ("name", "applied_at", "checksum") VALUES (?, ?, ?)`,
+        [name, new Date().toISOString(), checksum],
+      );
+      return 'applied' as const;
+    }), name, log);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`migration ${name} failed and was rolled back: ${detail}`, { cause: err });
+  }
+}
+
 /** Apply every pending migration. Throws on the first failure, after its
  *  transaction rolled back; nothing after it runs. */
 export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   const { driver, dir } = options;
   const log = options.log ?? (() => {});
-  await ensureTable(driver);
+  await retryBusy(() => ensureTable(driver), 'migration bookkeeping', log);
   const applied = await appliedRows(driver);
   const result: MigrateResult = { applied: [], skipped: [], modified: [] };
 
@@ -89,18 +138,11 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
       }
       continue;
     }
-    const statements = splitStatements(sql);
-    try {
-      await driver.transaction(async (tx) => {
-        for (const statement of statements) await tx.execute(statement);
-        await tx.execute(
-          `INSERT INTO "${MIGRATIONS_TABLE}" ("name", "applied_at", "checksum") VALUES (?, ?, ?)`,
-          [name, new Date().toISOString(), checksum],
-        );
-      });
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new Error(`migration ${name} failed and was rolled back: ${detail}`, { cause: err });
+    const outcome = await applyOne(driver, name, sql, checksum, log);
+    if (outcome === 'skipped') {
+      // Another connection applied it while this one waited for the lock.
+      result.skipped.push(name);
+      continue;
     }
     result.applied.push(name);
     log(`applied ${name}`);

@@ -29,6 +29,8 @@ export interface ResolvedDataConfig {
   file: string;
   /** Absolute path the CLI opens. */
   filePath: string;
+  /** The app root a relative `file` resolves against, at runtime too. */
+  root: string;
   migrations: string;
   migrationsPath: string;
   tables: Record<string, TableDefinition>;
@@ -117,6 +119,7 @@ export async function loadDataConfig(root: string): Promise<ResolvedDataConfig> 
     driver: memory ? 'memory' : 'sqlite',
     file,
     filePath: memory ? ':memory:' : path.resolve(root, file),
+    root: path.resolve(root),
     migrations,
     migrationsPath: path.resolve(root, migrations),
     tables: config.tables ?? config.schema ?? {},
@@ -124,9 +127,12 @@ export async function loadDataConfig(root: string): Promise<ResolvedDataConfig> 
   };
 }
 
-/** The JSON-safe value a server bundle needs at runtime. */
-export function runtimeDataConfig(config: ResolvedDataConfig): { driver: 'sqlite' | 'memory'; file: string } {
-  return { driver: config.driver, file: config.file };
+/** The JSON-safe value a server bundle needs at runtime: the driver, the file
+ *  as configured, and the app root it is relative to. The runtime resolves
+ *  the file against the root, so a server started from another directory still
+ *  opens the same database the CLI migrated. */
+export function runtimeDataConfig(config: ResolvedDataConfig): { driver: 'sqlite' | 'memory'; file: string; root: string } {
+  return { driver: config.driver, file: config.file, root: config.root };
 }
 
 export async function openConfiguredDriver(config: ResolvedDataConfig): Promise<DataDriver> {
