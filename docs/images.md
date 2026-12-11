@@ -120,3 +120,21 @@ stage a web build get the optimized site like any other web build.
 manifest shape, hash stability, stale cleanup, WebP fallback and an injected
 encoder, `srcset` ordering, `sizes`, lazy/priority/fetchpriority, `<Img>`,
 non-web targets staying unchanged, and the kill switch.
+
+## How large the page shows the image: `layout`
+
+`srcset` lists the variants; `sizes` tells the browser which one to fetch for
+the current viewport. The default assumes the image spans the content column.
+A card grid shows a 1200px source at a third of the row, and the default made
+the browser fetch the biggest variant for every card. The `layout` attribute
+declares how the image is displayed:
+
+```html
+<img src="/hero.png" layout="half">      <!-- two per row -->
+<img src="/hero.png" layout="third">     <!-- three per row -->
+<img src="/hero.png" layout="fixed:240"> <!-- exactly 240 CSS px -->
+<img src="/hero.png" layout="full">      <!-- the content column (default) -->
+```
+
+`layout` is a build-time hint: it is consumed and never reaches the HTML, and an
+author-set `sizes` always wins over it.

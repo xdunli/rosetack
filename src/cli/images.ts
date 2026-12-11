@@ -878,8 +878,27 @@ function rewriteOne(tag: string, ctx: ImageRewriteContext, firstScreen: boolean)
       if (!variants.some((v) => v.width === dims.width)) entries.push(`${srcKey} ${dims.width}w`);
       set("srcset", entries.join(", "));
       if (!attrOf(attrs, "sizes")) {
+        // `layout` is the page's declaration of how the image is DISPLAYED, not
+        // how large the file is: a card grid shows a 1200px source at a third of
+        // the row, and the default `100vw` made the browser fetch the biggest
+        // variant for every card. The values:
+        //   full      the image spans the content column (the old default)
+        //   half      two per row
+        //   third     three per row
+        //   fixed:<n> exactly n CSS pixels
+        const layout = (attrOf(attrs, "layout")?.value ?? "").trim();
         const boundW = numW ?? dims.width;
-        set("sizes", `(max-width: ${boundW}px) 100vw, ${boundW}px`);
+        let sizes: string;
+        if (layout === "half") sizes = `(max-width: 640px) 100vw, 50vw`;
+        else if (layout === "third") sizes = `(max-width: 640px) 100vw, 33vw`;
+        else if (/^fixed:\d+$/.test(layout)) sizes = `${layout.slice(6)}px`;
+        else if (layout === "full" || layout === "") sizes = `(max-width: ${boundW}px) 100vw, ${boundW}px`;
+        else sizes = `(max-width: ${boundW}px) 100vw, ${boundW}px`;
+        set("sizes", sizes);
+      }
+      // The layout hint is ours, not the document's: it must not reach the HTML.
+      for (let i = attrs.length - 1; i >= 0; i--) {
+        if (/^\s*layout\s*=/.test(attrs[i].raw)) attrs.splice(i, 1);
       }
     }
   } else {

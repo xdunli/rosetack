@@ -393,6 +393,19 @@ fs.writeFileSync(path.join(project, "rosetack.config.js"),
   assert(lines[3].includes('srcset="/custom.png 2x"') && lines[3].includes('sizes="50vw"'), "author-set srcset/sizes win");
   assert(lines[4].includes('src="https://example.com/a.png"') && /loading="lazy"/.test(lines[4]), "remote images keep their URL and get lazy");
   assert(lines[5].includes('src="/missing.png"') && !/srcset=/.test(lines[5]), "unknown local images are left alone (still lazy)");
+  // `layout` names how the image is DISPLAYED (not the file size): a card grid
+  // must not have the browser fetch the biggest variant for every card.
+  const layoutHtml = rewriteImgTags(`<img src="/hero.png" alt="half" layout="half">
+<img src="/hero.png" alt="third" layout="third">
+<img src="/hero.png" alt="fixed" layout="fixed:240">
+<img src="/hero.png" alt="full" layout="full">`, ctx);
+  const layoutLines = layoutHtml.split('\n');
+  assert(/sizes="\(max-width: 640px\) 100vw, 50vw"/.test(layoutLines[0]), "layout=half writes a half-width sizes");
+  assert(/sizes="\(max-width: 640px\) 100vw, 33vw"/.test(layoutLines[1]), "layout=third writes a third-width sizes");
+  assert(/sizes="240px"/.test(layoutLines[2]), "layout=fixed:N writes an exact sizes");
+  assert(/sizes="\(max-width: 1000px\) 100vw, 1000px"/.test(layoutLines[3]), "layout=full keeps the intrinsic sizes");
+  assert(layoutLines.every((l) => !/\slayout=/.test(l)), "the layout hint is consumed, never emitted");
+
   const img = rewriteImgTags(`<Img src="/hero.png" width="300" height="150" alt="explicit" />`, ctx);
   assert(img.startsWith("<img ") && !img.includes("<Img"), "<Img> lowers to <img>");
   assert(/width="300" height="150"/.test(img) && /srcset="/.test(img), "<Img> keeps author dims and gets srcset");
