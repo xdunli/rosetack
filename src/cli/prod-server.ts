@@ -369,7 +369,12 @@ function ruleTags(pathname: string): string[] {
   try { return fn(pathname) ?? []; } catch { return []; }
 }
 
-function hotKey(pathname: string, cookieHeader: string, dims: string[]): string {
+/** One key per representation: the pathname is the identity, the cookie and the
+ *  negotiated dimensions are the variance. The query is NOT part of it - a
+ *  `/posts?page=2` entry must not outlive a `revalidateTag('posts')`, whose
+ *  matching (and the epoch guard) is on the pathname alone. */
+function hotKey(target: string, cookieHeader: string, dims: string[]): string {
+  const pathname = target.split('?')[0] || '/';
   return pathname + '|' + fnv1a32(cookieHeader + '\u0000' + dims.join('\u0000'));
 }
 
