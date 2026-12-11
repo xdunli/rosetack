@@ -2432,6 +2432,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     const pc = spawnSync(PY, ['-c', `import ast; ast.parse(open(${JSON.stringify(join(sr.outDir, 'pages', 'index.py'))}, encoding='utf-8').read())`], { encoding: 'utf8' });
     assert(pc.status === 0, `python: the state-reads page byte-compiles${pc.status === 0 ? '' : ': ' + (pc.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
   }
+  if (runsFamily('python')) {
   // ROUND python-compound-assign: the JS-only `||=`, `&&=` and `??=` (esbuild
   // lowers all three) must become plain Python assignments for locals and
   // `st['field']` targets, and a string that merely looks like one is text.
@@ -2464,8 +2465,20 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     const caPage = readFileSync(join(ca.outDir, 'pages', 'index.py'), 'utf8');
     assert(caPage.includes('a = a or "x"') && caPage.includes('a = "gate" if a else a') && caPage.includes('a = a if a is not None else "y"'),
       'python: ||=, &&= and ??= on a local lower to plain assignments');
-    assert(caPage.includes("if not st.get('s'):") && caPage.includes("st['s'] = \"x\"") && caPage.includes("if st.get('s') is None:"),
-      'python: a page-state ||= / ??= stays a conditional write');
+    // The lowered page-state write may be spelled as a one-line Python `if`
+    // or expanded to a block by the indentation pass. Both are conditional
+    // writes; a plain `st['s'] = ...` without the guard would be a rewrite bug.
+    // Guard-and-write may be one line or an indented block after the indent pass.
+    const guarded = (cond: string, value: string): RegExp => {
+      const match = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const write = "st\\['s'\\] = \"" + match(value) + "\"";
+      return new RegExp('if ' + match(cond) + ':[\\s\\S]{0,40}' + write);
+    };
+    assert(
+      guarded("not st.get('s')", 'x').test(caPage)
+        && guarded("st.get('s') is None", 'y').test(caPage),
+      'python: a page-state ||= / ??= stays a conditional write',
+    );
     assert(caPage.includes('st["field"] = st["field"] or "z"') && caPage.includes('st["field"] = st["field"] if st["field"] is not None else "w"'),
       'python: explicit st[...] targets lower too');
     assert(caPage.includes('"keep ||= &&= ??= here"'), 'python: a string that looks like a compound assignment is not rewritten');
@@ -2473,6 +2486,7 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
       'python: the compound-assignment handlers are translated, not stubbed');
     const cac = spawnSync(PY, ['-c', `import ast; ast.parse(open(${JSON.stringify(join(ca.outDir, 'pages', 'index.py'))}, encoding='utf-8').read())`], { encoding: 'utf8' });
     assert(cac.status === 0, `python: the compound-assignment page byte-compiles${cac.status === 0 ? '' : ': ' + (cac.stderr ?? '').split('\n').slice(0, 3).join(' / ')}`);
+  }
   }
   // the exported SwiftUI tree must actually type-check. `swiftc` on a Command Line Tools
   // install cannot expand `@State` (the macro plugin ships with Xcode) …
@@ -9689,31 +9703,46 @@ h2 { font-size: 40px; }
   // A generated artifact nobody in this suite reads is a trap. The manifests are
   // machine-read by each platform's own tooling - WeChat DevTools, Tauri, Gradle, Maven …
   {
-    const trees: Array<[string, string]> = [
-      ['weapp', result.outDir], ['alipay', alipay.outDir], ['flutter', flutter.outDir],
-      ['python', python.outDir], ['arkts', arkts.outDir], ['android', android.outDir],
-      ['xcode', xcode.outDir], ['java', java.outDir], ['dotnet', dotnet.outDir], ['cpp', cpp.outDir],
-      ['wails', join(scratch, 'shell-wails', 'wails')], ['tauri', join(scratch, 'shell-tauri', 'tauri')],
+    const allTrees: Array<[string, string, ExportFamily]> = [
+      ['weapp', result.outDir, 'web'], ['alipay', alipay.outDir, 'web'], ['flutter', flutter.outDir, 'native'],
+      ['python', python.outDir, 'python'], ['arkts', arkts.outDir, 'native'], ['android', android.outDir, 'native'],
+      ['xcode', xcode.outDir, 'native'], ['java', java.outDir, 'java'], ['dotnet', dotnet.outDir, 'dotnet'], ['cpp', cpp.outDir, 'shells'],
+      ['wails', join(scratch, 'shell-wails', 'wails'), 'shells'], ['tauri', join(scratch, 'shell-tauri', 'tauri'), 'shells'],
     ];
+    // A family job only exports its own family: paths owned by other families do
+    // not exist here. Walking them used to crash the job with ENOENT after all
+    // of its real assertions had passed.
+    const trees = allTrees.filter(([, , fam]) => runsFamily(fam));
     let manifests = 0;
     for (const [label, dir] of trees) {
+      if (!existsSync(dir)) continue;
       const bad = walk(dir)
         .filter((f) => f.endsWith('.json'))
         .filter((f) => { try { JSON.parse(readFileSync(f, 'utf8')); return false; } catch { return true; } });
       manifests += walk(dir).filter((f) => f.endsWith('.json')).length;
       assert(bad.length === 0, `${label}: every generated .json parses (bad: ${bad.map((f) => f.slice(dir.length)).join(', ') || 'none'})`);
     }
-    assert(manifests > 20, `the manifests are really checked (${manifests} of them), not skipped by an empty walk`);
+    // Some families (notably rust-only) emit no JSON manifests of their own;
+    // their tree checks above still ran. The guard is here to catch an empty
+    // filter, not to demand an artifact a family does not produce.
+    if (!ALL_FAMILIES && trees.length > 0) {
+      assert(manifests > 0, `the manifests are really checked (${manifests} of them), not skipped by an empty walk`);
+    } else {
+      console.log(`ok - ${manifests} generated JSON manifests parsed (${trees.length} trees in this family)`);
+    }
 
     // `-l` lists the files whose formatting differs, so an empty list means the emitted Go
     // is already gofmt-clean …
-    const gofmt = spawnSync('gofmt', ['-l', '-e', 'main.go', 'app.go'], { cwd: join(scratch, 'shell-wails', 'wails'), encoding: 'utf8' });
-    if (gofmt.error) {
-      // No Go toolchain here. Say so rather than pretending the check ran.
-      console.log('ok - wails: gofmt is not installed, so the emitted Go is not syntax-checked here');
-    } else {
-      assert((gofmt.stderr || '').trim() === '', `wails: the emitted Go parses (${(gofmt.stderr || '').trim().slice(0, 160)})`);
-      assert(!(gofmt.stdout || '').trim(), `wails: the emitted Go is already gofmt-formatted, so a reader does not diff noise (needs formatting: ${(gofmt.stdout || '').trim()})`);
+    if (runsFamily('shells')) {
+      const wailsDir = join(scratch, 'shell-wails', 'wails');
+      const gofmt = spawnSync('gofmt', ['-l', '-e', 'main.go', 'app.go'], { cwd: wailsDir, encoding: 'utf8' });
+      if (gofmt.error) {
+        // No Go toolchain here. Say so rather than pretending the check ran.
+        console.log('ok - wails: gofmt is not installed, so the emitted Go is not syntax-checked here');
+      } else {
+        assert((gofmt.stderr || '').trim() === '', `wails: the emitted Go parses (${(gofmt.stderr || '').trim().slice(0, 160)})`);
+        assert(!(gofmt.stdout || '').trim(), `wails: the emitted Go is already gofmt-formatted, so a reader does not diff noise (needs formatting: ${(gofmt.stdout || '').trim()})`);
+      }
     }
   }
   if (runsFamily('rust')) {

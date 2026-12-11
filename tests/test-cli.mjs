@@ -3976,7 +3976,7 @@ for (const verb of surfJson.cli) {
   assert(cliSource.includes(`cmd === '${verb}'`), `the surface lists the ${verb} verb and the dispatch answers it`);
 }
 
-await rmTreeStable(tmp);
+await cleanupTmp(tmp, 'rosetack-cli final');
 // (BUG AK): source hygiene - a debug probe that landed in src/ once shipped as a hard
 // syntax error (a heredoc escape split a single-quoted literal across lines) …
 {
