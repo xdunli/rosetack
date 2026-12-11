@@ -622,8 +622,6 @@ const timeouts = serverOptions.timeouts;
 const REVALIDATE_TOKEN = process.env.rosetack_REVALIDATE_TOKEN || '';
 /** The same 1 MB byte budget the dev server and `serve` apply to bodies. */
 const MAX_BODY = Number(process.env.rosetack_MAX_BODY) || 1024 * 1024;
-let revalidateMod: any = null;
-
 function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): boolean {
   if (req.method !== 'POST' || !req.url!.startsWith('/__rosetack/revalidate')) return false;
   if (!REVALIDATE_TOKEN) { res.statusCode = 404; res.end(); return true; }
@@ -634,7 +632,6 @@ function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): 
   readBodyBounded(req, res, timeouts.readBodyTimeout, MAX_BODY, (raw) => {
     const body = raw.toString('utf-8');
     try {
-      if (!revalidateMod) revalidateMod = mod;
       const payload = JSON.parse(body || '{}');
       // `{ all }`, `{ tag }` / `{ tags }`, `{ path }` / `{ paths }`; `prefix: true`
       // widens a tag or path to its prefix. The host drops the ISR files, the hot
