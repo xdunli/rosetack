@@ -12,10 +12,14 @@
  *   5. SQL injection attempts stay data
  *   6. db generate (diff, apply, no-op second diff)
  *   7. the SQLite driver (skipped on a Node without node:sqlite)
+ *   8. review regressions, run per driver: primary keys, AUTOINCREMENT,
+ *      json binding, update constraints, atomic batches, tx scoping, close
+ *   9. review regressions, driver-independent: generate safety, trigger
+ *      splitting, concurrent migrate, runtime lifecycle
  *
  * Run: npx tsx tests/test-data.ts
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cleanupTmp } from './cleanup.mjs';
@@ -23,6 +27,8 @@ import {
   MemoryDriver,
   SqliteDriver,
   boolean,
+  closeData,
+  dataDriver,
   defineTable,
   generateMigration,
   integer,
@@ -30,6 +36,9 @@ import {
   makeDbClient,
   migrate,
   migrationStatus,
+  resetData,
+  resolveRuntimeDataConfig,
+  setDataDriver,
   splitStatements,
   tableSql,
   text,
@@ -127,9 +136,151 @@ async function crudSuite(driver: DataDriver, label: string): Promise<void> {
   assert(selected[0].id === 1 && selected[0].name === undefined, `${label}: select narrows the columns`);
 }
 
+/** Reject `promise`, or report it: resolves to the error message, '' when it did not throw. */
+async function failure(run: Promise<unknown> | (() => Promise<unknown>)): Promise<string> {
+  try { await (typeof run === 'function' ? run() : run); return ''; } catch (err) { return err instanceof Error ? err.message : String(err); }
+}
+
+/**
+ * The review regressions both drivers must agree on: primary keys (single,
+ * composite, NULL), AUTOINCREMENT vs a reused rowid, json binding, UPDATE's
+ * NOT NULL/UNIQUE checks, an atomic insert batch, the transaction handle's
+ * lifetime and close().
+ */
+async function constraintsSuite(driver: DataDriver, label: string): Promise<void> {
+  const items = defineTable('items', {
+    id: integer().primaryKey(),
+    sku: text().unique(),
+    name: text().notNull(),
+  });
+  const pairs = defineTable('pairs', { a: text().primaryKey(), b: integer().primaryKey(), note: text() });
+  const plain = defineTable('plain', { id: integer().primaryKey(), v: text() });
+  const auto = defineTable('auto', { id: integer().primaryKey().autoIncrement(), v: text() });
+  const docs = defineTable('docs', { id: integer().primaryKey(), payload: json(), note: text() });
+  for (const definition of [items, pairs, plain, auto, docs]) await driver.execute(tableSql(definition));
+  const db = makeDbClient(async () => driver);
+
+  // 1. A single primary key is unique and NOT NULL.
+  await db.items.insert({ id: 1, sku: 'one', name: 'one' });
+  const dupPk = await failure(db.items.insert({ id: 1, sku: 'dup-pk', name: 'dup' }));
+  assert(/UNIQUE constraint failed: items\.id/.test(dupPk), `${label}: a duplicate integer primary key is rejected (${dupPk || 'accepted'})`);
+  await db.items.insert({ sku: 'auto', name: 'auto id' });
+  assert(((await db.items.findOne({ where: { name: 'auto id' } })) as any).id === 2, `${label}: an omitted integer primary key is assigned`);
+
+  // A unique column allows several NULLs (SQLite's semantics), a primary key none.
+  await db.items.insert({ sku: null as any, name: 'null sku 1' });
+  await db.items.insert({ sku: null as any, name: 'null sku 2' });
+  assert((await db.items.count({ sku: { isNull: true } })) === 2, `${label}: several NULLs in a UNIQUE column are allowed`);
+  const dupSku = await failure(async () => { await db.items.insert({ sku: 'dup', name: 'x' }); await db.items.insert({ sku: 'dup', name: 'y' }); });
+  assert(/UNIQUE constraint failed: items\.sku/.test(dupSku), `${label}: a duplicate UNIQUE value is rejected`);
+
+  // 2. A composite primary key is unique, and never auto-assigned.
+  await db.pairs.insert({ a: 'x', b: 1, note: 'first' });
+  const dupPair = await failure(db.pairs.insert({ a: 'x', b: 1, note: 'second' }));
+  assert(/UNIQUE constraint failed: pairs\.a/.test(dupPair), `${label}: a duplicate composite primary key is rejected (${dupPair || 'accepted'})`);
+  const second = await db.pairs.insert({ a: 'x', b: 2, note: 'second' }) as any;
+  assert(second.note === 'second', `${label}: insertOne reads back a composite-key row by its whole key`);
+  const nullPair = await failure(db.pairs.insert({ a: null, b: null } as any));
+  assert(/NOT NULL constraint failed: pairs\./.test(nullPair), `${label}: a composite primary key column is NOT NULL (${nullPair || 'accepted'})`);
+
+  // insertOne returns the stored row for a table without a primary key.
+  const noteOnly = defineTable('notes', { body: text().notNull(), active: boolean().default(true) });
+  await driver.execute(tableSql(noteOnly));
+  const saved = await makeDbClient(async () => driver).notes.insert({ body: 'hello' }) as any;
+  assert(saved.active === true && saved.body === 'hello', `${label}: insertOne without a primary key returns the stored defaults`);
+
+  // 4. AUTOINCREMENT decides whether a deleted id is reused.
+  await db.plain.insert({ v: 'a' });
+  await db.plain.insert({ v: 'b' });
+  await db.plain.delete({ id: 2 });
+  const reused = await db.plain.insert({ v: 'c' }) as any;
+  assert(reused.id === 2, `${label}: INTEGER PRIMARY KEY reuses a deleted max id (${reused.id})`);
+  await db.auto.insert({ v: 'a' });
+  await db.auto.insert({ v: 'b' });
+  await db.auto.delete({ id: 2 });
+  const monotonic = await db.auto.insert({ v: 'c' }) as any;
+  assert(monotonic.id === 3, `${label}: AUTOINCREMENT never reuses an id (${monotonic.id})`);
+
+  // 11. json: a string is stored as a JSON string, not as pre-encoded JSON.
+  await db.docs.insert({ payload: '123' as any });
+  await db.docs.insert({ payload: { n: 1 } });
+  const stringDoc = await db.docs.findOne({ where: { id: 1 } }) as any;
+  assert(stringDoc.payload === '123', `${label}: json stores a string as a string ('123', not 123)`);
+  assert((await db.docs.findOne({ where: { id: 2 } }) as any).payload.n === 1, `${label}: json round-trips an object`);
+  const bigint = await failure(db.docs.insert({ payload: 10n as any }));
+  assert(/json column/.test(bigint), `${label}: json refuses a BigInt (${bigint || 'accepted'})`);
+  const cyclic: any = {};
+  cyclic.self = cyclic;
+  const cycle = await failure(db.docs.insert({ payload: cyclic }));
+  assert(/json column/.test(cycle), `${label}: json refuses a cyclic value (${cycle || 'accepted'})`);
+
+  // 12. UPDATE enforces NOT NULL and treats NULL unique keys as distinct.
+  const nullName = await failure(db.items.update({ id: 1 }, { name: null as any }));
+  assert(/NOT NULL constraint failed: items\.name/.test(nullName), `${label}: update refuses NULL in a NOT NULL column (${nullName || 'accepted'})`);
+  const one = await db.items.findOne({ where: { id: 1 } }) as any;
+  assert(one.name === 'one', `${label}: the failed update changed nothing`);
+  await db.items.update({ id: 1 }, { sku: null as any });
+  const secondNull = await failure(db.items.update({ id: 2 }, { sku: null as any }));
+  assert(secondNull === '', `${label}: two NULL unique keys coexist after update (${secondNull || 'ok'})`);
+
+  // 9. An insert(array) is atomic.
+  const batch = defineTable('batch', { id: integer().primaryKey(), email: text().unique().notNull() });
+  await driver.execute(tableSql(batch));
+  const batchDb = makeDbClient(async () => driver);
+  const half = await failure(batchDb.batch.insert([{ email: 'ok@x' }, { email: 'ok@x' }]));
+  assert(/UNIQUE/.test(half) && (await batchDb.batch.count()) === 0, `${label}: a failed insert(array) keeps no row (${await batchDb.batch.count()} left)`);
+  const rows = await batchDb.batch.insert([{ email: 'a@x' }, { email: 'b@x' }]) as any[];
+  assert(rows.length === 2 && (await batchDb.batch.count()) === 2, `${label}: a clean insert(array) keeps the whole batch`);
+
+  // 10. The transaction handle dies with its transaction.
+  let leaked: DataDriver | null = null;
+  await driver.transaction(async (tx) => { leaked = tx; await tx.execute("INSERT INTO plain (v) VALUES ('in')"); });
+  const afterCommit = await failure(leaked!.execute("INSERT INTO plain (v) VALUES ('after')"));
+  assert(/no longer active/.test(afterCommit), `${label}: a transaction handle is refused after commit (${afterCommit || 'accepted'})`);
+  try {
+    await driver.transaction(async (tx) => { leaked = tx; throw new Error('rollback'); });
+  } catch { /* expected */ }
+  const afterRollback = await failure(leaked!.query('SELECT * FROM plain'));
+  assert(/no longer active/.test(afterRollback), `${label}: a transaction handle is refused after rollback`);
+
+  // 13. A semicolon inside a string is not a second statement.
+  const semicolon = await driver.execute("INSERT INTO plain (v) VALUES ('a;b')");
+  assert(semicolon.changes === 1 && semicolon.lastInsertRowid !== null, `${label}: a semicolon inside a string reports one statement's changes`);
+  const semicolonRows = await driver.query<{ v: string }>("SELECT v FROM plain WHERE v = 'a;b'");
+  assert(semicolonRows.length === 1, `${label}: the value with a semicolon was stored whole`);
+
+  // 7. A transaction still open when close() is called: it finishes first
+  // (the driver's queue), then close wins and nothing new starts.
+  const draining = label === 'memory' ? new MemoryDriver() : await SqliteDriver.open(join(tempDir('draining'), 'drain.db'));
+  await draining.execute(tableSql(plain));
+  let insideTx = true;
+  const openTx = draining.transaction(async (tx) => {
+    await tx.execute("INSERT INTO plain (v) VALUES ('pending')");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    insideTx = false;
+    return 'committed';
+  });
+  const closing = draining.close();
+  const outcome = await openTx;
+  await closing;
+  assert(outcome === 'committed' && !insideTx, `${label}: close waits for an in-flight transaction`);
+  assert((await failure(draining.query('SELECT * FROM plain'))).length > 0, `${label}: the connection is closed afterwards`);
+
+  // 7. close() is idempotent and refuses new work.
+  const closedDriver = label === 'memory' ? new MemoryDriver() : await SqliteDriver.open(join(tempDir('closing'), 'close.db'));
+  await closedDriver.execute(tableSql(plain));
+  await closedDriver.close();
+  await closedDriver.close();
+  const closed = await failure(closedDriver.query('SELECT * FROM plain'));
+  assert(/not open|closed/.test(closed), `${label}: a query after close is refused (${closed || 'answered'})`);
+  const closedTx = await failure(closedDriver.transaction(async () => 1));
+  assert(/not open|closed/.test(closedTx), `${label}: a transaction after close is refused`);
+}
+
 // --- 1. memory driver CRUD -------------------------------------------------
 console.log('== memory driver ==');
 await crudSuite(new MemoryDriver(), 'memory');
+await constraintsSuite(new MemoryDriver(), 'memory');
 
 // --- 2. transactions -------------------------------------------------------
 {
@@ -217,6 +368,15 @@ await crudSuite(new MemoryDriver(), 'memory');
   assert(good.ok && good.value.email === 'u1@example.com', 'schema: trim transforms before the next rule');
   assert(!$schema.object({ x: $schema.string() }).parse({ y: 'kept?' }).ok, 'schema: required fields are reported');
 
+  // 14. A global/sticky regex must not leak lastIndex between parses.
+  const globalRegex = $schema.string().regex(/^a+$/g);
+  assert(globalRegex.parse('aa').ok && globalRegex.parse('aa').ok, 'schema: a global regex validator is stateless across parses');
+
+  // 15. positive() means > 0, not >= 1.
+  assert($schema.number().positive().parse(0.5).ok, 'schema: positive accepts 0.5 (it means > 0)');
+  assert(!$schema.number().positive().parse(0).ok, 'schema: positive rejects 0');
+  assert(!$schema.number().positive().parse(-1).ok, 'schema: positive rejects a negative number');
+
   const request = new Request('http://localhost/api/users?page=0', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -290,6 +450,7 @@ if (await sqliteAvailable()) {
   const driver = await SqliteDriver.open(file);
   try {
     await crudSuite(driver, 'sqlite');
+    await constraintsSuite(driver, 'sqlite');
 
     const db = makeDbClient(async () => driver);
     await db.users.insert({ email: 'tx@example.com', name: 'tx' });
@@ -312,6 +473,14 @@ if (await sqliteAvailable()) {
     const found = await driver.query('SELECT * FROM mig WHERE v = ?', [hostile]);
     assert(found.length === 0, 'sqlite: bound parameters do not widen the WHERE');
 
+    // A trigger migration is one statement (split SQLite-aware) and fires.
+    const triggerDir = tempDir('sqlite-trigger');
+    writeFileSync(join(triggerDir, '001_trigger.sql'), "CREATE TABLE log (v TEXT);\nCREATE TRIGGER tr AFTER INSERT ON log BEGIN\n  INSERT INTO log (v) VALUES ('inner;1');\n  INSERT INTO log (v) VALUES ('inner;2');\nEND;");
+    await migrate({ driver, dir: triggerDir });
+    await driver.execute("INSERT INTO log (v) VALUES ('outer')");
+    const logged = await driver.query<{ v: string }>('SELECT v FROM log');
+    assert(logged.length === 3 && logged[1].v === 'inner;1', 'sqlite: a trigger migration applies as one statement and fires');
+
     const genDir = tempDir('sqlite-generate');
     const diff = await generateMigration({ driver, dir: genDir, name: 'noop', tables: { users, posts } });
     assert(diff.file === null && diff.statements.length === 0, 'sqlite: generate finds no diff for tables created from their definitions');
@@ -320,6 +489,168 @@ if (await sqliteAvailable()) {
   }
 } else {
   console.log('skip - node:sqlite is not available on this Node; the SQLite driver section is skipped');
+}
+
+// --- 9. review regressions, driver-independent -----------------------------
+{
+  console.log('== review regressions ==');
+
+  // 3. generate: an ALTER keeps a safe NOT NULL DEFAULT, or refuses.
+  {
+    const dir = tempDir('generate-alter');
+    const driver = new MemoryDriver();
+    await driver.execute('CREATE TABLE alterable (id INTEGER PRIMARY KEY)');
+    await driver.execute('INSERT INTO alterable (id) VALUES (1)');
+    const withDefault = defineTable('alterable', { id: integer().primaryKey(), extra: text().notNull().default('x') });
+    const generated = await generateMigration({ driver, dir, name: 'alter-default', tables: { alterable: withDefault } });
+    const add = generated.statements.find((s) => s.includes('ADD COLUMN'));
+    assert(!!add && add.includes("NOT NULL DEFAULT 'x'"), `generate: an added NOT NULL column keeps its DEFAULT (${add})`);
+    for (const statement of generated.statements) await driver.execute(statement);
+    assert((await driver.query('SELECT extra FROM alterable'))[0]?.extra === 'x', 'generate: the ALTER applies and backfills the default');
+
+    const noDefault = defineTable('alterable', { id: integer().primaryKey(), extra: text().notNull().default('x'), required: text().notNull() });
+    const refused = await generateMigration({ driver, dir, name: 'alter-nodefault', tables: { alterable: noDefault } });
+    assert(!refused.statements.some((s) => s.includes('"required"')), 'generate: an added NOT NULL column without a default is not emitted');
+    assert(refused.warnings.some((w) => w.includes('required') && w.includes('NOT NULL')), 'generate: it is a warning instead');
+
+    // 6. A changed default is reported, not silently ignored.
+    const changed = defineTable('alterable', { id: integer().primaryKey(), extra: text().notNull().default('y'), required: text().notNull().default('r') });
+    const drift = await generateMigration({ driver, dir, name: 'alter-drift', tables: { alterable: changed } });
+    assert(drift.warnings.some((w) => w.includes('extra') && /default drifted/.test(w)), `generate: a changed default is reported (${drift.warnings.join(' | ')})`);
+  }
+
+  // 6. A UNIQUE index is not generated over existing duplicates.
+  {
+    const dir = tempDir('generate-unique');
+    const driver = new MemoryDriver();
+    await driver.execute('CREATE TABLE dupes (id INTEGER PRIMARY KEY, code TEXT)');
+    await driver.execute("INSERT INTO dupes (code) VALUES ('a'), ('a'), (NULL), (NULL)");
+    const definition = defineTable('dupes', { id: integer().primaryKey(), code: text().unique() });
+    const generated = await generateMigration({ driver, dir, name: 'unique-dupes', tables: { dupes: definition } });
+    assert(!generated.statements.some((s) => s.includes('CREATE UNIQUE INDEX')), 'generate: no UNIQUE index over duplicate values');
+    assert(generated.warnings.some((w) => w.includes('code') && w.includes('repeat')), 'generate: the duplicates are a warning');
+
+    await driver.execute('DELETE FROM dupes WHERE id = 2');
+    const clean = await generateMigration({ driver, dir, name: 'unique-clean', tables: { dupes: definition } });
+    assert(clean.statements.some((s) => s.includes('CREATE UNIQUE INDEX')), 'generate: once the duplicates are gone the index is generated');
+
+    // A NEW unique column: its default would repeat across the existing rows.
+    await driver.execute('CREATE TABLE growing (id INTEGER PRIMARY KEY)');
+    await driver.execute('INSERT INTO growing (id) VALUES (1), (2)');
+    const repeating = defineTable('growing', { id: integer().primaryKey(), code: text().unique().default('same') });
+    const grow = await generateMigration({ driver, dir, name: 'grow', tables: { growing: repeating } });
+    assert(grow.statements.some((s) => s.includes('ADD COLUMN')), 'generate: the new column is added');
+    assert(!grow.statements.some((s) => s.includes('CREATE UNIQUE INDEX')), 'generate: no UNIQUE index when the new default repeats');
+    assert(grow.warnings.some((w) => w.includes('code') && w.includes('repeat')), 'generate: the repeating default is a warning');
+    for (const statement of grow.statements) await driver.execute(statement);
+    const nullUnique = defineTable('growing', { id: integer().primaryKey(), code: text().unique(), later: text().unique() });
+    const growNull = await generateMigration({ driver, dir, name: 'grow-null', tables: { growing: nullUnique } });
+    assert(growNull.statements.some((s) => s.includes('CREATE UNIQUE INDEX') && s.includes('later')), 'generate: a new unique column without a default can get its index (NULLs are distinct)');
+    for (const statement of growNull.statements) await driver.execute(statement);
+  }
+
+  // 5. splitStatements keeps a trigger body whole.
+  {
+    const trigger = "CREATE TABLE log (v TEXT);\nCREATE TRIGGER tr AFTER INSERT ON log BEGIN\n  INSERT INTO log (v) VALUES ('a;b');\n  UPDATE log SET v = CASE WHEN v = 'a' THEN 'b' ELSE v END;\nEND;\nINSERT INTO log (v) VALUES ('after');";
+    const parts = splitStatements(trigger);
+    assert(parts.length === 3, `migrations: a trigger is not split at its body semicolons (${parts.length} parts)`);
+    assert(/^CREATE TRIGGER/.test(parts[1]) && parts[1].trimEnd().endsWith('END'), 'migrations: the trigger keeps BEGIN ... END');
+
+    // The memory driver refuses a trigger with a clear message (documented).
+    const memory = new MemoryDriver();
+    const refused = await failure(memory.execute(parts[1]));
+    assert(/does not support triggers/.test(refused), `migrations: the memory driver refuses a trigger clearly (${refused || 'accepted'})`);
+  }
+
+  // 8. Concurrent migrate on two connections never runs a file twice or fails.
+  if (await sqliteAvailable()) {
+    const dir = tempDir('concurrent-migrate');
+    const migrations = join(dir, 'migrations');
+    mkdirSync(migrations, { recursive: true });
+    for (let i = 1; i <= 10; i++) writeFileSync(join(migrations, `${String(i).padStart(3, '0')}_m.sql`), `CREATE TABLE concurrent_${i} (id INTEGER PRIMARY KEY);`);
+    const first = await SqliteDriver.open(join(dir, 'shared.db'));
+    const second = await SqliteDriver.open(join(dir, 'shared.db'));
+    try {
+      const results = await Promise.all([migrate({ driver: first, dir: migrations }), migrate({ driver: second, dir: migrations })]);
+      const applied = results.reduce((total, result) => total + result.applied.length, 0);
+      assert(applied === 10, `migrations: two connections apply each file exactly once (${applied})`);
+      const status = await migrationStatus({ driver: first, dir: migrations });
+      assert(status.applied.length === 10 && status.pending.length === 0, 'migrations: the shared database records all ten');
+    } finally {
+      await first.close();
+      await second.close();
+    }
+  }
+
+  // 16. Invalid defaults are refused at definition time.
+  {
+    const refusedDefault = (build: () => unknown): string => {
+      try { build(); return ''; } catch (err) { return err instanceof Error ? err.message : String(err); }
+    };
+    const nan = refusedDefault(() => defineTable('bad_nan', { id: integer().primaryKey(), n: integer().default(NaN) }));
+    assert(/finite number/.test(nan), `defaults: NaN is refused (${nan || 'accepted'})`);
+    const infinite = refusedDefault(() => defineTable('bad_inf', { id: integer().primaryKey(), n: integer().default(Infinity) }));
+    assert(/finite number/.test(infinite), `defaults: Infinity is refused (${infinite || 'accepted'})`);
+    const big = refusedDefault(() => defineTable('bad_big', { id: integer().primaryKey(), n: integer().default(10n as any) }));
+    assert(/BigInt/.test(big), `defaults: a BigInt is refused (${big || 'accepted'})`);
+    const fn = refusedDefault(() => defineTable('bad_fn', { id: integer().primaryKey(), at: timestamp().default(Date.now as any) }));
+    assert(/not a function/.test(fn), `defaults: a function is refused (${fn || 'accepted'})`);
+    const ok = defineTable('good_default', { id: integer().primaryKey(), at: timestamp().default(1700000000000) });
+    assert(ok.columns.at.defaultValue === 1700000000000, 'defaults: a plain value is accepted');
+  }
+
+  // 17. A relative data file resolves against the app root, not the cwd.
+  if (await sqliteAvailable()) {
+    const appRoot = tempDir('app-root');
+    const otherCwd = tempDir('other-cwd');
+    const cwd = process.cwd();
+    const savedDb = process.env.ROSETACK_DB;
+    delete process.env.ROSETACK_DB;
+    const globals = globalThis as { __rosetackDataConfig?: unknown };
+    const savedConfig = globals.__rosetackDataConfig;
+    resetData();
+    try {
+      globals.__rosetackDataConfig = { driver: 'sqlite', file: 'app.db', root: appRoot };
+      process.chdir(otherCwd);
+      assert(resolveRuntimeDataConfig().file === join(appRoot, 'app.db'), 'runtime: a relative file resolves against the app root, not the cwd');
+      // End to end: the connection opened from another cwd is the app-root file.
+      await (await dataDriver()).execute("CREATE TABLE probe (v TEXT)");
+      await (await dataDriver()).execute("INSERT INTO probe (v) VALUES ('from-other-cwd')");
+      await closeData();
+      process.chdir(cwd);
+      const check = await SqliteDriver.open(join(appRoot, 'app.db'));
+      try {
+        assert((await check.query('SELECT * FROM probe')).length === 1, 'runtime: the server from another cwd wrote the app-root database');
+      } finally {
+        await check.close();
+      }
+      globals.__rosetackDataConfig = { driver: 'sqlite', file: join(appRoot, 'abs.db'), root: otherCwd };
+      assert(resolveRuntimeDataConfig().file === join(appRoot, 'abs.db'), 'runtime: an absolute file is not re-rooted');
+    } finally {
+      process.chdir(cwd);
+      if (savedDb === undefined) delete process.env.ROSETACK_DB; else process.env.ROSETACK_DB = savedDb;
+      if (savedConfig === undefined) delete globals.__rosetackDataConfig; else globals.__rosetackDataConfig = savedConfig;
+      resetData();
+    }
+  }
+
+  // 7. Runtime lifecycle: closeData is final, idempotent, and a query after it fails.
+  {
+    const driver = new MemoryDriver();
+    await driver.execute(tableSql(users));
+    setDataDriver(driver);
+    await (await dataDriver()).execute(`INSERT INTO users (email, name) VALUES ('a@x', 'a')`);
+    assert((await (await dataDriver()).query('SELECT * FROM users')).length === 1, 'runtime: the injected driver is used');
+    await closeData();
+    await closeData(); // idempotent
+    const reopened = await failure(dataDriver());
+    assert(/closeData/.test(reopened), `runtime: no query reopens the connection after closeData (${reopened || 'reopened'})`);
+    resetData();
+    const fresh = new MemoryDriver();
+    setDataDriver(fresh);
+    assert((await dataDriver()) === fresh, 'runtime: resetData + setDataDriver restores a fresh driver');
+    resetData();
+  }
 }
 
 for (const dir of tmpDirs) {

@@ -73,9 +73,10 @@ Resolution order:
    ```
 3. The default: SQLite at `rosetack.db`.
 
-The build inlines the JSON-safe part of the config (driver and file) into the
-server bundle, so a built app does not need the config file at runtime.
-`ROSETACK_DB` always wins at runtime.
+The build inlines the JSON-safe part of the config (driver, file and the app
+root a relative file resolves against) into the server bundle, so a built app
+does not need the config file at runtime. `ROSETACK_DB` always wins at runtime
+and is taken as the operator wrote it (relative to the process's directory).
 
 ## Drivers
 
@@ -101,6 +102,32 @@ interface DataDriver {
   transaction<T>(fn: (tx: DataDriver) => T | Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
+```
+
+Both drivers enforce the same constraints: PRIMARY KEY (single, composite,
+NOT NULL), UNIQUE (NULLs distinct, as in SQLite), NOT NULL on INSERT and
+UPDATE, and atomic statements. A few documented differences:
+
+| | `sqlite` | `memory` |
+|---|---|---|
+| `INTEGER PRIMARY KEY` id | rowid alias; max + 1, reuses a deleted id | same |
+| `.autoIncrement()` | `AUTOINCREMENT`: monotonic, never reuses | same (a sequence counter) |
+| `REFERENCES` | enforced | parsed, **not** enforced |
+| `CHECK`, `COLLATE` | enforced | parsed, **not** enforced |
+| `json` column | JSON text | JSON text (same encoding) |
+
+An `INTEGER PRIMARY KEY` is only auto-assigned when the value is omitted or
+NULL, and only the rowid alias behaves that way: a duplicate explicit value is
+rejected, and a text/composite primary key is never auto-assigned. A json column
+stores `JSON.stringify(value)` - a string `'123'` reads back as the string
+`'123'`, not the number 123 - and a BigInt, a cycle or `undefined` is refused.
+
+The transaction callback's handle only lives inside the transaction: using it
+after the callback returned or threw is refused (on SQLite a stray statement
+would otherwise commit outside it or run in the next transaction).
+
+`close()` is idempotent and refuses new statements afterwards ("database is
+not open", as SQLite says). Statements already queued finish first.
 ```
 
 On a Node without `node:sqlite`, opening the SQLite driver fails with a message
@@ -149,7 +176,13 @@ await $db.transaction(async (tx) => {
 ```
 
 The callback's `tx` is bound to the transaction; queries made through it cannot
-escape it, and queries outside it wait for the transaction to finish.
+escape it, and queries outside it wait for the transaction to finish. Using the
+handle after the callback returned is refused.
+
+`insert` with an array is one transaction: if any row fails, none is kept.
+Either way it returns the stored row - with defaults, assigned ids and every
+primary key column - so a table without a primary key or with a composite one
+reads back correctly.
 
 ### Lifecycle
 
@@ -157,6 +190,11 @@ The connection opens on first use and is registered with the server's shutdown
 hooks (`onShutdown`), so `rosetack serve` / `dev` close it while draining. A
 standalone entry without the CLI hooks releases it on `beforeExit`. In tests,
 `setDataDriver(driver)` / `closeData()` / `resetData()` are the seams.
+
+After `closeData()` resolves, no new query may run: `$db`/`dataDriver()` reject
+instead of reopening the database (the same answer SQLite gives: "database is
+not open"). In-flight queries finish first, `closeData()` is idempotent, and an
+injected test driver is not closed by it - the test owns it.
 
 ## Migrations
 
@@ -189,7 +227,22 @@ export default { driver: 'sqlite', file: 'app.db', tables: { users, posts } };
 
 It emits additive changes only (`CREATE TABLE`, `ALTER TABLE ... ADD COLUMN`,
 `CREATE UNIQUE INDEX`); a dropped column or a changed type is a warning for a
-human to migrate, never an automatic `DROP`.
+human to migrate, never an automatic `DROP`. The other cases are warnings too,
+because SQLite would refuse the statement: a new NOT NULL column without a
+default, a new PRIMARY KEY, a UNIQUE index over values that already repeat
+(NULLs excluded), and a default that drifted from the definition. A default
+that changed is reported, not silently ignored.
+
+Migration files are split SQLite-aware: a `CREATE TRIGGER ... BEGIN ... END;`
+is one statement, semicolons in its body included, and semicolons inside
+strings, quoted identifiers and comments never split. The memory driver has no
+triggers - it refuses `CREATE TRIGGER` with a clear error; the SQLite driver
+applies them.
+
+Several processes may migrate the same database: `migrate` takes the write lock
+up front (`BEGIN IMMEDIATE`, with a 5s `busy_timeout`), re-reads the applied
+set under the lock, and retries briefly on `SQLITE_BUSY`, so two connections
+never apply the same file twice and never fail with `database is locked`.
 
 ## Validation
 
@@ -198,12 +251,18 @@ human to migrate, never an automatic `DROP`.
 ```ts
 $schema.string().trim().min(2).max(80).email();
 $schema.number().int().min(1).max(120);
+$schema.number().positive(); // > 0 (0.5 passes; add .int() for integers)
 $schema.boolean();
 $schema.array($schema.string()).min(1).max(10);
 $schema.object({ email: $schema.string().email(), age: $schema.number().int().optional() });
 $schema.any();
 $schema.literal('admin');
 ```
+
+A validator's wrapper methods also change its parsed type: `.optional()` adds
+`undefined`, `.nullable()` adds `null`, `.default(value)` removes `undefined`
+again (TS infers it). `.default()` takes a value, not a function: write
+`.default(Date.now())`, not `.default(Date.now)`.
 
 `parse(value)` returns `{ ok: true, value }` or `{ ok: false, errors }`, where
 errors is a flat field map with dotted paths for nested values
