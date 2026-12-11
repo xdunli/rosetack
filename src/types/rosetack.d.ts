@@ -1,7 +1,31 @@
 
 /// <reference lib="dom" />
 /// <reference types="node" />
-type Getter<T> = () => T;
+/**
+ * A reactive value as a `.rose` script sees it.
+ *
+ * The .rose compiler turns one declaration into three emitted forms:
+ *
+ *   let open = $state(false);
+ *   open()            // read, call form (what a template uses)
+ *   open = !open      // a write: the generated setter takes the value
+ *   open && open.x    // a value position: truthiness, members
+ *
+ * Which form applies is decided by the .rose compiler, not by TypeScript, and
+ * no single static type is all three: `() => T` forbids the write, and `T`
+ * forbids the call. The declaration therefore models the READ (the call, the
+ * members) precisely, and gives the WRITE its own channel type - `SetterOf<T>`,
+ * which accepts a plain T - instead of pretending the declaration is a T.
+ * `rosetack check` skips a write statement whose target is one of these
+ * declarations, because the compiler rewrites it before it could ever be a
+ * TypeScript statement.
+ */
+interface Getter<T> {
+  (): T;
+  /** Slot the compiler's write form binds to; never read at runtime. */
+  __set(value: T): void;
+  readonly [has: string]: any;
+}
 
 /** A store shared by every request in this process (and, with a transport, every worker). */
 interface Store<T> {

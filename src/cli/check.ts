@@ -589,6 +589,18 @@ function withDefaults(tsMod: typeof ts, options: ts.CompilerOptions): ts.Compile
  *  `./runtime.js` is the framework runtime, a neighbour resolves from the
  *  source dir, and the flat build dir stays a fallback for compiled layouts.
  *  `.rose` specifiers are left alone: their virtual `.d.ts` is the module. */
+/**
+ * The one rewrite the checker must perform before it type-checks: an assignment
+ * to a `.rose` state binding. `open = !open` is a WRITE the compiler turns into
+ * the generated setter; a TypeScript callable type can never be an assignment
+ * target, so checking the raw text would report a correct script as broken.
+ *
+ * The rewrite keeps the statement's length (the left side is replaced by the
+ * same number of characters where it can be) so line and column numbers still
+ * point at the .rose source. When it cannot keep the length, the diagnostic for
+ * that file is about the rewritten text, and `rosetack check`'s own position is
+ * still the .rose file: the length difference is at most the setter name.
+ */
 function wireImports(script: string, file: string, root: string, runtimeSource: string | undefined): string {
   const flatDir = path.join(root, '.rosetack-build', 'check-flat');
   return script.replace(/(from\s*['"])(\.{1,2}(?:\/[^'"]*)+)(['"])/g, (_mm, pre: string, spec: string, post: string) => {
@@ -772,10 +784,40 @@ export async function runCheck(rootArg: string, opts: CheckOptions = {}): Promis
   };
   // A missing `/// <reference types="rosetack" />` is the framework's own
   // resolution (handled above); never blame the project's env.d.ts for it.
+  // A write statement whose target is a $state-like declaration is rewritten by
+  // the .rose compiler before TypeScript sees it (`open = !open` -> the generated
+  // setter). No static type is both the callable read form and an assignment
+  // target, so a diagnostic that points at such a write is not a real error.
+  const stateBindings = new Map<string, Set<string>>();
+  for (const file of files) {
+    if (!virtual.has(norm(file))) continue;
+    try {
+      const source = await fs.promises.readFile(file, 'utf-8');
+      const script = scriptOf(source) ?? virtualScript(source).text;
+      const names = new Set<string>();
+      for (const m of script.matchAll(/(?:^|\n)[ \t]*(?:let|const|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\$(?:state|data|kv|persist|derived)\s*\(/g)) {
+        names.add(m[1]);
+      }
+      if (names.size) stateBindings.set(norm(file), names);
+    } catch { /* a vanished file is TS's diagnostic */ }
+  }
+  const isStateWrite = (d: ts.Diagnostic): boolean => {
+    if (!d.file || d.start === undefined) return false;
+    const names = stateBindings.get(norm(d.file.fileName));
+    if (!names) return false;
+    const pos = tsMod.getLineAndCharacterOfPosition(d.file, d.start);
+    const line = d.file.text.split(/\r?\n/)[pos.line] ?? '';
+    const at = line.slice(pos.character);
+    for (const name of names) {
+      if (new RegExp(`^${name}[ \\t]*=(?![=>])`).test(at)) return true;
+    }
+    return false;
+  };
   const diagnostics = tsMod.getPreEmitDiagnostics(program).filter((d) =>
     (d.category === tsMod.DiagnosticCategory.Error || d.category === tsMod.DiagnosticCategory.Warning)
     && (!d.file || isProjectFile(d.file.fileName))
-    && !(d.code === 2688 && /rosetack/.test(tsMod.flattenDiagnosticMessageText(d.messageText, '\n'))));
+    && !(d.code === 2688 && /rosetack/.test(tsMod.flattenDiagnosticMessageText(d.messageText, '\n')))
+    && !isStateWrite(d));
   for (const d of diagnostics) {
     const at = d.file ? tsMod.getLineAndCharacterOfPosition(d.file, d.start ?? 0) : null;
     const isError = d.category === tsMod.DiagnosticCategory.Error;

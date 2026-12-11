@@ -270,7 +270,13 @@ export function contentTypeDeclarations(contentDir: string): string {
     if (!coll.isDirectory()) continue;
     const dir = path.join(contentDir, coll.name);
     const schemaFile = schemaFileFor(contentDir, coll.name, dir);
-    if (!schemaFile) continue;
+    // A collection WITHOUT a schema is still a collection: the type surface must
+    // name it, or every globalThis.__rosetackContent.get('that-collection', ...)
+    // is a type error in `rosetack check` while the runtime happily serves it.
+    if (!schemaFile) {
+      lines.push(`    ${JSON.stringify(coll.name)}: Record<string, unknown>;`);
+      continue;
+    }
     const schema = loadContentSchema(schemaFile);
     lines.push(`    ${JSON.stringify(coll.name)}: ${schema.tsType()};`);
   }

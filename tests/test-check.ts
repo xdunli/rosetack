@@ -79,6 +79,11 @@ try {
   let rows = $state<Row[]>([{ id: 1, label: 'one' }]);
   let title = $state('hello');
   function bump(): void { $setState('likes', 1); }
+  // The write form of reactive state: the .rose compiler turns it into the
+  // generated setter before TypeScript could see a statement, so it must not be
+  // reported as "not assignable to Getter<T>".
+  function rename(): void { title = 'renamed'; }
+  function grow(): void { rows = rows.slice(1); }
 </script>
 <h1>{title}</h1>
 {#each rows() as row}
@@ -87,6 +92,8 @@ try {
   </Card>
 {/each}
 <button on:click={bump}>bump</button>
+<button on:click={rename}>r</button>
+<button on:click={grow}>g</button>
 `,
   });
   const goodCheck = run(['check'], good);
