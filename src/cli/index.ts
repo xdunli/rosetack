@@ -22,6 +22,7 @@ import { createEdgeHandler } from './edge.js';
 import { drainServer, runShutdownHooks } from './shutdown.js';
 import { requestOrigin } from './origin.js';
 import { hotVaryValues } from './hot-vary.js';
+import { watchTree } from './watch.js';
 import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
 import { applyServerTimeouts, createHttpServer, readBodyBounded, resolveServerOptions, trackResponseWrites, SERVER_TIMEOUT_DEFAULTS, type TlsOptions } from './server-options.js';
@@ -2551,47 +2552,16 @@ function installServerLifecycle(
 }
 
 /**
- * Watch the source tree. Recursive fs.watch is the fast path; a runtime whose
- * node:fs lacks it gets a 500ms mtime poll, so dev still rebuilds instead of
- * silently never seeing a save. Output trees are skipped in both modes.
+ * Watch the source tree. Recursive fs.watch is the fast path; Linux (and a
+ * runtime that refuses the flag) falls back to one watcher per directory plus a
+ * 500ms mtime scan, so dev still rebuilds instead of silently never seeing a save.
+ * Output trees are skipped in both modes.
  */
 function watchSourceTree(
   recursive: boolean,
   onEvent: (event: string, filename: string | null) => void,
 ): { close(): void } {
-  if (recursive) {
-    try {
-      return fs.watch(SRC_DIR, { recursive: true }, onEvent);
-    } catch (err) {
-      // A compat layer can advertise node:fs yet refuse the recursive flag.
-      console.warn(`rosetack: recursive watch failed (${err instanceof Error ? err.message : String(err)}) - polling instead`);
-    }
-  } else {
-    console.warn(`rosetack: recursive watch is unavailable on this runtime - polling ${SRC_DIR} every 500ms`);
-  }
-  const seen = new Map<string, number>();
-  const scan = (dir: string, report: boolean): void => {
-    let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (['node_modules', 'dist', '.git', '.rosetack', '.rosetack-build', '.rosetack-dev'].includes(entry.name)) continue;
-        scan(full, report);
-      } else if (SOURCE_EXT.has(path.extname(entry.name).toLowerCase())) {
-        try {
-          const mtime = fs.statSync(full).mtimeMs;
-          if (seen.get(full) === mtime) continue;
-          seen.set(full, mtime);
-          if (report) onEvent('change', path.relative(SRC_DIR, full));
-        } catch { /* vanished between readdir and stat */ }
-      }
-    }
-  };
-  scan(SRC_DIR, false);
-  const timer = setInterval(() => scan(SRC_DIR, true), 500);
-  timer.unref?.();
-  return { close: () => clearInterval(timer) };
+  return watchTree(SRC_DIR, recursive, onEvent, { extensions: SOURCE_EXT });
 }
 
 async function dev(): Promise<void> {
@@ -2678,17 +2648,20 @@ async function dev(): Promise<void> {
   });
 
   // Base layers live outside SRC_DIR: watch each one too, or an edit in
-  // ../shared-base never rebuilds the dev server.
+  // ../shared-base never rebuilds the dev server. Linux has no recursive
+  // fs.watch, so the same per-directory fallback is used here instead of a
+  // silent no-op.
   try {
     const layers = await resolveProjectLayers(SRC_DIR);
     for (const layer of layers.roots.slice(1)) {
       try {
-        fs.watch(layer.root, { recursive: true }, () => {
+        const watcher = watchTree(layer.root, plan.capabilities.recursiveWatch, () => {
           devPending.add(null);
           devDirty = true;
           clearTimeout(timeout);
           timeout = setTimeout(() => { void startDevBuild(); }, 50);
-        });
+        }, { extensions: SOURCE_EXT });
+        watcher.unref?.();
       } catch { /* an unwatchable layer still builds on the next project save */ }
     }
   } catch { /* a broken layer graph already failed the initial build */ }
@@ -3899,11 +3872,26 @@ async function exportCmd(): Promise<void> {
       }
       busy = false;
     };
-    fs.watch(srcRoot, { recursive: true }, (_ev, filename) => {
-      if (filename && !/\.(rose|json|css)$/.test(String(filename))) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => { void again(); }, 120);
-    });
+    // The export watcher uses the same per-directory fallback as dev: Linux
+    // fs.watch has no recursive mode, and it must watch the layer roots with
+    // the project tree (a base page edit re-exports too).
+    const EXPORT_EXT = new Set(['.rose', '.json', '.css']);
+    const watchRoots = [srcRoot];
+    try {
+      for (const layer of (await resolveProjectLayers(projectRoot)).roots.slice(1)) {
+        watchRoots.push(path.join(layer.root, 'src'));
+      }
+    } catch { /* a broken layer graph already failed the export */ }
+    for (const watchRoot of watchRoots) {
+      if (!fs.existsSync(watchRoot)) continue;
+      try {
+        watchTree(watchRoot, true, (_ev, filename) => {
+          if (filename && !EXPORT_EXT.has(path.extname(String(filename)).toLowerCase())) return;
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(() => { void again(); }, 120);
+        }, { extensions: EXPORT_EXT });
+      } catch { /* the stat walk below still catches the change */ }
+    }
     // Catch edits the watcher could not see (they landed during the first
     // export). One stat walk is cheaper than losing the change.
     const newest = (dir: string): number => {
@@ -3915,7 +3903,7 @@ async function exportCmd(): Promise<void> {
       }
       return best;
     };
-    if (watchStartedAt && newest(srcRoot) > watchStartedAt) void again();
+    if (watchStartedAt && watchRoots.some((dir) => fs.existsSync(dir) && newest(dir) > watchStartedAt!)) void again();
   }
 }
 

@@ -164,11 +164,14 @@ export function normalizeLayerSpecs(raw: unknown, from = 'rosetack.config.js'): 
   return list.map((entry, index) => normalizeSpec(entry, from, index));
 }
 
+let configImportNonce = 0;
 async function importConfig(root: string): Promise<Record<string, unknown> | null> {
   const file = path.join(root, 'rosetack.config.js');
   if (!fs.existsSync(file)) return null;
   try {
-    return await import(pathToFileURL(file).href + `?t=${Date.now()}`) as Record<string, unknown>;
+    // A monotonically increasing nonce: two layer configs loaded in the same
+    // millisecond must not resolve to the same cached ESM module.
+    return await import(pathToFileURL(file).href + `?t=${++configImportNonce}`) as Record<string, unknown>;
   } catch (err) {
     throw new RoseError('E-LAYERS-CONFIG', `${file}: rosetack.config.js failed to load: ${err instanceof Error ? err.message : String(err)}`, {
       file,

@@ -3,7 +3,7 @@
 // Nothing here is a maintained list of names: every entry is read from a file.
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { RoseError, extractExports, scanComponentFiles, scanRoseFiles, scriptOf } from '../compiler/index.js';
+import { RoseError, extractExports, resolveProjectLayers, scanComponentFiles, scanRoseFiles, scriptOf } from '../compiler/index.js';
 
 export interface DocProp { name: string; type: string | null; default: string | null; unparsed?: boolean }
 export interface DocEvent { name: string; element: string; handler: string }
@@ -501,6 +501,18 @@ function collectApi(root: string, errors: DocError[]): DocApiGroup[] {
 export async function buildDocManifest(root: string): Promise<DocManifest> {
   const errors: DocError[] = [];
   const files: DocFile[] = [];
+  // Layers keep real layer paths for errors, but the manifest speaks the merged
+  // tree: a page from ../shared-base is documented as src/pages/about.rose, the
+  // path the compiler and every other command use.
+  const layers = await resolveProjectLayers(root);
+  const mergedRel = (abs: string): string => {
+    for (const layer of layers.roots) {
+      const rel = path.relative(layer.root, abs);
+      if (rel.startsWith('..') || path.isAbsolute(rel)) continue;
+      return posix(rel);
+    }
+    return posix(path.relative(root, abs));
+  };
   const scan = async (kind: 'page' | 'component', dir: string, list: () => Promise<string[]>): Promise<void> => {
     let found: string[] = [];
     try {
@@ -510,7 +522,7 @@ export async function buildDocManifest(root: string): Promise<DocManifest> {
       return;
     }
     for (const abs of found) {
-      const rel = posix(path.relative(root, abs));
+      const rel = mergedRel(abs);
       try {
         files.push(documentRoseFile(abs, rel, kind));
       } catch (error) {

@@ -18,7 +18,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { transformSync } from 'esbuild';
-import { extractExports, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
+import { extractExports, resolveProjectLayers, scanComponentFiles, scanRoseFiles } from '../compiler/index.js';
 import { SHELL_STYLES } from '../cli/shell.js';
 import { parseRose, collectSlots, splitSlotChildren, substituteSlotProps, substituteParams, findSlotNode, normalizeAwaitExpr, rewriteCatchMessage, scriptConstsFor, substituteIdents, callSiteBinds, type Node as IrNode, type Attr as IrAttr, type AttrValue , pageTitle} from './ir.js';
 import { keepOnlyExcept } from './fs-util.js';
@@ -258,8 +258,10 @@ export async function emitMiniProgram(opts: EmitMiniProgramOptions): Promise<{ p
   }
 
   // App-level script (uniapp's App.vue parity): `src/app.rose` with exported
-  // onLaunch/onShow/onHide/onError handlers and a `globalData` declaration …
-  const appRosePath = path.join(root, 'src', 'app.rose');
+  // onLaunch/onShow/onHide/onError handlers and a `globalData` declaration. The
+  // path goes through the layer graph, so a base layer's app.rose is inherited
+  // (and a project copy overrides it), exactly like the web build.
+  const appRosePath = (await resolveProjectLayers(root)).resolve('src/app.rose') ?? path.join(root, 'src', 'app.rose');
   let appLifecycle: AppLifecycle | null = null;
   if (fs.existsSync(appRosePath)) {
     const parsedApp = parseRose(await fs.promises.readFile(appRosePath, 'utf8'), appRosePath, opts.target);

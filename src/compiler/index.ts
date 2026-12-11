@@ -1511,6 +1511,14 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
   const merged = mergeLayerConfigs(layers.configs);
   const plugins = ((merged.plugins as Plugin[] | undefined) ?? []).filter((p): p is Plugin => Boolean(p));
   for (const plugin of plugins) assertPluginCapabilities(plugin, { mode });
+  // `watch` keeps the layer that declared each file: a shallow merge would let
+  // the project's list hide a base layer's, so every contributing layer's
+  // entries are collected and relative paths resolve against that layer root.
+  const watch = layers.configs
+    .filter((layer) => layer.contributesConfig)
+    .flatMap((layer) => ((layer.mod.watch as unknown[] | undefined) ?? [])
+      .filter((w): w is string => typeof w === 'string' && w.trim() !== '')
+      .map((w) => path.isAbsolute(w) ? w : path.join(layer.root, w)));
   return {
     plugins,
     i18n: (merged.i18n as I18nConfig | undefined) ?? {},
@@ -1520,7 +1528,8 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
     csp: (merged.csp as CspConfig | undefined) ?? undefined,
     runtime: (merged.runtime as rosetackConfig['runtime'] | undefined) ?? undefined,
     images: (merged.images as ImagesConfig | false | undefined) ?? undefined,
-    watch: (merged.watch as string[] | undefined) ?? undefined,
+    watch: watch.length ? watch : undefined,
+    viewport: typeof merged.viewport === 'string' ? merged.viewport : undefined,
     stream: (merged.stream as { shellDelayMs?: number } | undefined) ?? undefined,
     routeRules: (merged.routeRules as RouteRule[] | undefined) ?? undefined,
     server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,
@@ -6832,7 +6841,13 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   const imagesCfg = resolveImagesConfig(config.images);
   let imageManifest: ImageVariant[] | undefined;
   if (imagesCfg.enabled) {
-    imageManifest = await processPublicImages(root, path.join(outDir, 'public'), imagesCfg, detectEncoders(root));
+    // processPublicImages reads `<srcDir>/public`. With layers that directory is
+    // the materialized merged tree under .rosetack/layers, so point srcDir at
+    // its parent; a base layer's public images then get variants too. Without
+    // layers publicDir() is `<root>/public` and this is simply root.
+    const mergedPublic = layers.publicDir();
+    const imageSrcRoot = mergedPublic ? path.dirname(mergedPublic) : root;
+    imageManifest = await processPublicImages(imageSrcRoot, path.join(outDir, 'public'), imagesCfg, detectEncoders(root));
   }
   const imageCtx = imagesCfg.enabled ? { config: imagesCfg, manifest: imageManifest } : null;
   __imagesKey = imageCtx
@@ -6858,7 +6873,9 @@ export async function buildProject(rootArg: string, outDirArg: string, opts: { m
   // The streaming shell hold: an app-level default, overridable per process at render time.
   const configShellDelay = Number(config.stream?.shellDelayMs);
   const streamShellDelayDefault = Number.isFinite(configShellDelay) && configShellDelay >= 0 ? configShellDelay : 60;
-  __watchList = (config.watch ?? []).map((w) => path.isAbsolute(w) ? w : path.join(root, w));
+  // The config's watch paths are resolved against the layer that declared them
+  // in loadConfig(); the merged list is already absolute.
+  __watchList = config.watch ?? [];
   const plugins = config.plugins;
   // The merged public tree: a base layer's assets are visible to image
   // inlining, the PWA manifest check and the dist copy alike.
