@@ -34,6 +34,26 @@ declare function $persist<T>(initial: T): Getter<T>;
  */
 declare function $kv<T>(compute: () => T | Promise<T>, ttlSeconds?: number): Getter<T>;
 
+/**
+ * Tag the document being rendered, so `revalidateTag('posts')` drops every cached
+ * path that declared it. `export const tags = ['posts', 'post:' + id]` compiles to
+ * this call; calling it directly works anywhere a render (or an action) runs.
+ */
+declare function $cacheTag(...tags: Array<string | string[]>): void;
+
+/**
+ * Drop every cached document carrying the tag. Exact match by default; pass
+ * `{ prefix: true }` to invalidate `post:*` for `revalidateTag('post:')`.
+ * Returns the number of paths invalidated (0 for an unknown tag).
+ */
+declare function revalidateTag(tag: string, options?: { prefix?: boolean }): number;
+
+/**
+ * Drop one cached pathname so its next GET renders again. `{ prefix: true }`
+ * covers the path and everything below it. Returns the number of paths invalidated.
+ */
+declare function revalidatePath(pathname: string, options?: { prefix?: boolean }): number;
+
 
 declare function $data<T>(fn: () => T | Promise<T>): Getter<T>;
 

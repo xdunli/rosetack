@@ -590,6 +590,8 @@ Server helpers include:
 
 Inside the window the file is read from disk. After expiry, the next request immediately returns stale content while a background pass re-renders and replaces the file. A failed revalidation keeps the last good document. The response uses `Cache-Control: public, max-age=0, stale-while-revalidate=N`.
 
+On-demand invalidation by tag or path (`revalidateTag`, `revalidatePath`, `POST /__rosetack/revalidate`) is covered in [docs/cache-invalidation.md](docs/cache-invalidation.md): pages declare `export const tags = ['posts', 'post:' + id]`, the build and the ISR/hot caches index path → tags under `dist/.rosetack/cache-index.json`, and one call drops every matching document so its next GET re-renders.
+
 <div align="center">
 
 ![ISR document timestamp and background refresh](assets/isr-fresh.png)

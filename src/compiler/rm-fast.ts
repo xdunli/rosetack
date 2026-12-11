@@ -53,6 +53,8 @@ export async function prunePrerendered(dir: string, keep?: Set<string>, depth = 
   const dirs: string[] = [];
   for (const e of entries) {
     if (depth === 0 && e.name === 'locales' && e.isDirectory()) continue;
+    // Build-owned cache state (the tag index): never route output, never pruned.
+    if (depth === 0 && e.name === '.rosetack' && e.isDirectory()) continue;
     const p = path.join(dir, e.name);
     if (e.isDirectory()) {
       dirs.push(p);

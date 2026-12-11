@@ -495,6 +495,12 @@ func handler(w http.ResponseWriter, r *http.Request) {
 	if p == "." || p == "/" {
 		p = "/index.html"
 	}
+	// Build-owned cache state (the tag index under dist/.rosetack) is never a
+	// public asset, even though the embedded tree carries it.
+	if p == "/.rosetack" || strings.HasPrefix(p, "/.rosetack/") {
+		http.NotFound(w, r)
+		return
+	}
 
 	// (dist/api/<route>.json, written at build time by `prerender = true`)
 	candidates := []string{"dist" + p, "dist" + p + "/index.html", "dist" + p + ".html", "dist" + p + ".json"}

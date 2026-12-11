@@ -2354,6 +2354,45 @@ function parseHotVary(rawScript: string, filePath: string): string[] | undefined
   return dims.length ? dims : undefined;
 }
 
+// `export const tags = ['posts', 'post:' + id]` - the cache tags this route's
+// document depends on. The declaration is NOT evaluated at module scope (it may
+// read state: `id` is a route param); it is cut out here and re-emitted as a
+// `$cacheTag(...)` call inside render, after every state declaration exists.
+function extractTagsExport(script: string, filePath: string): { script: string; expr: string | null } {
+  const masked = maskCommentsAndStrings(script);
+  const m = /(?:^|\n)([ \t]*)export\s+const\s+tags\s*(?::[^=;\n]+)?=\s*/.exec(masked);
+  if (!m) return { script, expr: null };
+  const start = m.index + (m[0].startsWith('\n') ? 1 : 0);
+  const eqEnd = m.index + m[0].length;
+  const open = masked.indexOf('[', eqEnd);
+  if (open < 0) {
+    throw new RoseError(
+      'E-EXPORT',
+      `${filePath}: export const tags must be an array of strings`,
+      { file: filePath, line: lineAt(script, m), hint: "write it as an array: export const tags = ['posts', 'post:' + id]" },
+    );
+  }
+  const close = matchBracketMasked(masked, open);
+  if (close < 0) {
+    throw new RoseError(
+      'E-EXPORT',
+      `${filePath}: export const tags has an unclosed array`,
+      { file: filePath, line: lineAt(script, m), hint: 'close the array literal' },
+    );
+  }
+  const expr = script.slice(open, close + 1);
+  let end = close + 1;
+  while (end < script.length && (script[end] === ';' || script[end] === '\r')) end++;
+  if (script[end] === ' ' || script[end] === '\t') {
+    let e = end;
+    while (script[e] === ' ' || script[e] === '\t') e++;
+    if (script[e] === '\n') end = e;
+  }
+  // Keep the newlines so every later line number is unchanged.
+  const removed = script.slice(start, end).replace(/[^\n]/g, ' ');
+  return { script: script.slice(0, start) + removed + script.slice(end), expr };
+}
+
 // `export const limit = { window: 60, max: 20 }` - the route's write budget.
 // One parser for pages and api handlers: a rate limit declared on an api route
 // must mean exactly what the same declaration means on a page action.
@@ -2438,7 +2477,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
         .flatMap((m) => m[1].split(',').map((s) => s.trim().split(/\s+as\s+/)[0]).filter(Boolean))
     );
     const helpers = API_RUNTIME_HELPERS.filter((n) => !ownRuntimeImports.has(n));
-    const runtimeImport = helpers.length > 0 ? `import { ${helpers.join(', ')} } from './runtime.js';\n` : '';
+    const runtimeImport = (helpers.length > 0 ? `import { ${helpers.join(', ')} } from './runtime.js';\n` : '') + CACHE_RUNTIME_IMPORTS + '\n';
     const ownDataImports = new Set(
       [...rawScript.matchAll(/import\s*\{([^}]*)\}\s*from\s*['"]\.\/data\.js['"]/g)]
         .flatMap((m) => m[1].split(',').map((s) => s.trim().split(/\s+as\s+/)[0]).filter(Boolean))
@@ -2483,7 +2522,12 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   // A second `<script lang="ts">` block is page code, not template text: the blocks merge
   // in document order …
   const roseResolved = resolveRoseImports(pageScript, filePath, registry, resolveFrom);
-  const rawScript = roseResolved.script;
+  // `export const tags = [...]` is not a module constant: it is evaluated inside
+  // the render (it may read route params / $data) and collected through
+  // $cacheTag, so the host can index the cached document by tag.
+  const tagsExtracted = extractTagsExport(roseResolved.script, filePath);
+  const rawScript = tagsExtracted.script;
+  const cacheTagsExpr = tagsExtracted.expr;
   // The server-entry's node:crypto auth helpers (globalThis.__rosetackAuth) are emitted ONLY for apps that reference them - a bundle without the flag.
   const usesrosetackAuth = rawScript.includes('__rosetackAuth');
   const roseImports = roseResolved.imports;
@@ -3305,9 +3349,15 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   const isMiddleware = path.basename(filePath) === '_middleware.rose';
   const bootCode = deferBootCode(deferExpanded.count, deferExpanded.holds)
     + (awaitExpanded.blocks.length ? '\n' + awaitBootCode(awaitExpanded.blocks) : '');
+  // The tags expression reads state (`post:` + id) and $data like any template
+  // expression, so it goes through the same read-callification before it is
+  // emitted inside render, after every declaration it may read.
+  const cacheTagCode = cacheTagsExpr && !isMiddleware
+    ? `$cacheTag(${callifyStateReads(cacheTagsExpr, callifyNames)});`
+    : '';
   const ssr = isMiddleware
-    ? `${RUNTIME_IMPORTS}\n${dataRuntimeImport(cleanScript, importStmts)}\n${importStmts}\n\n${ssrExports}\n${ssrGuard}\n\n${cleanScript}\n`
-    : generateSSR(cleanScript + bootCode, compiledTemplate, stateDeclsCode, ssrExports, compiledHead, props, hasNamedSlots, importStmts, isComponent, ssrGuard, actions.length > 0, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath);
+    ? `${RUNTIME_IMPORTS}\n${CACHE_RUNTIME_IMPORTS}\n${dataRuntimeImport(cleanScript, importStmts)}\n${importStmts}\n\n${ssrExports}\n${ssrGuard}\n\n${cleanScript}\n`
+    : generateSSR(cleanScript + bootCode, compiledTemplate, stateDeclsCode, ssrExports, compiledHead, props, hasNamedSlots, importStmts, isComponent, ssrGuard, actions.length > 0, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath, cacheTagCode);
   const client = generateClient(cleanScript + bootCode, compiledTemplate, stateDeclsCode, eventBindings, exportStmts, compiledHead, props, hasNamedSlots, importStmts, isComponent, dataDeclsCode, hoistedConsts, inlineEachCount > 0, bindUsesPath);
 
   return {
@@ -6210,6 +6260,10 @@ function compileSlot(acc: string): string {
 }
 
 const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, untrack, getContext, $query, $t, $num, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $sse, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
+// Server-only cache invalidation helpers: kept out of RUNTIME_IMPORTS so the
+// client bundle never carries the tag machinery. Pages, middleware and API
+// routes all import them.
+const CACHE_RUNTIME_IMPORTS = `import { $cacheTag, takeCacheTags, revalidateTag, revalidatePath } from './runtime.js';`;
 /** The data layer is server-only, so it has its own entry (buildDir/data.js)
  *  instead of riding the isomorphic runtime: that keeps $db - and node:sqlite -
  *  out of every client bundle by construction. Imported only when the code
@@ -6318,7 +6372,7 @@ const __rhreg = (prefix, fn) => {
 };
 `;
 
-function generateSSR(script: string, templateFn: string, stateDeclsCode: string, exports = '', headFn = '', props: Array<{ name: string; def: string | null }> = [], namedSlots = false, imports = '', isComponent = false, guard = '', hasActions = false, dataDeclsCode = '', hoistedConsts = '', inlineEach = false, bindPath = false): string {
+function generateSSR(script: string, templateFn: string, stateDeclsCode: string, exports = '', headFn = '', props: Array<{ name: string; def: string | null }> = [], namedSlots = false, imports = '', isComponent = false, guard = '', hasActions = false, dataDeclsCode = '', hoistedConsts = '', inlineEach = false, bindPath = false, cacheTagCode = ''): string {
   // The head block renders to a clean html string (no markers) and is wrapped in an h marker pair: renderPage extracts it for <head> injection.
   const headCode = headFn
     ? `
@@ -6333,6 +6387,7 @@ const $setState = (key, value) => setState(key, value);` : '';
   const rawValue = bindPath ? RAW_VALUE_CODE : '';
   return `
 ${RUNTIME_IMPORTS}
+${CACHE_RUNTIME_IMPORTS}
 ${dataRuntimeImport(script + templateFn, imports)}
 ${imports}
 
@@ -6357,6 +6412,7 @@ export ${isComponent ? 'function' : 'async function'} render(closes, children, _
   ${stateDeclsCode}
   ${dataDeclsCode}
   ${hoistedConsts}
+  ${cacheTagCode}
   ${rhReg}
   ${rawValue}
 
@@ -7331,7 +7387,7 @@ import { renderMarkdown } from './content-md.ts';
 ${appUsesAuth ? "import crypto from 'node:crypto';" : "// no route references __rosetackAuth: the node:crypto auth helpers are omitted, keeping the bundle edge-loadable"}
 ${appUsesNet ? "import * as __rosetackDgram from 'node:dgram';\nimport * as __rosetackNet from 'node:net';" : "// no route opens a network listener ($udp/$tcp/$listen): the node:dgram/node:net imports are omitted, keeping the bundle edge-loadable"}
 ${appUsesWs ? "import * as __rosetackHttp from 'node:http';\nimport * as __rosetackCrypto from 'node:crypto';" : "// no route opens a WebSocket server ($websocket): the node:http/node:crypto imports are omitted, keeping the bundle edge-loadable"}
-import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
+import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, takeCacheTags, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
 export { __startNetwork, __stopNetwork };
 ${runtimePlugins.length > 0
     ? `import { hooks as __pluginHooks, hasRequestHooks as __hasRequestHooks, hasResponseHooks as __hasResponseHooks } from './plugins.js';`
@@ -8448,7 +8504,9 @@ async function renderPageStreamIsolated(pathname, write, shellOpen, clientTag, o
 void invalidateRenderCache;
 
 // Same reason, for the per-request context store: prod-server.ts installs an AsyncLocalStorage adapter.
-export { installContextStore };
+// takeCacheTags reads the tags a render collected on that store's bag (the cache index writer
+// asks it after the render, when the request scope is no longer the current one).
+export { installContextStore, takeCacheTags };
 `;
   try {
     const patterns = [...pages, ...apiRoutes].map(({ info }) => info.pattern);

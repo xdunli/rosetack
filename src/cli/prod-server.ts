@@ -20,6 +20,7 @@ import { applyServerTimeouts, createHttpServer, readBodyBounded, resolveServerOp
 import { pickContentEncoding, shouldCompressResponse } from './compression.js';
 import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
+import { CacheIndex, installRevalidateHost } from './cache-index.js';
 
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
 const brotliFast = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } };
@@ -45,7 +46,25 @@ const requestAls = new AsyncLocalStorage<Record<string, unknown>>();
 
 function runIsolated<T>(fn: () => T): T {
   return requestAls.run({}, fn);
-      /* client gone: the render still finishes */
+}
+
+/**
+ * The same isolation, with the store handed back to the caller: the tags a
+ * render collected live on that bag, and the writer of the cached bytes is the
+ * only party that sees both the bytes and the bag.
+ */
+function runIsolatedIn<T>(store: Record<string, unknown>, fn: () => T): T {
+  return requestAls.run(store, fn);
+}
+
+/** The tags a render collected on its context bag (empty when none). */
+function tagsOfStore(store: Record<string, unknown>): string[] {
+  const fn = (mod as { takeCacheTags?: (s: Record<string, unknown>) => string[] } | null)?.takeCacheTags;
+  if (typeof fn === 'function') {
+    try { return fn(store) ?? []; } catch { return []; }
+  }
+  const raw = store['__rosetackCacheTags'];
+  return Array.isArray(raw) ? raw.map(String) : [];
 }
 
 // Static roots hold public bytes only. The project root is deliberately NOT one:
@@ -199,15 +218,61 @@ const HOT_TTL = 10_000;
 // An invalidation is only sound if it lands AFTER the mutation commits. The clear used to
 // sit at the top of the non-GET handler - before the app's write …
 let hotGen = 0;
-function invalidateHot(): void {
+/**
+ * Drop cached responses. With paths, only entries whose pathname is one of them (or sits
+ * below one) go; without, the whole cache does. Returns how many entries were dropped.
+ */
+function invalidateHot(paths?: string[] | null): number {
   hotGen++;
-  hotCache.clear();
-  const fn = (mod as any).invalidateRenderCache;
-  if (typeof fn === 'function') fn();
+  let dropped = 0;
+  if (!paths) {
+    dropped = hotCache.size;
+    hotCache.clear();
+    // The static file cache may hold a just-deleted ISR document for its
+    // re-stat window; a full invalidation drops it outright.
+    fileCache.clear();
+  } else {
+    const wanted = paths.map((p) => p.replace(/\/+$/, '') || '/');
+    const matches = (pathname: string): boolean =>
+      wanted.some((p) => pathname === p || pathname.startsWith(p === '/' ? '/' : p + '/'));
+    for (const key of [...hotCache.keys()]) {
+      const pathname = key.split('|')[0]!;
+      if (matches(pathname)) {
+        hotCache.delete(key);
+        dropped++;
+      }
+    }
+    for (const key of [...fileCache.keys()]) {
+      if (matches(key.replace(/\/+$/, '') || '/')) fileCache.delete(key);
+    }
+  }
+  const invalidatePath = (mod as any)?.invalidatePath;
+  if (paths && typeof invalidatePath === 'function') {
+    for (const p of paths) invalidatePath(p);
+  } else {
+    const fn = (mod as any).invalidateRenderCache;
+    if (typeof fn === 'function') fn();
+  }
+  return dropped;
 }
 // An app that mutates state OUTSIDE a request - a queue consumer, a cron, a $store write
 // from a websocket handler - has no non-GET request to hang the invalidation on …
-(globalThis as unknown as { __rosetackInvalidateHot?: () => void }).__rosetackInvalidateHot = invalidateHot;
+(globalThis as unknown as { __rosetackInvalidateHot?: () => void }).__rosetackInvalidateHot = () => { invalidateHot(); };
+
+/**
+ * The tag/path index for this deployment: pathname -> tags, persisted under
+ * dist/.rosetack/cache-index.json, plus the epoch that guards write-backs.
+ */
+const cacheIndex = new CacheIndex(dist);
+const revalidateHost = installRevalidateHost({
+  dir: dist,
+  index: cacheIndex,
+  invalidateHot,
+  invalidateRender: () => {
+    const fn = (mod as any)?.invalidateRenderCache;
+    if (typeof fn === 'function') fn();
+  },
+});
 
 const gzipFallback: zlib.ZlibOptions = { level: 6 };
 
@@ -337,13 +402,15 @@ function refusesStore(response: Response, carried: string[] = []): boolean {
 
 async function refetchHot(pathname: string, cookieHeader: string, dims: string[], names: string[]): Promise<void> {
   const gen = hotGen;
+  const epoch = cacheIndex.currentEpoch();
   const headers: Record<string, string> = { 'user-agent': 'rosetack-hot' };
   if (cookieHeader) headers.cookie = cookieHeader;
   // The warm render must negotiate the SAME dimensions the entry it fills is keyed by: a
   // header-less warm render stored under a language (or a declared header) key would serve …
   if (dims[0]) headers['accept-language'] = dims[0];
   for (let i = 0; i < names.length; i++) if (dims[i + 1]) headers[names[i]!] = dims[i + 1]!;
-  const response = await runIsolated(() => handle!(new Request('http://localhost' + pathname, { headers })));
+  const store: Record<string, unknown> = {};
+  const response = await runIsolatedIn(store, () => handle!(new Request('http://localhost' + pathname, { headers })));
   const csp = response.headers.get('content-security-policy') || '';
   const key = hotKey(pathname, cookieHeader, dims);
   if (!cacheable(response.status) || csp.includes('nonce-') || refusesStore(response, names)) {
@@ -361,8 +428,9 @@ async function refetchHot(pathname: string, cookieHeader: string, dims: string[]
   if (!cookieHeader && cookies.length) { hotCache.delete(key); return; }
   const raw = Buffer.from(await response.arrayBuffer());
   // An invalidation landed while this render was in flight: the bytes may predate it, and
-  // the cache was already cleared …
-  if (gen !== hotGen) return;
+  // the cache was already cleared - the tag index epoch is the second witness (a
+  // revalidateTag/revalidatePath moved it).
+  if (gen !== hotGen || epoch !== cacheIndex.currentEpoch()) return;
   hotCacheEvict();
   hotCache.set(key, {
     raw,
@@ -373,6 +441,9 @@ async function refetchHot(pathname: string, cookieHeader: string, dims: string[]
     fetchedAt: Date.now(),
     status: response.status,
   });
+  // The render's own declarations, on the same bag the tags were collected in.
+  const tags = tagsOfStore(store);
+  if (tags.length) cacheIndex.record(pathname, tags, epoch);
 }
 
 // In-flight warm dedup: a cookieless GET storm against an empty cache used to replay the
@@ -442,10 +513,10 @@ function cacheable(status: number): boolean {
   return status === 200 || status === 404;
 }
 
-function fillHot(pathname: string, cookieHeader: string, dims: string[], names: string[], response: Response, memo: { raw: Buffer; br?: Buffer; gzip?: Buffer }, etag: string, gen: number): void {
+function fillHot(pathname: string, cookieHeader: string, dims: string[], names: string[], response: Response, memo: { raw: Buffer; br?: Buffer; gzip?: Buffer }, etag: string, gen: number, epoch: number, tags: string[]): void {
   // The render behind this response may predate an invalidation that landed while it ran
   // (the request path awaits the body and the compression before storing).
-  if (gen !== hotGen) return;
+  if (gen !== hotGen || epoch !== cacheIndex.currentEpoch()) return;
   if (!cacheable(response.status)) return;
   const csp = response.headers.get('content-security-policy') || '';
   if (csp.includes('nonce-')) return;
@@ -464,6 +535,7 @@ function fillHot(pathname: string, cookieHeader: string, dims: string[], names: 
   if (!cookieHeader && cookies.length) return;
   hotCacheEvict();
   hotCache.set(hotKey(pathname, cookieHeader, dims), { ...memo, headers: head, etag, fetchedAt: Date.now(), status: response.status });
+  if (tags.length) cacheIndex.record(pathname, tags, epoch);
 }
 
 const fileCache = new Map<string, { filePath: string; raw: Buffer; br?: Buffer; gzip?: Buffer; compressed: boolean; etag: string; mtimeMs: number; size: number; ino: number; checkedAt: number }>();
@@ -552,17 +624,13 @@ function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): 
     try {
       if (!revalidateMod) revalidateMod = mod;
       const payload = JSON.parse(body || '{}');
-      // The endpoint short-circuits before the handler's non-GET branch, so it owes its own
-      // invalidation - and it used to drop only the render memo …
-      if (payload.all) {
-        invalidateHot();
-        res.end(JSON.stringify({ revalidated: true, scope: 'all' }));
-      } else {
-        let n = 0;
-        for (const p of payload.paths || []) n += revalidateMod.invalidatePath(String(p));
-        invalidateHot();
-        res.end(JSON.stringify({ revalidated: true, paths: (payload.paths || []).length, dropped: n }));
-      }
+      // `{ all }`, `{ tag }` / `{ tags }`, `{ path }` / `{ paths }`; `prefix: true`
+      // widens a tag or path to its prefix. The host drops the ISR files, the hot
+      // entries and the render memo, and moves the epoch so an in-flight render
+      // cannot write its pre-invalidation bytes back.
+      const outcome = revalidateHost.run(payload);
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ revalidated: true, ...outcome }));
     } catch (e: any) {
       res.statusCode = 400; res.end(JSON.stringify({ error: String(e).slice(0, 120) }));
     }
@@ -783,6 +851,8 @@ const server = createHttpServer(async (req, res) => {
   trackResponseWrites(res, timeouts.writeTimeout);
   // The generation this request's renders belong to: captured before handle() runs …
   const reqGen = hotGen;
+  const reqEpoch = cacheIndex.currentEpoch();
+  const renderStore: Record<string, unknown> = {};
   try {
     await ready;
     if (handleRevalidate(req, res)) return;
@@ -855,12 +925,12 @@ const server = createHttpServer(async (req, res) => {
     const withPeer = (r: Request): Request => (peer ? Object.assign(r, { __rosetackPeer: peer }) : r);
     let response: Response;
     try {
-      response = await runIsolated(() => handle!(withPeer(new Request(url, init))));
+      response = await runIsolatedIn(renderStore, () => handle!(withPeer(new Request(url, init))));
     } catch (err) {
       if (!replayable) throw err;
       console.warn('[rosetack] render failed, retrying once:', (err as Error)?.message ?? err);
       await new Promise((r) => setTimeout(r, 200));
-      response = await runIsolated(() => handle!(withPeer(new Request(url, init))));
+      response = await runIsolatedIn(renderStore, () => handle!(withPeer(new Request(url, init))));
     }
     res.statusCode = response.status;
     // set-cookie is a list header: forEach delivers it per value and setHeader replaces, so
@@ -905,7 +975,7 @@ const server = createHttpServer(async (req, res) => {
         res.setHeader('Content-Encoding', enc);
       }
       res.setHeader('Content-Length', String(body.length));
-      if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, memo, etag, reqGen);
+      if (req.method === 'GET') fillHot(hotTarget, cookieHeader, dims, names, response, memo, etag, reqGen, reqEpoch, tagsOfStore(renderStore));
       res.end(body);
       writeAccessLine(req, res, body.length);
     } else {

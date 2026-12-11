@@ -2075,6 +2075,58 @@ export function getContext(): Record<string, unknown> {
 }
 
 /**
+ * The cache-tag slot on the request context. A render collects the tags its
+ * document depends on (`export const tags = [...]` compiles to this call, and
+ * app code calls `$cacheTag('posts')` directly); the host that writes the
+ * cached bytes reads the slot back and records path -> tags.
+ */
+const CACHE_TAGS_KEY = '__rosetackCacheTags';
+
+/** Tag the document being rendered, so `revalidateTag` can drop it later. */
+export function $cacheTag(...tags: unknown[]): void {
+  const ctx = getContext();
+  let list = ctx[CACHE_TAGS_KEY] as string[] | undefined;
+  if (!list) {
+    list = [];
+    ctx[CACHE_TAGS_KEY] = list;
+  }
+  const add = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) add(item);
+      return;
+    }
+    if (value === undefined || value === null) return;
+    const tag = String(value).trim();
+    if (tag && !list!.includes(tag)) list!.push(tag);
+  };
+  for (const tag of tags) add(tag);
+}
+
+/** A copy of the tags collected so far for this render (or for a captured store). */
+export function takeCacheTags(store?: Record<string, unknown>): string[] {
+  const list = (store ?? getContext())[CACHE_TAGS_KEY];
+  return Array.isArray(list) ? [...(list as string[])] : [];
+}
+
+/**
+ * Drop every cached path carrying the tag (exact match by default; prefix
+ * matches `post:*` for `revalidateTag('post:', { prefix: true })`).
+ * Returns how many paths were invalidated. Inert where no cache exists.
+ */
+export function revalidateTag(tag: string, options?: { prefix?: boolean }): number {
+  const host = (globalThis as { __rosetackRevalidate?: { tag?: (t: string, prefix?: boolean) => number } }).__rosetackRevalidate;
+  if (!host || typeof host.tag !== 'function') return 0;
+  return Number(host.tag(String(tag), options?.prefix === true)) || 0;
+}
+
+/** Drop one cached pathname (the exact document; a path prefix is opt-in). */
+export function revalidatePath(pathname: string, options?: { prefix?: boolean }): number {
+  const host = (globalThis as { __rosetackRevalidate?: { path?: (p: string, prefix?: boolean) => number } }).__rosetackRevalidate;
+  if (!host || typeof host.path !== 'function') return 0;
+  return Number(host.path(String(pathname), options?.prefix === true)) || 0;
+}
+
+/**
  * The address the request really came from.
  *
  * A Node host knows its socket peer, and that peer is the truth: `x-forwarded-for`

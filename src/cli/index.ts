@@ -13,6 +13,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { Worker } from 'worker_threads';
 import { assertEmittedJsParseable, buildProject, resolveProjectLayers, scanRoseFiles, scanComponentFiles, scriptOf, extractExports, loadConfig, RoseError, errorInfo, codeFrame, styleOnlyChange, __compileCacheStats, type RouteInfo } from '../compiler/index.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
+import { CacheIndex, installRevalidateHost, isrFileFor } from './cache-index.js';
 import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
 import { generatePwaFiles, injectPwaHead, type PwaOptions } from '../pwa.js';
 import { beginStageBatch, endStageBatch } from '../export/desktop-shell.js';
@@ -313,6 +314,24 @@ const SRC_DIR = process.argv[3] && !process.argv[3].startsWith('-') ? path.resol
 // The deploy dir is ./dist of the directory the command ran from - a documented contract (tests/test-cli.mjs asserts it): building a project.
 const OUT_DIR = path.join(process.cwd(), 'dist');
 
+/**
+ * pathname -> cache tags, persisted beside the ISR files, and the epoch that
+ * guards write-backs: a render that started before a revalidateTag/
+ * revalidatePath refuses to write its pre-invalidation bytes.
+ */
+const cacheIndex = new CacheIndex(OUT_DIR);
+const revalidateHost = installRevalidateHost({
+  dir: OUT_DIR,
+  index: cacheIndex,
+  invalidateHot: () => {
+    // This half keeps no in-memory response cache; the static file cache must
+    // re-stat, and the render memo is cleared below.
+    fileCache.clear();
+    return 0;
+  },
+  invalidateRender: () => { if (invalidateHook) invalidateHook(); },
+});
+
 const PORT = Number(process.env.PORT) || 3000;
 
 // Set by each long-running command from its resolved server options; the
@@ -407,6 +426,9 @@ async function build(planned?: RuntimePlan): Promise<void> {
   setExtraCsp(config.csp?.connectSrc ?? '', config.csp?.imgSrc ?? '');
   // Dev serves documents on demand (renderPage per request) so a save only has to
   // recompile, never re-render every route …
+  // A full build bakes a fresh set of documents, so its tag index starts fresh too
+  // (the prerender pass below records each route's tags as it writes the file).
+  if (!devMode) cacheIndex.reset();
   const skipped = devMode ? [] : await prerender(routes, staticRoutes, flagArg('--bake-cookie') ?? '');
   await writeIfChanged(path.join(OUT_DIR, 'broken.json'), JSON.stringify(skipped));
   const ssrModule = await loadServer();
@@ -856,6 +878,16 @@ function installContextStore(ssrModule: any): void {
   });
 }
 
+/** The tags a render collected on its own context bag (empty when none). */
+function tagsOf(store: Record<string, unknown>, ssrModule?: any): string[] {
+  const fn = ssrModule?.takeCacheTags;
+  if (typeof fn === 'function') {
+    try { return fn(store) ?? []; } catch { return []; }
+  }
+  const raw = store['__rosetackCacheTags'];
+  return Array.isArray(raw) ? raw.map(String) : [];
+}
+
 async function runPool(tasks: Array<() => Promise<void>>, limit: number): Promise<void> {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, async () => {
@@ -951,7 +983,8 @@ async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeC
   await prunePrerendered(OUT_DIR, keep);
 
   const write = async (routePath: string, file: string, forced = false) => {
-    await requestAls.run({}, async () => {
+    const store: Record<string, unknown> = {};
+    await requestAls.run(store, async () => {
       // The bake cookie rides ONLY a forced route: a normal prerender probes
       // anonymously, so naming one route never bake-authenticates the others.
       const mw = await ssrModule.runMiddleware({ method: 'GET', url: routePath, headers: forced && bakeCookie ? { cookie: bakeCookie } : {} });
@@ -996,6 +1029,11 @@ async function prerender(routes: RouteInfo[], forcedRoutes: string[] = [], bakeC
       } else {
         await fs.promises.rm(statePath, { force: true });
       }
+      // The document is cached bytes: index the tags its render declared. The
+      // build owns the process, so the epoch cannot move mid-prerender - but the
+      // record still names it, the same contract a runtime write-back follows.
+      const tags = tagsOf(store, ssrModule);
+      if (tags.length) cacheIndex.record(routePath, tags, cacheIndex.currentEpoch());
       console.log(`prerendered ${routePath} -> ${path.relative(process.cwd(), file)}`);
     });
   };
@@ -1106,16 +1144,39 @@ const isrBusy = new Set<string>();
 function revalidateInBackground(routePath: string, filePath: string): void {
   if (isrBusy.has(filePath)) return;
   isrBusy.add(filePath);
+  const epoch = cacheIndex.currentEpoch();
   void (async () => {
     try {
       const ssrModule = await loadServer();
       installContextStore(ssrModule);
-      await requestAls.run({}, async () => {
+      const store: Record<string, unknown> = {};
+      await requestAls.run(store, async () => {
         ssrModule.setQuery?.({});
         const page = await ssrModule.renderPage(routePath);
         if (page.status === 200) {
-          await fs.promises.writeFile(filePath, getHtmlShell(page.html, page.state, page.head, page.csr !== false, page.lang, page.dir, '', page.shell !== false, ssrModule.sliceKeyFor?.(routePath) ?? null, (await loadConfig(SRC_DIR)).viewport ?? ''));
+          // A revalidateTag/revalidatePath that landed while this render ran owns
+          // the file now: its next request must rebuild, not adopt these bytes.
+          if (epoch !== cacheIndex.currentEpoch()) {
+            console.log(`rosetack: dropped a stale background render of ${routePath} (invalidated mid-render)`);
+            return;
+          }
+          const html = getHtmlShell(page.html, page.state, page.head, page.csr !== false, page.lang, page.dir, '', page.shell !== false, ssrModule.sliceKeyFor?.(routePath) ?? null, (await loadConfig(SRC_DIR)).viewport ?? '');
+          // The shell build awaits; an invalidation may have landed in that window.
+          if (epoch !== cacheIndex.currentEpoch()) {
+            console.log(`rosetack: dropped a stale background render of ${routePath} (invalidated before write)`);
+            return;
+          }
+          await fs.promises.writeFile(filePath, html);
+          // The write itself is async: if the epoch moved under it, remove exactly
+          // the bytes this render wrote (never a newer render's file).
+          if (epoch !== cacheIndex.currentEpoch()) {
+            try { if (fs.readFileSync(filePath, 'utf-8') === html) fs.rmSync(filePath, { force: true }); } catch { /* replaced already */ }
+            console.log(`rosetack: dropped a stale background render of ${routePath} (invalidated during write)`);
+            return;
+          }
           fileCache.delete(filePath);
+          const tags = tagsOf(store, ssrModule);
+          if (tags.length) cacheIndex.record(routePath, tags, epoch);
           console.log(`rosetack: revalidated ${routePath} in the background`);
         }
       });
@@ -1670,9 +1731,16 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         const body = raw.toString('utf-8');
         try {
           const payload = JSON.parse(body || '{}');
-          if (invalidateHook) invalidateHook();
+          // `{ all }`, `{ tag }`/`{ tags }`, `{ path }`/`{ paths }`, `prefix: true`:
+          // the host drops the ISR files, the file cache and the render memo.
+          const outcome = revalidateHost.run(payload);
+          // Cluster mode: tell the primary so every sibling reloads the index and
+          // drops its in-memory copies (the file itself already changed).
+          if (typeof process.send === 'function') {
+            try { process.send({ type: 'rosetack:revalidate' }); } catch { /* primary gone */ }
+          }
           res.setHeader('content-type', 'application/json');
-          res.end(JSON.stringify({ revalidated: true, scope: payload.all ? 'all' : 'paths' }));
+          res.end(JSON.stringify({ revalidated: true, ...outcome }));
         } catch (e: any) {
           res.statusCode = 400; res.end(JSON.stringify({ error: String(e).slice(0, 120) }));
         }
@@ -1698,10 +1766,14 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
     const ready = settled ? settled.then(() => loadServer()) : loadServer();
     ready.then(async (ssrModule: any) => {
       installContextStore(ssrModule);
-      return requestAls.run({}, async () => {
+      const renderStore: Record<string, unknown> = {};
+      return requestAls.run(renderStore, async () => {
         // The body-bearing callbacks below fire from the socket's 'end' event, which Node
         // triggers OUTSIDE this scope: capture the store so they can re-enter it …
         const requestStore = requestAls.getStore();
+        // The epoch this render belongs to: a revalidate that lands mid-render rejects
+        // this request's tag record instead of indexing pre-invalidation bytes.
+        const reqEpoch = cacheIndex.currentEpoch();
         // Opt-in rate limits run before anything that executes app code: a page
         // action or an api handler is the expensive half of a write.
         if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -1931,6 +2003,13 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
 
       let safe = path.normalize(pathnameOf(req.url || '/')).replace(/^(\.\.(\/)?)+/, '');
       if (safe === '\\' || safe === '/') safe = '/';
+      // Build-owned cache state (the tag index) is never a public asset.
+      const safeUrl = safe.replace(/\\/g, '/');
+      if (safeUrl === '/.rosetack' || safeUrl.startsWith('/.rosetack/')) {
+        res.statusCode = 404;
+        res.end();
+        return;
+      }
       let filePath = path.join(dir, safe);
       // A file in public/ answers at the root too: pages link /logo.svg, not
       // /public/logo.svg, and the build keeps the bytes under public/.
@@ -2164,12 +2243,47 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           }
         }
         done();
+        if (req.method === 'GET') {
+          const tags = tagsOf(renderStore, ssrModule);
+          if (tags.length) cacheIndex.record(safe2, tags, reqEpoch);
+        }
         return;
       }
       const hasQuery = (req.url || '').includes('?');
       const page = req.method === 'GET' && !hasQuery && ssrModule.renderPageCached
         ? await ssrModule.renderPageCached(safe2, String(req.headers.cookie || ''), '', hotVaryValues(safe2, ssrModule.hotVaryFor, (n) => req.headers[n] as string | undefined).join('\u0000'))
         : await ssrModule.renderPage(safe2);
+      if (req.method === 'GET') {
+        const tags = tagsOf(renderStore, ssrModule);
+        if (tags.length) cacheIndex.record(safe2, tags, reqEpoch);
+      }
+      // An ISR document whose file an invalidation deleted is re-baked from this
+      // render - the next request is a HIT again. Only a route with a revalidate
+      // window, only the plain URL, only an anonymous request (a baked document
+      // must not carry one visitor's session), and only when the epoch did not
+      // move mid-render.
+      if (req.method === 'GET' && !hasQuery && isr && !devMode && !req.headers.cookie && page.status === 200 && reqEpoch === cacheIndex.currentEpoch()) {
+        const rev = ((ssrModule.revalidate as { pattern: string; seconds: number }[]) || [])
+          .find((r) => ssrModule.matchRoute(r.pattern, safe2));
+        const target = isrFileFor(dir, safe2);
+        if (rev && target && !fs.existsSync(target)) {
+          try {
+            const html = getHtmlShell(page.html, page.state, page.head, page.csr !== false, page.lang, page.dir, '', page.shell !== false, ssrModule.sliceKeyFor?.(safe2) ?? null, (await loadConfig(SRC_DIR)).viewport ?? '');
+            if (reqEpoch === cacheIndex.currentEpoch()) {
+              await fs.promises.mkdir(path.dirname(target), { recursive: true });
+              await fs.promises.writeFile(target, html);
+              if (reqEpoch !== cacheIndex.currentEpoch()) {
+                // An invalidation landed during the write: remove only our bytes.
+                try { if (fs.readFileSync(target, 'utf-8') === html) fs.rmSync(target, { force: true }); } catch { /* replaced already */ }
+              } else {
+                fileCache.delete(target);
+              }
+            }
+          } catch (err) {
+            console.error(`rosetack: re-bake of ${safe2} failed:`, err instanceof Error ? err.message : err);
+          }
+        }
+      }
       await sendPage(req, res, ssrModule, hookCtx, page, safe2);
       });
     }).catch((err: unknown) => {
@@ -2414,6 +2528,13 @@ function installServerLifecycle(
   if (typeof (process as { send?: unknown }).send === 'function') {
     process.on('message', (message: any) => {
       if (message && message.type === 'rosetack:shutdown') stop(String(message.signal || 'SIGTERM'));
+      // A sibling worker invalidated a tag/path: its index write is the truth, so
+      // reload it and drop this worker's in-memory copies of the same documents.
+      if (message && message.type === 'rosetack:revalidate') {
+        cacheIndex.reload();
+        fileCache.clear();
+        if (invalidateHook) invalidateHook();
+      }
     });
   }
 }
@@ -2676,7 +2797,16 @@ async function serve(): Promise<void> {
     const port = await freePort(Number(process.env.PORT) || 3000);
     for (let i = 0; i < workers; i++) cluster.fork({ PORT: String(port) });
     cluster.on('message', (worker: any, msg: any) => {
-      if (!msg || msg.type !== 'rosetack:store') return;
+      if (!msg) return;
+      if (msg.type === 'rosetack:revalidate') {
+        // One worker dropped the documents: every sibling must drop its own
+        // in-memory copies and adopt the new epoch.
+        for (const w of Object.values<any>(cluster.workers ?? {})) {
+          if (w && w.id !== worker.id) w.send(msg);
+        }
+        return;
+      }
+      if (msg.type !== 'rosetack:store') return;
       for (const w of Object.values<any>(cluster.workers ?? {})) {
         if (w && w.id !== worker.id) w.send(msg);
       }
