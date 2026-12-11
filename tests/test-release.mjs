@@ -123,7 +123,8 @@ function unzipSingle(file) {
   const version = '0.2.6';
   const tag = `v${version}`;
   const target = targetForTag(tag);
-  assert(target >= 28 && target <= 33, `the target for ${tag} is in 28..33 (${target})`);
+  const cycle = Math.max(1, Number(process.env.ROSETACK_RELEASE_EVERY) || 35);
+  assert(target === cycle, `the target for ${tag} is the 35-commit cycle (${target})`);
   assert(targetForTag(tag) === target, 'the target is stable across calls');
 
   const dir = makeRepo({ version, tag, commits: target - 1 });

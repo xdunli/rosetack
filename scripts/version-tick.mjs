@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Patch release tick: count the commits since the last tag and, once the count
 // reaches this cycle's target, bump the patch version, fold the bump into the
-// last commit and tag it. The target is 28-33 commits, picked from a hash of the
-// tag name, so repeated runs on the same range always agree.
+// last commit and tag it. The cycle is 35 commits (ROSETACK_RELEASE_EVERY
+// overrides it); the target stays a function of the tag name so repeated runs
+// on the same range always agree.
 //
 //   node scripts/version-tick.mjs           check, and release when due
 //   node scripts/version-tick.mjs --check   only report; never write or tag
@@ -14,8 +15,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const MIN_TARGET = 28;
-const MAX_TARGET = 33;
+// One release every CYCLE commits. Kept as a range-shaped pair so targetForTag
+// stays a pure function of the tag name.
+const CYCLE = Math.max(1, Number(process.env.ROSETACK_RELEASE_EVERY) || 35);
+const MIN_TARGET = CYCLE;
+const MAX_TARGET = CYCLE;
 
 const SELF = fileURLToPath(import.meta.url);
 const REPO = path.resolve(path.dirname(SELF), '..');

@@ -6,8 +6,8 @@ Two zero-dependency scripts keep patch releases and history bundles mechanical.
 
 Counts the commits since the last tag (`git describe --tags --abbrev=0` +
 `git rev-list --count`) and releases once the count reaches this cycle's target.
-The target is 28-33 commits, picked from a hash of the tag name, so repeated
-runs on the same range always agree.
+The cycle is 35 commits (`ROSETACK_RELEASE_EVERY` overrides it); the target is
+still derived from the tag name, so repeated runs on the same range agree.
 
 When due, it bumps only the patch number (`0.2.6` -> `0.2.7`, never the minor),
 updates `package.json`, the two root entries of `package-lock.json` and
