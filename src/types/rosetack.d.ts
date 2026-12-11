@@ -55,6 +55,9 @@ declare function $persist<T>(initial: T): Getter<T>;
  * Declaration form: `let x = $kv(() => expensive(), 60)`. The compiler turns
  * it into seeded $state backed by the server-side memo - the value arrives
  * with the first render and every request inside the TTL shares one compute.
+ * Once the TTL runs out the memo keeps the old value and answers with it while
+ * ONE background recompute refreshes the entry, so a hot key never makes a
+ * render wait on its own refresh.
  */
 declare function $kv<T>(compute: () => T | Promise<T>, ttlSeconds?: number): Getter<T>;
 
@@ -270,9 +273,13 @@ declare var __rosetackAuth: {
 
 declare var __rosetackKvApi: {
   kv: {
+    /** The value, fresh or expired: an expired entry still answers (stale-while-revalidate). */
     get(key: string): unknown;
+    /** The raw entry - value, expiry and staleness - for a caller that must inspect it. */
+    peek(key: string): { v: unknown; exp: number; stale?: boolean } | undefined;
     set(key: string, value: unknown, ttlSeconds?: number): void;
     del(key: string): void;
+    /** True only while the entry is still inside its TTL. */
     has(key: string): boolean;
   };
   kvMemo: typeof $kv;

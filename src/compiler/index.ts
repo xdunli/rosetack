@@ -8506,8 +8506,18 @@ export const kv = {
   get(key: string): unknown {
     const e = __kvStore.get(key);
     if (!e) return undefined;
-    if (e.exp < Date.now()) { __kvStore.delete(key); return undefined; }
+    if (e.exp < Date.now()) {
+      // Stale-while-revalidate: an expired entry is kept (not deleted) so the
+      // memo below can hand its value back while a background recompute runs.
+      // Deleting here used to make every reader of a hot key wait on compute.
+      e.stale = true;
+      return e.v;
+    }
     return e.v;
+  },
+  /** The entry regardless of expiry, for the stale-read path. */
+  peek(key: string): { v: unknown; exp: number; stale?: boolean } | undefined {
+    return __kvStore.get(key) as { v: unknown; exp: number; stale?: boolean } | undefined;
   },
   set(key: string, value: unknown, ttlSeconds = 300): void {
     if (__kvStore.size > 1000) {
@@ -8662,9 +8672,46 @@ globalThis.__rosetackAuth = auth;
 
 // Concurrent missers on a cold key share ONE compute through this inflight map - the check-then-set shape alone lets N simultaneous cold readers hammer.
 const __kvInflight = new Map<string, Promise<unknown>>();
-export async function $kv(key: string, compute: () => unknown | Promise<unknown>, ttlSeconds = 300): Promise<unknown> {
-  const hit = kv.get(key);
-  if (hit !== undefined) return hit;
+/**
+ * Cached computation. Three behaviours:
+ *   - a fresh entry answers at once;
+ *   - an EXPIRED entry answers with its stale value while ONE background
+ *     recompute refreshes it (stale-while-revalidate) - a hot key whose TTL runs
+ *     out must not make every concurrent reader wait on compute;
+ *   - a cold key computes, and concurrent cold readers share that one compute
+ *     through the inflight map (no thundering herd).
+ *
+ * fresh: true skips the stale answer and waits for the recompute.
+ */
+export async function $kv(
+  key: string,
+  compute: () => unknown | Promise<unknown>,
+  ttlSeconds = 300,
+  opts: { fresh?: boolean } = {},
+): Promise<unknown> {
+  const now = Date.now();
+  const entry = kv.peek(key);
+  if (entry && !opts.fresh) {
+    if (entry.exp >= now) return entry.v;
+    // Stale: refresh in the background, answer with the old value now.
+    if (!__kvInflight.has(key)) {
+      const refresh = (async () => {
+        try {
+          const v = await compute();
+          if (v !== undefined) kv.set(key, v, ttlSeconds);
+          return v;
+        } catch (err) {
+          // A failed refresh leaves the stale value serving; the TTL keeps it
+          // from serving forever because the next reader retries.
+          throw err;
+        }
+      })();
+      __kvInflight.set(key, refresh);
+      refresh.finally(() => { __kvInflight.delete(key); }).catch(() => {});
+    }
+    return entry.v;
+  }
+  if (entry && entry.exp >= now && opts.fresh) return entry.v;
   let p = __kvInflight.get(key);
   if (!p) {
     p = (async () => {
