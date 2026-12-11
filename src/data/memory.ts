@@ -12,6 +12,8 @@ interface MemoryColumn {
   name: string;
   type: string;
   pk: boolean;
+  /** Position in the primary key (1-based), 0 when not part of it. */
+  pkOrder: number;
   notNull: boolean;
   unique: boolean;
   autoIncrement: boolean;
@@ -29,6 +31,12 @@ interface MemoryTable {
   rows: Row[];
   indexes: MemoryIndex[];
   sql: string;
+  /** The primary key columns, in key order (empty for a table without one). */
+  primaryKey: string[];
+  /** AUTOINCREMENT's monotonic counter (max ever assigned + 1). */
+  sequence: number;
+  /** The last rowid the table assigned, for last_insert_rowid(). */
+  lastRowid: number;
 }
 
 interface StatementResult extends ExecuteResult {
@@ -162,6 +170,7 @@ function cloneTables(tables: Map<string, MemoryTable>): Map<string, MemoryTable>
       columns: table.columns.map((c) => ({ ...c })),
       indexes: table.indexes.map((i) => ({ ...i, columns: [...i.columns] })),
       rows: table.rows.map((row) => ({ ...row })),
+      primaryKey: [...table.primaryKey],
     });
   }
   return out;
@@ -172,10 +181,20 @@ function columnKey(table: MemoryTable, name: string): string | undefined {
   return table.columns.find((c) => c.name.toLowerCase() === lower)?.name;
 }
 
-function uniqueSets(table: MemoryTable): Array<{ name: string; columns: string[] }> {
-  const sets: Array<{ name: string; columns: string[] }> = table.indexes.map((i) => ({ name: i.name, columns: i.columns }));
+/**
+ * Every UNIQUE set a row must satisfy: the primary key first (it is never
+ * NULL-allowed and always enforced), then explicit UNIQUE indexes and single
+ * UNIQUE columns. A key containing NULL is not a conflict in SQLite (NULLs
+ * are distinct) - the caller decides that per set, since a primary key can
+ * never hold NULL anyway.
+ */
+function uniqueSets(table: MemoryTable): Array<{ name: string; columns: string[]; primary: boolean }> {
+  const sets: Array<{ name: string; columns: string[]; primary: boolean }> = [];
+  // A distinct name, so an explicit index called like a column cannot shadow it.
+  if (table.primaryKey.length) sets.push({ name: `sqlite_autoindex_${table.name}_pk`, columns: table.primaryKey, primary: true });
+  for (const index of table.indexes) sets.push({ name: index.name, columns: index.columns, primary: false });
   for (const column of table.columns) {
-    if (column.unique) sets.push({ name: `sqlite_autoindex_${table.name}_${sets.length + 1}`, columns: [column.name] });
+    if (column.unique) sets.push({ name: `sqlite_autoindex_${table.name}_${sets.length + 1}`, columns: [column.name], primary: false });
   }
   return sets;
 }
@@ -185,6 +204,18 @@ function uniqueKey(row: Row, columns: string[]): string {
     const value = row[c];
     return value === null || value === undefined ? null : typeof value === 'bigint' ? value.toString() : value;
   }));
+}
+
+/** SQLite: a UNIQUE key holding a NULL never conflicts (NULLs are distinct). */
+function keyHasNull(row: Row, columns: string[]): boolean {
+  return columns.some((c) => row[c] === null || row[c] === undefined);
+}
+
+/** The column a bare INTEGER PRIMARY KEY aliases to the rowid, if any. */
+function rowidAlias(table: MemoryTable): MemoryColumn | undefined {
+  if (table.primaryKey.length !== 1) return undefined;
+  const column = table.columns.find((c) => c.name === table.primaryKey[0]);
+  return column && column.type === 'INTEGER' ? column : undefined;
 }
 
 function evalDefault(sql: string | undefined): unknown {
@@ -355,37 +386,62 @@ export class MemoryDriver implements DataDriver {
   private tables = new Map<string, MemoryTable>();
   private readonly queue = new SerialQueue();
   private manualSnapshot: Map<string, MemoryTable> | null = null;
+  private closed = false;
+  /** Statements arriving after close() are refused instead of silently
+   *  running on emptied tables (SQLite answers "database is not open"). */
+  private checkOpen(): void {
+    if (this.closed) throw new Error('data: the memory driver is closed (database is not open)');
+  }
 
   async execute(sql: string, params?: readonly unknown[]): Promise<ExecuteResult> {
-    return this.queue.run(() => this.exec(sql, normalizeParams(params)));
+    return this.queue.run(() => { this.checkOpen(); return this.exec(sql, normalizeParams(params)); });
   }
 
   async query<T = Row>(sql: string, params?: readonly unknown[]): Promise<T[]> {
-    const rows = await this.queue.run(() => this.exec(sql, normalizeParams(params)).rows);
+    const rows = await this.queue.run(() => { this.checkOpen(); return this.exec(sql, normalizeParams(params)).rows; });
     return rows as T[];
   }
 
+  /**
+   * Run `fn` atomically. The callback's handle is scoped to the transaction:
+   * after it returns or throws, every use of it is refused - SQLite would
+   * otherwise commit a stray statement outside the transaction or run it in
+   * whatever transaction is open next.
+   */
   async transaction<T>(fn: (tx: DataDriver) => T | Promise<T>): Promise<T> {
     return this.queue.run(async () => {
+      this.checkOpen();
       const snapshot = cloneTables(this.tables);
+      let active = true;
+      const guarded = (): void => {
+        if (!active) throw new Error('data: this transaction handle is no longer active');
+      };
       const tx: DataDriver = {
         kind: 'memory',
-        execute: async (sql, params) => this.exec(sql, normalizeParams(params)),
-        query: async <T>(sql: string, params?: readonly unknown[]): Promise<T[]> => this.exec(sql, normalizeParams(params)).rows as T[],
+        execute: async (sql, params) => { guarded(); return this.exec(sql, normalizeParams(params)); },
+        query: async <T>(sql: string, params?: readonly unknown[]): Promise<T[]> => { guarded(); return this.exec(sql, normalizeParams(params)).rows as T[]; },
         transaction: async () => { throw new Error('data: nested transactions are not supported by the memory driver'); },
-        close: async () => {},
+        close: async () => { guarded(); },
       };
       try {
-        return await fn(tx);
+        const out = await fn(tx);
+        active = false;
+        return out;
       } catch (err) {
+        active = false;
         this.tables = snapshot;
         throw err;
       }
     });
   }
 
+  /** Idempotent; after it no new statement runs. */
   async close(): Promise<void> {
-    this.tables.clear();
+    await this.queue.run(() => {
+      if (this.closed) return;
+      this.closed = true;
+      this.tables.clear();
+    });
   }
 
   /** Test/inspection seam: the rows of a table, without SQL. */
@@ -437,6 +493,9 @@ export class MemoryDriver implements DataDriver {
     c.expectWord('CREATE');
     const unique = c.matchWord('UNIQUE');
     if (c.matchWord('INDEX')) return this.createIndex(c, unique);
+    if (c.matchWord('TRIGGER')) {
+      throw new Error('data: the memory driver does not support triggers (CREATE TRIGGER) - use the SQLite driver');
+    }
     c.expectWord('TABLE');
     let ifNotExists = false;
     if (c.matchWord('IF')) { c.expectWord('NOT'); c.expectWord('EXISTS'); ifNotExists = true; }
@@ -472,15 +531,19 @@ export class MemoryDriver implements DataDriver {
       }
       c.matchPunct(',');
     }
-    for (const pk of compositePk) {
+    compositePk.forEach((pk, index) => {
       const column = columns.find((col) => col.name === pk);
-      if (column) { column.pk = true; column.notNull = true; }
-    }
+      if (column) { column.pk = true; column.pkOrder = index + 1; column.notNull = true; }
+    });
+    // The primary key in key order: the table-level list, or the single
+    // column that declared PRIMARY KEY inline.
+    const inlinePk = columns.filter((col) => col.pkOrder > 0).sort((a, b) => a.pkOrder - b.pkOrder).map((col) => col.name);
+    const primaryKey = compositePk.length ? compositePk : inlinePk;
     if (this.tables.has(name.toLowerCase())) {
       if (ifNotExists) return { changes: 0, lastInsertRowid: null, rows: [] };
       throw new Error(`data: table ${name} already exists`);
     }
-    const table: MemoryTable = { name, columns, rows: [], indexes: [], sql: '' };
+    const table: MemoryTable = { name, columns, rows: [], indexes: [], sql: '', primaryKey, sequence: 0, lastRowid: 0 };
     for (const cols of tableUniques) table.indexes.push({ name: `sqlite_autoindex_${name}_${table.indexes.length + 1}`, columns: cols });
     this.tables.set(name.toLowerCase(), table);
     return { changes: 0, lastInsertRowid: null, rows: [] };
@@ -488,7 +551,7 @@ export class MemoryDriver implements DataDriver {
 
   private parseColumn(c: Cursor): MemoryColumn {
     const name = c.identifier();
-    const column: MemoryColumn = { name, type: 'TEXT', pk: false, notNull: false, unique: false, autoIncrement: false };
+    const column: MemoryColumn = { name, type: 'TEXT', pk: false, pkOrder: 0, notNull: false, unique: false, autoIncrement: false };
     const constraintWords = new Set(['PRIMARY', 'NOT', 'UNIQUE', 'DEFAULT', 'REFERENCES', 'CHECK', 'COLLATE', 'CONSTRAINT', 'GENERATED']);
     const type = c.peek();
     if (type && type.type === 'word' && !constraintWords.has(type.value.toUpperCase())) {
@@ -502,6 +565,7 @@ export class MemoryDriver implements DataDriver {
       if (c.matchWord('PRIMARY')) {
         c.expectWord('KEY');
         column.pk = true;
+        column.pkOrder = 1;
         column.notNull = true;
         if (c.matchWord('AUTOINCREMENT')) column.autoIncrement = true;
       } else if (c.matchWord('NOT')) {
@@ -582,8 +646,17 @@ export class MemoryDriver implements DataDriver {
     c.matchWord('COLUMN');
     const column = this.parseColumn(c);
     if (table.columns.some((col) => col.name.toLowerCase() === column.name.toLowerCase())) throw new Error(`data: column ${column.name} already exists`);
+    // The same refusals SQLite makes, so a migration that would fail there
+    // fails here too: a PK or UNIQUE column cannot be added, and a NOT NULL
+    // column needs a non-NULL default when the table has rows.
+    if (column.pk) throw new Error(`data: cannot add a PRIMARY KEY column ('${column.name}') with ALTER TABLE`);
+    if (column.unique) throw new Error(`data: cannot add a UNIQUE column ('${column.name}') with ALTER TABLE; add it, then CREATE UNIQUE INDEX`);
+    const defaultValue = evalDefault(column.defaultSql);
+    if (column.notNull && defaultValue === null && table.rows.length > 0) {
+      throw new Error(`data: cannot add a NOT NULL column ('${column.name}') without a default to a table with rows`);
+    }
     table.columns.push(column);
-    for (const row of table.rows) row[column.name] = evalDefault(column.defaultSql);
+    for (const row of table.rows) row[column.name] = defaultValue;
     return { changes: 0, lastInsertRowid: null, rows: [] };
   }
 
@@ -610,41 +683,84 @@ export class MemoryDriver implements DataDriver {
       groups.push(values);
     } while (c.matchPunct(','));
 
+    // RETURNING * (or a column list): the inserted rows come back, like SQLite.
+    let returning: string[] | null = null;
+    if (c.matchWord('RETURNING')) {
+      returning = c.matchPunct('*') ? table.columns.map((col) => col.name) : c.identifierList();
+    }
+
+    // The statement is atomic like SQLite's: a failing group (of a multi-row
+    // VALUES) leaves none of the earlier groups behind.
+    const snapshot = cloneTables(this.tables);
     let changes = 0;
     let lastInsertRowid: number | null = null;
-    const names = columns ?? table.columns.map((col) => col.name);
-    const sets = uniqueSets(table);
-    for (const values of groups) {
-      const row: Row = {};
-      for (const column of table.columns) {
-        row[column.name] = column.pk && column.type === 'INTEGER' ? null : evalDefault(column.defaultSql);
+    const returned: Row[] = [];
+    try {
+      const names = columns ?? table.columns.map((col) => col.name);
+      const alias = rowidAlias(table);
+      for (const values of groups) {
+        const row: Row = {};
+        for (const column of table.columns) {
+          // An omitted column takes its default; an omitted INTEGER PRIMARY
+          // KEY (the rowid alias) stays NULL to be assigned below.
+          row[column.name] = column === alias ? null : evalDefault(column.defaultSql);
+        }
+        for (let i = 0; i < names.length; i++) row[names[i]] = values[i] ?? null;
+        if (alias) {
+          let assigned: number;
+          if (row[alias.name] == null) {
+            // SQLite assigns the largest rowid + 1 for a plain INTEGER
+            // PRIMARY KEY (1 on an empty table), or the never-reused
+            // sequence for AUTOINCREMENT.
+            assigned = alias.autoIncrement
+              ? table.sequence + 1
+              : table.rows.reduce((max, existing) => Math.max(max, Number(existing[alias.name]) || 0), 0) + 1;
+          } else {
+            // INTEGER affinity: '7' and true become 7 and 1, 5.5 is refused.
+            const raw = row[alias.name];
+            assigned = raw === '' ? NaN : Number(raw);
+            if (!Number.isInteger(assigned)) throw new Error(`data: datatype mismatch: ${table.name}.${alias.name} is an INTEGER PRIMARY KEY and takes an integer`);
+          }
+          row[alias.name] = assigned;
+          table.lastRowid = assigned;
+          if (alias.autoIncrement) table.sequence = Math.max(table.sequence, assigned);
+        }
+        for (const column of table.columns) {
+          // Every primary key column is NOT NULL, independently of the
+          // declared NOT NULL (a NULL in a text/composite key is a value
+          // SQLite rejects).
+          const required = column.notNull || table.primaryKey.includes(column.name);
+          if (required && row[column.name] == null) throw new Error(`data: NOT NULL constraint failed: ${table.name}.${column.name}`);
+        }
+        let conflict: Row | undefined;
+        let conflictName = '';
+        for (const set of uniqueSets(table)) {
+          // A UNIQUE key holding a NULL never conflicts (SQLite semantics);
+          // a primary key can never hold NULL, so it is always checked.
+          if (!set.primary && keyHasNull(row, set.columns)) continue;
+          const key = uniqueKey(row, set.columns);
+          conflict = table.rows.find((existing) => uniqueKey(existing, set.columns) === key);
+          if (conflict) { conflictName = set.columns.join(', '); break; }
+        }
+        if (conflict) {
+          if (mode === 'IGNORE') continue;
+          if (mode === 'REPLACE') table.rows.splice(table.rows.indexOf(conflict), 1);
+          else throw new Error(`data: UNIQUE constraint failed: ${table.name}.${conflictName}`);
+        }
+        table.rows.push(row);
+        changes++;
+        if (alias) lastInsertRowid = table.lastRowid;
+        if (returning) {
+          const projected: Row = {};
+          for (const column of returning) projected[column] = row[columnKey(table, column) ?? column];
+          returned.push(projected);
+        }
       }
-      for (let i = 0; i < names.length; i++) row[names[i]] = values[i] ?? null;
-      const pk = table.columns.find((col) => col.pk);
-      if (pk && row[pk.name] == null) {
-        const max = table.rows.reduce((top, existing) => Math.max(top, Number(existing[pk.name]) || 0), 0);
-        row[pk.name] = max + 1;
-      }
-      for (const column of table.columns) {
-        if (column.notNull && row[column.name] == null) throw new Error(`data: NOT NULL constraint failed: ${table.name}.${column.name}`);
-      }
-      let conflict: Row | undefined;
-      let conflictName = '';
-      for (const set of sets) {
-        const key = uniqueKey(row, set.columns);
-        conflict = table.rows.find((existing) => uniqueKey(existing, set.columns) === key);
-        if (conflict) { conflictName = set.columns.join(', '); break; }
-      }
-      if (conflict) {
-        if (mode === 'IGNORE') continue;
-        if (mode === 'REPLACE') table.rows.splice(table.rows.indexOf(conflict), 1);
-        else throw new Error(`data: UNIQUE constraint failed: ${table.name}.${conflictName}`);
-      }
-      table.rows.push(row);
-      changes++;
-      if (pk && typeof row[pk.name] === 'number') lastInsertRowid = row[pk.name] as number;
+    } catch (err) {
+      this.tables = snapshot;
+      throw err;
     }
-    return { changes, lastInsertRowid, rows: [] };
+    return { changes, lastInsertRowid, rows: returned };
   }
 
   private select(c: Cursor): StatementResult {
@@ -680,6 +796,28 @@ export class MemoryDriver implements DataDriver {
     let predicate: Predicate = () => true;
     if (c.matchWord('WHERE')) predicate = parseExpression(c, table);
 
+    // GROUP BY / HAVING, the subset the data layer itself uses (GROUP BY
+    // columns, COUNT(*), HAVING COUNT(*) <op> <number>). Anything else is an
+    // error, never silently ignored.
+    const groupBy: string[] = [];
+    if (c.matchWord('GROUP')) {
+      c.expectWord('BY');
+      do { groupBy.push(columnKey(table, c.identifier()) ?? c.identifier()); } while (c.matchPunct(','));
+    }
+    let having: ((group: Row[]) => boolean) | null = null;
+    if (c.matchWord('HAVING')) {
+      if (!groupBy.length) throw new Error('data: HAVING needs GROUP BY');
+      c.expectWord('COUNT');
+      c.expectPunct('(');
+      c.expectPunct('*');
+      c.expectPunct(')');
+      const opToken = c.next();
+      const op = opToken.value;
+      if (!['=', '<>', '!=', '<', '<=', '>', '>='].includes(op)) throw new Error(`data: unsupported HAVING operator '${op}'`);
+      const bound = Number(c.value());
+      having = (group) => compareValues(group.length, op, bound);
+    }
+
     const order: Array<{ column: string; desc: boolean }> = [];
     if (c.matchWord('ORDER')) {
       c.expectWord('BY');
@@ -703,6 +841,23 @@ export class MemoryDriver implements DataDriver {
     }
 
     let rows = table.rows.filter((row) => predicate(row));
+    if (groupBy.length) {
+      // One representative row per group, carrying COUNT(*) under its alias.
+      const groups = new Map<string, Row[]>();
+      for (const row of rows) {
+        const key = uniqueKey(row, groupBy);
+        const group = groups.get(key);
+        if (group) group.push(row);
+        else groups.set(key, [row]);
+      }
+      rows = [];
+      for (const group of groups.values()) {
+        if (having && !having(group)) continue;
+        const representative: Row = { ...group[0] };
+        if (count) representative[countAlias] = group.length;
+        rows.push(representative);
+      }
+    }
     if (order.length) {
       rows = [...rows].sort((a, b) => {
         for (const item of order) {
@@ -711,16 +866,21 @@ export class MemoryDriver implements DataDriver {
         }
         return 0;
       });
+    } else {
+      // SQLite returns rows in rowid order unless ORDER BY says otherwise;
+      // insertion order mirrors it (a REPLACE re-inserts at the end).
+      rows = [...rows];
     }
     if (offset !== undefined) rows = rows.slice(offset);
     if (limit !== undefined && limit >= 0) rows = rows.slice(0, limit);
 
     let out: Row[];
-    if (count) out = [{ [countAlias]: rows.length }];
+    if (count && !groupBy.length) out = [{ [countAlias]: rows.length }];
     else if (star) out = rows.map((row) => ({ ...row }));
     else out = rows.map((row) => {
       const projected: Row = {};
       for (const item of projections) projected[item.alias] = row[columnKey(table, item.column) ?? item.column];
+      if (groupBy.length && count) projected[countAlias] = row[countAlias];
       return projected;
     });
     return { changes: 0, lastInsertRowid: null, rows: out };
@@ -733,9 +893,9 @@ export class MemoryDriver implements DataDriver {
       for (const index of table.indexes) rows.push({ type: 'index', name: index.name, tbl_name: table.name, rootpage: 0, sql: `CREATE UNIQUE INDEX ${index.name} ON ${table.name} (${index.columns.join(', ')})` });
     }
     const columns: MemoryColumn[] = ['type', 'name', 'tbl_name', 'rootpage', 'sql'].map((name) => ({
-      name, type: 'TEXT', pk: false, notNull: false, unique: false, autoIncrement: false,
+      name, type: 'TEXT', pk: false, pkOrder: 0, notNull: false, unique: false, autoIncrement: false,
     }));
-    return { name: 'sqlite_master', columns, rows, indexes: [], sql: '' };
+    return { name: 'sqlite_master', columns, rows, indexes: [], sql: '', primaryKey: [], sequence: 0, lastRowid: 0 };
   }
 
   private update(c: Cursor): StatementResult {
@@ -749,19 +909,42 @@ export class MemoryDriver implements DataDriver {
       assignments.push({ column, value: c.value() });
     } while (c.matchPunct(','));
     const predicate = c.matchWord('WHERE') ? parseExpression(c, table) : () => true;
+    // Statements are atomic: a row that violates a constraint rolls back
+    // every row this UPDATE already changed.
+    const snapshot = cloneTables(this.tables);
+    const target = this.table(table.name);
+    const sets = uniqueSets(target);
+    const alias = rowidAlias(target);
     let changes = 0;
-    for (const row of table.rows) {
-      if (!predicate(row)) continue;
-      const next = { ...row };
-      for (const assignment of assignments) next[assignment.column] = assignment.value;
-      for (const set of uniqueSets(table)) {
-        const key = uniqueKey(next, set.columns);
-        if (table.rows.some((other) => other !== row && uniqueKey(other, set.columns) === key)) {
-          throw new Error(`data: UNIQUE constraint failed: ${table.name}.${set.columns.join(', ')}`);
+    try {
+      for (const row of target.rows) {
+        if (!predicate(row)) continue;
+        const next = { ...row };
+        for (const assignment of assignments) next[assignment.column] = assignment.value;
+        for (const column of target.columns) {
+          const required = column.notNull || target.primaryKey.includes(column.name);
+          if (required && next[column.name] == null) throw new Error(`data: NOT NULL constraint failed: ${target.name}.${column.name}`);
         }
+        for (const set of sets) {
+          if (!set.primary && keyHasNull(next, set.columns)) continue;
+          const key = uniqueKey(next, set.columns);
+          if (target.rows.some((other) => other !== row && uniqueKey(other, set.columns) === key)) {
+            throw new Error(`data: UNIQUE constraint failed: ${target.name}.${set.columns.join(', ')}`);
+          }
+        }
+        if (alias && next[alias.name] != null) {
+          const assigned = Number(next[alias.name]);
+          if (!Number.isInteger(assigned)) throw new Error(`data: datatype mismatch: ${target.name}.${alias.name} is an INTEGER PRIMARY KEY and takes an integer`);
+          next[alias.name] = assigned;
+          target.lastRowid = assigned;
+          if (alias.autoIncrement) target.sequence = Math.max(target.sequence, assigned);
+        }
+        Object.assign(row, next);
+        changes++;
       }
-      Object.assign(row, next);
-      changes++;
+    } catch (err) {
+      this.tables = snapshot;
+      throw err;
     }
     return { changes, lastInsertRowid: null, rows: [] };
   }
@@ -803,16 +986,26 @@ export class MemoryDriver implements DataDriver {
           cid: index,
           name: column.name,
           type: column.type,
-          notnull: column.notNull ? 1 : 0,
+          // SQLite reports a primary key column as notnull even without an
+          // explicit NOT NULL (a table-level PK included).
+          notnull: column.notNull || table.primaryKey.includes(column.name) ? 1 : 0,
           dflt_value: column.defaultSql ?? null,
-          pk: column.pk ? 1 : 0,
+          pk: column.pkOrder,
         })),
       };
     }
     if (name === 'index_list') {
       return {
         changes: 0, lastInsertRowid: null,
-        rows: uniqueSets(table).map((set, index) => ({ seq: index, name: set.name, unique: 1, origin: 'c', partial: 0 })),
+        // Origin 'pk' for the primary key's index, 'u' for a UNIQUE constraint,
+        // 'c' for an explicit CREATE UNIQUE INDEX - what generate reads.
+        rows: uniqueSets(table).map((set, index) => ({
+          seq: index,
+          name: set.name,
+          unique: 1,
+          origin: set.primary ? 'pk' : set.name.startsWith('sqlite_autoindex_') ? 'u' : 'c',
+          partial: 0,
+        })),
       };
     }
     return { changes: 0, lastInsertRowid: null, rows: [] };
