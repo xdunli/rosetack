@@ -110,6 +110,7 @@
     "src/cli/content-schema.ts",
     "src/cli/devtools.ts",
     "src/cli/cache-index.ts",
+    "src/cli/coalesce.ts",
     "src/cli/edge.ts",
     "src/cli/hot-vary.ts",
     "src/cli/limit.ts",
