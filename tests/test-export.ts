@@ -16030,8 +16030,10 @@ const r = await exportProject('rust-native', process.argv[2], { outRoot: process
 console.log('MEMO:' + (r.warnings ?? []).some((x) => x.includes('restored from the gate memo')));
 `);
     const run = (): string => {
-      const r = spawnSync(join(process.cwd(), 'node_modules', '.bin', 'tsx'), [runner, proj, out], { encoding: 'utf8', timeout: 300_000, cwd: process.cwd() });
-      assert(r.status === 0, `the cold export completes (${(r.stderr || r.stdout).slice(-300)})`);
+      // node_modules/.bin/tsx is an extension-less shebang script: Windows cannot
+      // spawn it directly. Run it through process.execPath + tsx's cli module.
+      const r = spawnSync(process.execPath, [join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs'), runner, proj, out], { encoding: 'utf8', timeout: 300_000, cwd: process.cwd() });
+      assert(r.status === 0, `the cold export completes (${String(r.stderr || r.stdout || r.error || '').slice(-300)})`);
       return (r.stdout ?? '').split('\n').filter((l) => l.startsWith('MEMO:')).pop() ?? '';
     };
     assert(run() === 'MEMO:false', 'the first cold export translates and gates (no memo notice)');
