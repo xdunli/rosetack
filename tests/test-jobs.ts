@@ -186,6 +186,37 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
   await jobs.stop();
 }
 
+// 8e: the embedded copy in the compiler must stay identical to the module.
+// The generated server entry cannot import src/runtime/jobs.ts at runtime, so
+// the source is embedded - and two copies of anything drift. Compare the
+// code-bearing lines (comments and export keywords are stripped on embed).
+{
+  const fs = await import('node:fs');
+  const src = fs.readFileSync(new URL("../src/runtime/jobs.ts", import.meta.url), "utf8");
+  const comp = fs.readFileSync(new URL("../src/compiler/index.ts", import.meta.url), "utf8");
+  const codeLines = (text: string): string[] => {
+    const out: string[] = [];
+    let block = false;
+    for (const line of text.split(String.fromCharCode(10))) {
+      const st = line.trim();
+      if (st.startsWith("/**") || st.startsWith("/*")) block = true;
+      if (block) { if (st.includes("*/")) block = false; continue; }
+      if (!st || st.startsWith("//")) continue;
+      out.push(st.startsWith("export ") ? st.slice(7) : st);
+    }
+    return out;
+  };
+  const moduleCode = codeLines(src);
+  const marker = "// The background job scheduler. Kept in src/runtime/jobs.ts";
+  const at = comp.indexOf(marker);
+  const embeddedCode = codeLines(comp.slice(at, comp.indexOf("function sse(handler:", at)));
+  assert(embeddedCode.length === moduleCode.length,
+    "the embedded scheduler has the same line count (" + embeddedCode.length + " vs " + moduleCode.length + ")");
+  const mismatch = moduleCode.findIndex((line, i) => line !== embeddedCode[i]);
+  assert(mismatch === -1,
+    "the embedded scheduler matches src/runtime/jobs.ts" + (mismatch >= 0 ? " (first difference at line " + mismatch + ")" : ""));
+}
+
 // 9: the generated server bundle installs a usable scheduler.
 {
   const dir = mkdtempSync(join(tmpdir(), 'rosetack-jobs-'));
