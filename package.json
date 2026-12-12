@@ -44,6 +44,7 @@
     "test:early-hints": "tsx tests/test-early-hints.ts",
     "test:server-timing": "tsx tests/test-server-timing.ts",
     "test:request-id": "tsx tests/test-request-id.ts",
+    "test:redirect-cookie": "tsx tests/test-redirect-cookie.ts",
     "test:budget": "tsx tests/test-budget.ts",
     "test:metrics": "tsx tests/test-metrics.ts",
     "test:plugin-caps": "tsx tests/test-plugin-caps.ts",

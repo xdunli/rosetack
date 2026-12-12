@@ -47,6 +47,7 @@ const allSuites = [
   ['jobs', [...TSX, 'tests/test-jobs.ts']],
   ['server-timing', [...TSX, 'tests/test-server-timing.ts']],
   ['request-id', [...TSX, 'tests/test-request-id.ts']],
+  ['redirect-cookie', [...TSX, 'tests/test-redirect-cookie.ts']],
   ['budget', [...TSX, 'tests/test-budget.ts']],
   ['metrics', [...TSX, 'tests/test-metrics.ts']],
   ['seal', [...TSX, 'tests/test-seal.ts']],

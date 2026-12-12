@@ -9476,7 +9476,7 @@ async function renderPageIsolated(pathname, form, options) {
               actionStatus = err.code;
             } else if (err && err.__rosetack === 'redirect') {
               
-              return { redirect: err.path, status: err.status ?? 303, ...docAttrs(pathname) };
+              return { redirect: err.path, status: err.status ?? 303, setCookies: serializeRequestCookies() ?? [], ...docAttrs(pathname) };
             } else if (err && err.__rosetack === 'notFound') {
   
               return await notFoundPage(pathname);
@@ -9493,7 +9493,7 @@ async function renderPageIsolated(pathname, form, options) {
         // The control-flow pair: redirect() and notFound() are THROWN from inside the render (a $data body resolving a slug that no longer exists).
         const signal = err && err.__rosetack;
         if (signal === 'redirect') {
-          return { redirect: err.path, status: err.status ?? 307, ...docAttrs(pathname) };
+          return { redirect: err.path, status: err.status ?? 307, setCookies: serializeRequestCookies() ?? [], ...docAttrs(pathname) };
         }
         if (signal === 'notFound') {
           return await notFoundPage(pathname);

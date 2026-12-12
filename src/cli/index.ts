@@ -284,6 +284,14 @@ async function sendPage(req: any, res: any, ssrModule: any, hookCtx: any, page: 
       headers = webHeadersToNode(out);
     }
     headers.location = page.redirect;
+    // A cookie set during the action ($setCookie, a refreshed session, a sealed
+    // flash value) must ride the redirect too - the browser follows the 3xx
+    // and would otherwise never see it. The non-redirect path merges these;
+    // this one used to drop them.
+    if (page.setCookies?.length) {
+      const existing = headers['set-cookie'];
+      headers['set-cookie'] = existing ? [...[].concat(existing), ...page.setCookies] : page.setCookies;
+    }
     res.statusCode = status;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Location', page.redirect);
