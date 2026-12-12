@@ -514,6 +514,56 @@ async function build(planned?: RuntimePlan): Promise<void> {
     }
   }
   if (!devMode) await analyze(OUT_DIR, (ssrModule.dynamicRoutes as string[] | undefined) ?? []);
+  if (!devMode && config.budget) {
+    const overruns = await enforceBudget(config.budget);
+    if (overruns.length) {
+      const enforce = (config.budget as { enforce?: boolean }).enforce !== false;
+      for (const o of overruns) console.error(`rosetack ${enforce ? 'error' : 'warning'}: budget exceeded - ${o}`);
+      if (enforce) {
+        console.error('rosetack: build failed on a bundle budget (raise it in rosetack.config.js or drop budget.enforce)');
+        process.exit(1);
+      }
+    }
+  }
+/** Enforce rosetack.config's bundle budgets after a production build. Returns
+ *  the list of overruns so the caller can fail (or the caller prints them). */
+async function enforceBudget(budget: any): Promise<string[]> {
+  if (!budget || budget === false) return [];
+  const { parseByteSize } = await import('../compiler/index.js');
+  const overruns: string[] = [];
+  const walk = async (dir: string): Promise<Array<{ file: string; bytes: number }>> => {
+    const out: Array<{ file: string; bytes: number }> = [];
+    for (const e of await fs.promises.readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) { out.push(...await walk(full)); continue; }
+      if (/\.(br|gz|map)$/.test(e.name)) continue;
+      out.push({ file: path.relative(OUT_DIR, full).replace(/\\/g, '/'), bytes: (await fs.promises.stat(full)).size });
+    }
+    return out;
+  };
+  const files = await walk(OUT_DIR);
+  const jsTotal = files.filter((f) => f.file.endsWith('.js')).reduce((n, f) => n + f.bytes, 0);
+  const total = files.reduce((n, f) => n + f.bytes, 0);
+  const check = (label: string, actual: number, limit: string | number | undefined): void => {
+    if (limit === undefined) return;
+    const max = parseByteSize(limit);
+    if (actual > max) overruns.push(`${label}: ${(actual / 1024).toFixed(1)} KB over the ${(max / 1024).toFixed(1)} KB budget`);
+  };
+  check('client JS', jsTotal, budget.js);
+  check('dist total', total, budget.total);
+  if (budget.perRoute !== undefined) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(path.join(SRC_DIR, '.rosetack-build', 'routes.json'), 'utf-8')) as {
+        routes?: Array<{ pattern: string; jsBytes?: number }>;
+      };
+      const max = parseByteSize(budget.perRoute);
+      for (const r of manifest.routes ?? []) {
+        if ((r.jsBytes ?? 0) > max) overruns.push(`route ${r.pattern}: ${((r.jsBytes ?? 0) / 1024).toFixed(1)} KB over the ${(max / 1024).toFixed(1)} KB per-route budget`);
+      }
+    } catch { /* no manifest: per-route budgets are skipped, totals still enforced */ }
+  }
+  return overruns;
+}
   if (argv.includes('--analyze') && !devMode) await analyzeAssets(OUT_DIR, asJson);
   if (!devMode) await generateSitemap(OUT_DIR, config, ssrModule, SRC_DIR);
 

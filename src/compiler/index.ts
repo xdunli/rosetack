@@ -1485,6 +1485,14 @@ export interface rosetackConfig {
    */
   stream?: { shellDelayMs?: number };
   /**
+   * Bundle size budgets. A build that exceeds one fails (or warns with
+   * `budget.enforce: false`), so a regression cannot ship silently. Sizes are
+   * byte strings: '150kb', '1.5mb', '900000'. `js` caps the total client
+   * JavaScript, `total` the whole dist/, `perRoute` the largest single
+   * route's client JS.
+   */
+  budget?: BudgetConfig | false;
+  /**
    * Build-time type check. `'on'` (default) runs the full `rosetack check`
    * before a production build **only when the project has a tsconfig**;
    * `'off'` skips it. `rosetack build --no-check` wins over both.
@@ -1535,6 +1543,26 @@ export interface BrotliConfig {
   quality?: number;
 }
 
+/** Bundle size budgets. Each figure is a byte string ('150kb', '1.5mb') or a
+ *  raw number of bytes. `enforce: false` downgrades an overrun to a warning. */
+export interface BudgetConfig {
+  js?: string | number;
+  total?: string | number;
+  perRoute?: string | number;
+  enforce?: boolean;
+}
+
+/** Parse a budget figure: '150kb', '1.5mb', '2 gb' or a raw byte count. */
+export function parseByteSize(value: string | number): number {
+  if (typeof value === 'number') return Math.max(0, Math.floor(value));
+  const m = /^\s*([\d.]+)\s*(b|kb|mb|gb)?\s*$/i.exec(value);
+  if (!m) throw new RoseError('E-CONFIG', `budget: '${value}' is not a size`, { hint: "write it as a byte count or with a unit: '150kb', '1.5mb'" });
+  const n = Number(m[1]);
+  const unit = (m[2] ?? 'b').toLowerCase();
+  const factor = unit === 'gb' ? 1024 ** 3 : unit === 'mb' ? 1024 ** 2 : unit === 'kb' ? 1024 : 1;
+  return Math.floor(n * factor);
+}
+
 export async function loadConfig(root: string, mode: PluginMode = 'production'): Promise<rosetackConfig> {
   // Layers + capability checks are shared by every caller; images are read from
   // the merged config too so a base layer can define the image policy.
@@ -1565,6 +1593,7 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
     typecheck: merged.typecheck === 'off' ? 'off' : 'on',
     routeRules: (merged.routeRules as RouteRule[] | undefined) ?? undefined,
     server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,
+    budget: merged.budget === false ? false : (merged.budget as BudgetConfig | undefined) ?? undefined,
   };
 }
 
