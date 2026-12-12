@@ -20,6 +20,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cleanupTmp } from './cleanup.mjs';
+import { parseByteSize } from '../src/compiler/index.ts';
 
 const REPO = process.cwd();
 const TSX = [join(REPO, 'node_modules/tsx/dist/cli.mjs'), join(REPO, 'src/cli/index.ts')];
@@ -60,6 +61,18 @@ function project(configBody: string): string {
 }
 
 const dirs: string[] = [];
+{
+  // Size parsing: units are binary, a plain number is bytes, and a malformed
+  // figure is an error (a NaN budget would silently disable the gate).
+  assert(parseByteSize(900) === 900, 'a number is bytes');
+  assert(parseByteSize('900') === 900, 'a bare string is bytes');
+  assert(parseByteSize('1kb') === 1024, 'kb is 1024');
+  assert(parseByteSize('1.5mb') === 1572864, 'a fractional mb parses');
+  assert(parseByteSize('2 gb') === 2 * 1024 ** 3, 'gb parses with a space');
+  let bad = false;
+  try { parseByteSize('1.2.3kb'); } catch { bad = true; }
+  assert(bad, 'a malformed size is an error, not NaN');
+}
 try {
   // 1. no budget: a normal build.
   const plain = project('false');
