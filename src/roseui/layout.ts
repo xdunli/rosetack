@@ -13,7 +13,7 @@
  */
 import { W } from './contract.js';
 import type {
-  RoseScene, RoseViewport, TextMeasurer, RoseLayout,
+  RoseScene, RoseViewport, TextMeasurer, RoseLayout, RoseRowHeights,
 } from './contract.js';
 
 const f = (v: number): number => (Number.isFinite(v) ? v : 0);
@@ -64,6 +64,53 @@ function scratchFor(n: number): LayoutScratch {
     listStride: new Float64Array(capacity),
   };
   return pooled;
+}
+
+/** Get or create the cross-frame row-height cache for a variable list. */
+function rowCacheFor(scene: RoseScene, listIndex: number, rows: number, estimate: number): { heights: Float64Array; measured: Uint8Array } {
+  let cache = scene.rowHeights;
+  if (!cache) {
+    cache = { lists: new Map(), measured: new Map() };
+    scene.rowHeights = cache;
+  }
+  let heights = cache.lists.get(listIndex);
+  let measured = cache.measured.get(listIndex);
+  if (!heights || heights.length !== rows) {
+    heights = new Float64Array(rows);
+    heights.fill(estimate);
+    cache.lists.set(listIndex, heights);
+  }
+  if (!measured || measured.length !== rows) {
+    measured = new Uint8Array(rows);
+    cache.measured.set(listIndex, measured);
+  }
+  return { heights, measured };
+}
+
+/** Prefix sum over row heights in the cache. Returns the start offset of each
+ *  row plus the total span. O(rows) once per frame, no allocation. */
+function rowOffsets(
+  heights: Float64Array,
+  rows: number,
+  offsets: Float64Array,
+): number {
+  let at = 0;
+  for (let r = 0; r < rows; r++) {
+    offsets[r] = at;
+    at += heights[r]!;
+  }
+  return at;
+}
+
+/** First row whose END is past `from` (binary search over the prefix sum). */
+function firstRowAt(offsets: Float64Array, heights: Float64Array, rows: number, from: number): number {
+  let lo = 0, hi = rows;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid]! + heights[mid]! <= from) lo = mid + 1;
+    else hi = mid;
+  }
+  return Math.min(lo, Math.max(0, rows - 1));
 }
 
 export function layoutScene(
@@ -236,49 +283,166 @@ export function layoutScene(
         if (styles[c].absolute === 1) continue;
         rowCount++;
       }
-      const fullSpan = rowCount * stride;
       // Same axis rule as the pre-pass: the window is measured against the
       // List's main-axis inner size (`dir === 0` is horizontal).
       const horizontalList = st.dir === 0;
       const mainInner = horizontalList ? innerW : innerH;
+
+    const measureNode = (ii: number): void => {
+      const s2 = styles[ii];
+      const text = s2.textIdx >= 0 ? strings[s2.textIdx] : undefined;
+      const leaf = scene.firstChild[ii] === -1;
+      let advance = 0, textBoxW = 0, textH = 0;
+      if (text !== undefined && text.length > 0 && (leaf || s2.textAlign !== 0)) {
+        const m = measure(text, s2.fontSize, s2.fontWeight);
+        advance = nonNeg(m.width);
+        if (leaf) { textBoxW = advance + 4; textH = nonNeg(m.height); }
+      }
+      textW[ii] = advance;
+      const padX = f(s2.padL) + f(s2.padR);
+      const padY = f(s2.padT) + f(s2.padB);
+      const ownW = s2.w >= 0 ? s2.w : Math.max(textBoxW, s2.minW);
+      const ownH = s2.h >= 0 ? s2.h : Math.max(textH, s2.minH);
+      let childMain = 0, childCross = 0;
+      let kk = 0;
+      for (let c = scene.firstChild[ii]; c !== -1 && c < n; c = scene.nextSibling[c]) {
+        if (styles[c].absolute === 1) continue;
+        kk++;
+        if (s2.dir === 0) {
+          childMain += intrinsicW[c];
+          childCross = Math.max(childCross, intrinsicH[c]);
+        } else {
+          childMain += intrinsicH[c];
+          childCross = Math.max(childCross, intrinsicW[c]);
+        }
+      }
+      if (kk > 1) childMain += nonNeg(f(s2.gap)) * (kk - 1);
+      const measuredW = kk === 0 ? ownW : Math.max(ownW, (s2.dir === 0 ? childMain : childCross) + padX);
+      const measuredH = kk === 0 ? ownH : Math.max(ownH, (s2.dir === 0 ? childCross : childMain) + padY);
+      intrinsicW[ii] = Math.max(s2.minW, measuredW);
+      intrinsicH[ii] = Math.max(s2.minH, measuredH);
+    };
+
+      // ---- variable row heights -----------------------------------------
+      // itemExtent is only an ESTIMATE here. The real height of every row
+      // we have painted is remembered on the scene, so scrolling back to a
+      // row uses its measured size instead of the guess. Two passes keep the
+      // window honest: pick rows by the current prefix sum, measure them,
+      // then recompute offsets from the updated cache and place with those.
+      if (st.variableRows === 1) {
+        const cache = rowCacheFor(scene, i, rowCount, stride);
+        const offsets = new Float64Array(rowCount + 1);
+        let fullSpan = rowOffsets(cache.heights, rowCount, offsets);
+        if (rowCount === 0 || fullSpan <= mainInner) {
+          // Not long enough to window: fall through to the ordinary path by
+          // pretending the list is not a windowed one.
+          contentW[i] = innerW;
+          contentH[i] = innerH;
+          return;
+        }
+        const overscan = Math.max(0, st.overscan | 0);
+        const localStart = 0;
+        const localEnd = localStart + mainInner;
+
+        // Gather row node indices in ordinal order once (cheap scan).
+        let first = firstRowAt(offsets, cache.heights, rowCount, localStart);
+        first = Math.max(0, first - overscan);
+        // Locate the row node at `first`.
+        let node = scene.firstChild[i];
+        let ord = 0;
+        while (node !== -1 && node < n && ord < first) {
+          if (styles[node].absolute !== 1) ord++;
+          node = scene.nextSibling[node];
+        }
+
+        // Pass A: measure each window row's real main-axis extent and cache it.
+        // `measureNode` is the same routine the fixed path uses, hoisted here.
+        const measureRow = (ii: number): number => {
+          let end = scene.nextSibling[ii], a = scene.parent[ii];
+          while (end === -1 && a >= 0 && a !== i) { end = scene.nextSibling[a]; a = scene.parent[a]; }
+          const toExclusive = end !== -1 ? end : n;
+          for (let j = toExclusive - 1; j >= ii; j--) measureNode(j);
+          return horizontalList ? intrinsicW[ii] : intrinsicH[ii];
+        };
+        let last = first;
+        let probe = node;
+        let pOrd = first;
+        while (probe !== -1 && probe < n && offsets[pOrd]! <= localEnd + stride) {
+          const measured = measureRow(probe);
+          if (measured > 0 && Math.abs(measured - cache.heights[pOrd]!) > 0.5) {
+            cache.heights[pOrd] = measured;
+            cache.measured[pOrd] = 1;
+            fullSpan = rowOffsets(cache.heights, rowCount, offsets);
+          }
+          last = pOrd;
+          pOrd++;
+          probe = scene.nextSibling[probe];
+        }
+        // Overscan on the far edge: a few extra rows keep fast scrolls smooth.
+        probe = scene.nextSibling[node];
+        pOrd = first + 1;
+        for (let extra = 0; extra < overscan && probe !== -1 && probe < n; extra++) {
+          const measured = measureRow(probe);
+          if (measured > 0 && Math.abs(measured - cache.heights[pOrd]!) > 0.5) {
+            cache.heights[pOrd] = measured;
+            cache.measured[pOrd] = 1;
+            fullSpan = rowOffsets(cache.heights, rowCount, offsets);
+          }
+          last = Math.max(last, pOrd);
+          pOrd++;
+          probe = scene.nextSibling[probe];
+        }
+
+        // Recompute the window from the corrected prefix sum.
+        first = firstRowAt(offsets, cache.heights, rowCount, localStart);
+        first = Math.max(0, first - overscan);
+        node = scene.firstChild[i];
+        ord = 0;
+        while (node !== -1 && node < n && ord < first) {
+          if (styles[node].absolute !== 1) ord++;
+          node = scene.nextSibling[node];
+        }
+        const finalLast = Math.min(rowCount - 1, firstRowAt(offsets, cache.heights, rowCount, localEnd) + overscan);
+
+        let maxRight = 0;
+        let c2 = node;
+        let ordinal = first;
+        while (c2 !== -1 && c2 < n && ordinal <= finalLast) {
+          if (styles[c2].absolute === 1) { c2 = scene.nextSibling[c2]; continue; }
+          const co = c2 * 4;
+          const along = offsets[ordinal]!;
+          const extent = cache.heights[ordinal]!;
+          const rowTop = horizontalList ? innerX + along : innerY + along;
+          const rowH = horizontalList ? Math.max(0, innerH) : extent;
+          const rowW = horizontalList ? extent : Math.max(0, innerW);
+          box[co] = rowTop; box[co + 1] = horizontalList ? innerY : rowTop;
+          box[co + 2] = rowW; box[co + 3] = rowH;
+          const insideClip = st.clip === 0 ||
+            (innerX < x + w && innerX + rowW > x && rowTop < y + h && rowTop + rowH > y);
+          const insideViewport = innerX + rowW > 0 && rowTop + rowH > 0 && innerX < vw && rowTop < vh;
+          visible[c2] = selfVisible && insideClip && insideViewport && rowW > 0 && rowH > 0 ? 1 : 0;
+          // The row's subtree is contiguous in preorder: locate its end once.
+          let end2 = scene.nextSibling[c2], up = scene.parent[c2];
+          while (end2 === -1 && up >= 0 && up !== i) { end2 = scene.nextSibling[up]; up = scene.parent[up]; }
+          const toExclusive2 = end2 !== -1 ? end2 : n;
+          for (let j = c2; j < toExclusive2; j++) placeNode(j);
+          maxRight = Math.max(maxRight, horizontalList ? rowW : rowW);
+          ordinal++;
+          c2 = scene.nextSibling[c2];
+        }
+        contentW[i] = horizontalList ? Math.max(innerW, fullSpan) : Math.max(innerW, maxRight);
+        contentH[i] = horizontalList ? Math.max(innerH, maxRight) : Math.max(innerH, fullSpan);
+        return;
+      }
+
+      const fullSpan = rowCount * stride;
+      // Same axis rule as the pre-pass: the window is measured against the
+      // List's main-axis inner size (`dir === 0` is horizontal).
       if (rowCount > 0 && fullSpan > mainInner) {
         // One node's intrinsic size, identical to pass-1's measurement, run on
         // demand for the window rows only. Reverse sweep over the row's own
         // contiguous preorder span, children before parents.
-        const measureNode = (ii: number): void => {
-          const s2 = styles[ii];
-          const text = s2.textIdx >= 0 ? strings[s2.textIdx] : undefined;
-          const leaf = scene.firstChild[ii] === -1;
-          let advance = 0, textBoxW = 0, textH = 0;
-          if (text !== undefined && text.length > 0 && (leaf || s2.textAlign !== 0)) {
-            const m = measure(text, s2.fontSize, s2.fontWeight);
-            advance = nonNeg(m.width);
-            if (leaf) { textBoxW = advance + 4; textH = nonNeg(m.height); }
-          }
-          textW[ii] = advance;
-          const padX = f(s2.padL) + f(s2.padR);
-          const padY = f(s2.padT) + f(s2.padB);
-          const ownW = s2.w >= 0 ? s2.w : Math.max(textBoxW, s2.minW);
-          const ownH = s2.h >= 0 ? s2.h : Math.max(textH, s2.minH);
-          let childMain = 0, childCross = 0;
-          let kk = 0;
-          for (let c = scene.firstChild[ii]; c !== -1 && c < n; c = scene.nextSibling[c]) {
-            if (styles[c].absolute === 1) continue;
-            kk++;
-            if (s2.dir === 0) {
-              childMain += intrinsicW[c];
-              childCross = Math.max(childCross, intrinsicH[c]);
-            } else {
-              childMain += intrinsicH[c];
-              childCross = Math.max(childCross, intrinsicW[c]);
-            }
-          }
-          if (kk > 1) childMain += nonNeg(f(s2.gap)) * (kk - 1);
-          const measuredW = kk === 0 ? ownW : Math.max(ownW, (s2.dir === 0 ? childMain : childCross) + padX);
-          const measuredH = kk === 0 ? ownH : Math.max(ownH, (s2.dir === 0 ? childCross : childMain) + padY);
-          intrinsicW[ii] = Math.max(s2.minW, measuredW);
-          intrinsicH[ii] = Math.max(s2.minH, measuredH);
-        };
+
 
         // The List itself is shifted into viewport space by the root's
         // scrollShift, so its rows are laid out in LIST-LOCAL coordinates: row

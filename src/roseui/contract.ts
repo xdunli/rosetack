@@ -201,6 +201,18 @@ export interface RoseStyle {
    *  side are laid out and painted. A list whose rows all fit is laid out
    *  exactly as before, so windowing never changes small-list geometry. */
   itemExtent: number; overscan: number;
+  /** 1 = variable row heights: itemExtent is an ESTIMATE, and the measured
+   *  height of each row is remembered in the scene's rowHeights cache. */
+  variableRows: 0 | 1;
+}
+
+/** Cross-frame cache for variable-height virtual lists. The scene owns it so a
+ *  host can keep measurements across frames; layoutScene never allocates one. */
+export interface RoseRowHeights {
+  /** One entry per List node index; each array is indexed by row ordinal. */
+  readonly lists: Map<number, Float64Array>;
+  /** Measured flag per row; 0 means the estimate is still in use. */
+  readonly measured: Map<number, Uint8Array>;
 }
 
 /** Flat structure-of-arrays tree. Index i is a node; parent/children are
@@ -215,6 +227,9 @@ export interface RoseScene {
   readonly style: readonly RoseStyle[];
   readonly strings: readonly string[];
   readonly themeName: RoseTheme['name'];
+  /** Optional, created on first use by layoutScene. Persisted on the scene so
+   *  variable row measurements survive across frames. */
+  rowHeights?: RoseRowHeights;
 }
 
 /* -------------------------------------------------------------------- layout */
