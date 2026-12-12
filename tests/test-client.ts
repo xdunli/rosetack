@@ -1002,6 +1002,17 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const catchOnly = await compiledThorn('<script>\nconst p = Promise.resolve(1);\n</script>\n{#await p}\n<p>waiting</p>\n{:catch e}\n<p>{e}</p>\n{/await}\n');
   assert(catchOnly.ssr.includes('__rvawait') && !catchOnly.ssr.includes('{#await'),
     'a catch-only await block compiles (no raw {#await survives)');
+  // Branches out of order is a clear error, not half-compiled code.
+  let outOfOrder: unknown;
+  try {
+    await compiledThorn('<script>\nconst p = Promise.resolve(1);\n</script>\n{#await p}\n<p>w</p>\n{:catch e}\n<p>{e}</p>\n{:then v}\n<p>{v}</p>\n{/await}\n');
+  } catch (err) { outOfOrder = err; }
+  assert(outOfOrder instanceof RoseError && /catch.*before.*then/i.test((outOfOrder as Error).message),
+    'a {:catch} before {:then} is a clear error');
+  // A branch-less await still transforms (shows pending), never leaks raw.
+  const noBranch = await compiledThorn('<script>\nconst p = Promise.resolve(1);\n</script>\n{#await p}\n<p>pending</p>\n{/await}\n');
+  assert(noBranch.ssr.includes('__rvawait') && !noBranch.ssr.includes('{#await'),
+    'a branch-less await block compiles to its pending body');
   // {@debug a, b} logs an ARRAY: an object literal would turn a callified read
   // into a method shorthand `{ a() }`, which does not parse.
   const dbg = await compiledThorn('<script>\nlet a = $state(1);\nlet b = $state(2);\n</script>\n{@debug a, b}\n<p>{a}</p>\n');

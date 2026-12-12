@@ -1558,6 +1558,9 @@ export function parseByteSize(value: string | number): number {
   const m = /^\s*([\d.]+)\s*(b|kb|mb|gb)?\s*$/i.exec(value);
   if (!m) throw new RoseError('E-CONFIG', `budget: '${value}' is not a size`, { hint: "write it as a byte count or with a unit: '150kb', '1.5mb'" });
   const n = Number(m[1]);
+  // '1.2.3kb' matches the regex but Number() is NaN - a NaN budget makes every
+  // `actual > max` comparison false and silently disables the gate.
+  if (!Number.isFinite(n)) throw new RoseError('E-CONFIG', `budget: '${value}' is not a size`, { hint: "write it as a byte count or with a unit: '150kb', '1.5mb'" });
   const unit = (m[2] ?? 'b').toLowerCase();
   const factor = unit === 'gb' ? 1024 ** 3 : unit === 'mb' ? 1024 ** 2 : unit === 'kb' ? 1024 : 1;
   return Math.floor(n * factor);
@@ -5035,13 +5038,22 @@ function expandAwaitBlocks(template: string, filePath: string): { template: stri
     }
     // A {:catch}-only block is legal: the pending body shows until the promise
     // rejects. Requiring {:then} used to leave such a block un-transformed.
-    if (closeAt < 0 || (thenAt < 0 && catchAt < 0)) break;
+    if (closeAt < 0) break;
+    if (thenAt >= 0 && catchAt >= 0 && catchAt < thenAt) {
+      throw new RoseError('E-TEMPLATE', `${filePath}: {:catch} comes before {:then} in an {#await} block`, {
+        file: filePath,
+        hint: 'order the branches {:then value} then {:catch error}, or keep only one',
+      });
+    }
     // '{:then' is 6 chars, '{:catch' is 7 - each token end is its opener,
     // the raw name, and the closing brace, so the offsets differ by one.
     const thenTokenEnd = thenAt >= 0 ? thenAt + 7 + thenRaw.length : -1;
     const catchTokenEnd = catchAt >= 0 ? catchAt + 8 + catchRaw.length : -1;
-    const pending = template.slice(i, thenAt >= 0 ? thenAt : catchAt);
-    const thenBody = thenAt >= 0 ? template.slice(thenTokenEnd, catchAt >= 0 && catchAt > thenAt ? catchAt : closeAt) : '';
+    // With no branch at all the whole body is the pending branch (shown until the
+    // promise settles, then nothing) - still transformed, never leaked raw.
+    const firstBranch = thenAt >= 0 ? thenAt : catchAt >= 0 ? catchAt : closeAt;
+    const pending = template.slice(i, firstBranch);
+    const thenBody = thenAt >= 0 ? template.slice(thenTokenEnd, catchAt >= 0 ? catchAt : closeAt) : '';
     const catchBody = catchAt >= 0 ? template.slice(catchTokenEnd, closeAt) : '';
     const thenVarRaw = thenRaw.trim();
     const catchVarRaw = catchRaw.trim();

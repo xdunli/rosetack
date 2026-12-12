@@ -883,6 +883,10 @@ function rewriteOne(tag: string, ctx: ImageRewriteContext, firstScreen: boolean)
     if (!attrOf(attrs, "loading")) set("loading", eager ? "eager" : "lazy");
     if (!attrOf(attrs, "fetchpriority") && eager) set("fetchpriority", "high");
     const hasSS = !!attrOf(attrs, "srcset") || !!attrOf(attrs, "sizes");
+    // A CDN origin applies to every public asset, even one with no variants or
+    // an author-written srcset: the plain src must not stay site-relative while
+    // its siblings move to the CDN.
+    if (cdnBase) set("src", assetUrl(srcKey));
     const variants = hasSS ? [] : (ctx.manifest ?? []).filter((v) => v.src === srcKey).sort((a, b) => a.width - b.width);
     if (variants.length) {
       const entries = variants.map((v) => `${assetUrl(v.url)} ${v.width}w`);
