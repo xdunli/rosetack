@@ -1002,6 +1002,11 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const catchOnly = await compiledThorn('<script>\nconst p = Promise.resolve(1);\n</script>\n{#await p}\n<p>waiting</p>\n{:catch e}\n<p>{e}</p>\n{/await}\n');
   assert(catchOnly.ssr.includes('__rvawait') && !catchOnly.ssr.includes('{#await'),
     'a catch-only await block compiles (no raw {#await survives)');
+  // {@debug a, b} logs an ARRAY: an object literal would turn a callified read
+  // into a method shorthand `{ a() }`, which does not parse.
+  const dbg = await compiledThorn('<script>\nlet a = $state(1);\nlet b = $state(2);\n</script>\n{@debug a, b}\n<p>{a}</p>\n');
+  assert(dbg.ssr.includes("[a(), b()]"), 'a debug of state logs their values in an array');
+  assert(!/\\{ a\\(\\)/.test(dbg.ssr), 'a debug never emits method shorthand');
   // A $derived is read-only in a template handler too, not just in the script.
   const derivedTemplate = async (src: string): Promise<InstanceType<typeof RoseError> | null> => {
     try { await compiledThorn(src); return null; } catch (err) { return err instanceof RoseError ? err : null; }

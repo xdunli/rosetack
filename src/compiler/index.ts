@@ -6498,8 +6498,12 @@ function compileTemplate(
       if (dbgMatch) {
         if (before) result += emitChunk(before, acc, closes, scope);
         const names = dbgMatch[1].trim().replace(/,$/, '');
+        // An array, not an object: `{ a, b }` is object shorthand, and the
+        // signal rewrite turns a bare read into `a()` - which in key position
+        // becomes a METHOD shorthand `{ a() }`, a syntax error. In array
+        // position each name is a plain value, so `a` correctly becomes `a()`.
         result += names
-          ? `console.log('[rosetack:debug]', { ${names} });\n`
+          ? `console.log('[rosetack:debug]', [${names}]);\n`
           : `console.log('[rosetack:debug]'); debugger;\n`;
         cursor = earliest.index + earliest.match[0].length;
         continue;
