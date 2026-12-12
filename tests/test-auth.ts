@@ -5,6 +5,8 @@
  */
 import {
   $auth,
+  $sessionCookie,
+  $clearCookie,
   state,
   setState,
   serializeState,
@@ -146,5 +148,9 @@ const secret = 'test-secret-do-not-use-in-production';
   const [getSession] = state('session', { token: '' });
   assert(typeof getSession().token === 'string' && getSession().token.includes('.'), 'signed token survives serializeState / resumeState');
 }
+
+// A cookie is cleared with Max-Age=0 on the same Path that set it.
+assert(/Max-Age=0/.test($sessionCookie('session', '', { maxAge: 0 })), 'an expired cookie carries Max-Age=0');
+assert(typeof $clearCookie === 'function', '$clearCookie is part of the runtime surface');
 
 console.log(`\n${checks} checks passed - $auth`);

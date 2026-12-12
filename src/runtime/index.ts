@@ -4328,6 +4328,23 @@ export function $setCookie(name: string, value: string, opts: { path?: string; m
   if (!bag.includes(header)) bag.push(header);
 }
 
+/**
+ * Expire a cookie. A browser only deletes a cookie whose Path (and Domain)
+ * match the one that set it, so the options must line up with the original
+ * call - passing the path is the part everyone forgets. Defaults match
+ * $sessionCookie's (Path=/, SameSite=Lax), so the common case just works:
+ *   $clearCookie('session')                 // same defaults as $auth.logout
+ *   $clearCookie('theme', { path: '/app' })  // a cookie scoped to a subpath
+ */
+export function $clearCookie(name: string, opts: { path?: string; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean } = {}): void {
+  // Max-Age=0 plus an epoch Expires: Max-Age wins in modern browsers, Expires
+  // covers a client that ignores it.
+  const header = $sessionCookie(name, '', { ...opts, maxAge: 0 }) + '; Expires=Thu, 01 Jan 1970 00:00:00 GMT';
+  const ctx = getContext() as Record<string, unknown>;
+  const bag = (ctx.__rosetackSetCookies ??= []) as string[];
+  if (!bag.includes(header)) bag.push(header);
+}
+
 /** Session cookie name $auth defaults to; override with $auth.cookieName or per call. */
 const DEFAULT_AUTH_COOKIE = 'session';
 
