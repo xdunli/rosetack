@@ -100,6 +100,12 @@ await withServe({}, async (get) => {
   assert(/rosetack_http_request_duration_seconds_count [1-9]\d*/.test(m.body), 'the duration count is non-zero after traffic');
   assert(/rosetack_http_requests_in_flight \d+/.test(m.body), 'the in-flight gauge is present');
   assert(/rosetack_uptime_seconds [\d.]+/.test(m.body), 'the uptime gauge is present');
+
+  const health = await get('/healthz');
+  assert(health.status === 200 && health.body === 'ok', 'GET /healthz answers ok');
+  assert(health.headers['cache-control'] === 'no-store', 'a probe is never cached');
+  const ready = await get('/readyz');
+  assert(ready.status === 200 && ready.body === 'ready', 'GET /readyz answers ready once the app is loaded');
 });
 
 await withServe({ ROSETACK_METRICS: '0' }, async (get) => {

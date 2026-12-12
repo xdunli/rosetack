@@ -3126,6 +3126,22 @@ async function serve(): Promise<void> {
       res.end(metricsText());
       return;
     }
+    // Liveness and readiness, matching the Go server: answered from memory
+    // before the SPA fallback can render a document, so a probe never pays for
+    // a page and a dead app surfaces as 503 rather than a slow 200.
+    if (req.method === 'GET' && (pathnameOf(req.url || '/') === '/healthz' || pathnameOf(req.url || '/') === '/readyz')) {
+      const isReady = pathnameOf(req.url || '/') === '/readyz';
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      if (isReady && !serverModule) {
+        res.statusCode = 503;
+        res.end('not ready: server bundle failed to load');
+        return;
+      }
+      res.statusCode = 200;
+      res.end(isReady ? 'ready' : 'ok');
+      return;
+    }
     if ((req.url || '').startsWith('/__rosetack_store')) return storeStream(req, res);
     try {
       if ((req.method === 'GET' || req.method === 'HEAD') && dynRoutesOf().has(pathnameOf(req.url || '/'))) {
