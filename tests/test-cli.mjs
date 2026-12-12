@@ -299,6 +299,22 @@ if (process.platform !== 'win32') {
   assert(Array.isArray(docRows) && docRows.every((r) => 'name' in r && 'ok' in r && 'requiredBy' in r), 'doctor --json is a machine-readable row list');
   const docStrict = await run(['doctor', '--strict'], REPO);
   if (docRows.some((r) => !r.ok)) assert(docStrict.code === 1, 'doctor --strict exits 1 when a tool is missing');
+  // Project health, not just the toolchain: two pages claiming one route.
+  const clash = fs.mkdtempSync(path.join(os.tmpdir(), 'rosetack-doctor-clash-'));
+  try {
+    fs.mkdirSync(path.join(clash, 'src', 'pages'), { recursive: true });
+    fs.writeFileSync(path.join(clash, 'src', 'pages', 'index.rose'), '<p>a</p>');
+    fs.writeFileSync(path.join(clash, 'src', 'pages', '(home).rose'), '<p>b</p>');
+    const clashDoc = await run(['doctor'], clash);
+    const clashJson = JSON.parse((await run(['doctor', '--json'], clash)).out);
+    const routeRow = clashJson.find((r) => r.name === 'routes');
+    assert(routeRow && routeRow.ok === false, 'doctor flags two pages claiming one route');
+    assert(clashDoc.out.includes('/ <-'), 'the clashing pattern is named with its files');
+    const strict = await run(['doctor', '--strict'], clash);
+    assert(strict.code === 1, 'doctor --strict fails on a duplicate route');
+  } finally {
+    rmTree(clash);
+  }
 }
 
 // --install closes the native loop: export writes the Gradle tree, gradle puts it on the

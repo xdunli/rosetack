@@ -3633,6 +3633,74 @@ async function doctorCmd(): Promise<void> {
     note: templates ? templates : 'not in this install - clone the repo and pass --template <path>',
     requiredBy: ['new --template'],
   });
+  // Project health, not just the toolchain: a doctor that only checks javac
+  // misses the failures that actually break a build - two pages claiming one
+  // route, a config that does not load, a cached index that cannot parse.
+  {
+    const projectRows: Array<{ name: string; ok: boolean; note: string; requiredBy: string[] }> = [];
+    const pagesDir = path.join(SRC_DIR, 'src', 'pages');
+    const patterns = new Map<string, string[]>();
+    const walk = (dir: string): void => {
+      let entries: fs.Dirent[] = [];
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) { walk(full); continue; }
+        if (!e.name.endsWith('.rose')) continue;
+        const rel = path.relative(pagesDir, full).split(path.sep).join('/');
+        // Mirror the framework's own route derivation closely enough to spot a
+        // clash: a (group) segment is not part of the URL, [param] is dynamic,
+        // and a trailing index is the directory's own route.
+        const segments = rel
+          .replace(/\.rose$/, '')
+          .split('/')
+          .filter((seg) => seg && !/^\(.*\)$/.test(seg)); // drop route groups
+        if (segments[segments.length - 1] === 'index') segments.pop();
+        const pattern = '/' + segments
+          .map((seg) => (/^\[.*\]$/.test(seg) ? ':param' : seg))
+          .join('/');
+        const key = pattern === '/' ? '/' : pattern.replace(/\/+$/, '');
+        const hit = patterns.get(key) ?? [];
+        hit.push(rel);
+        patterns.set(key, hit);
+      }
+    };
+    walk(pagesDir);
+    if (patterns.size === 0) {
+      projectRows.push({ name: 'pages', ok: false, note: 'no src/pages/*.rose - nothing to render', requiredBy: ['build'] });
+    } else {
+      const dupes = [...patterns.entries()].filter(([, files]) => files.length > 1);
+      projectRows.push({
+        name: 'routes', ok: dupes.length === 0,
+        note: dupes.length ? dupes.map(([pat, files]) => `${pat} <- ${files.join(', ')}`).join('; ') : `${patterns.size} distinct route(s)`,
+        requiredBy: ['build'],
+      });
+    }
+    const configPath = path.join(SRC_DIR, 'rosetack.config.js');
+    if (fs.existsSync(configPath)) {
+      let cfgNote = 'loads';
+      let cfgOk = true;
+      try {
+        // The same loader every command uses, so a config that fails here fails
+        // the build too - and one that passes is proven, not pattern-matched.
+        await loadConfig(SRC_DIR);
+      } catch (err) {
+        cfgOk = false;
+        cfgNote = err instanceof Error ? err.message.split('\n')[0]! : String(err);
+      }
+      projectRows.push({ name: 'config', ok: cfgOk, note: cfgNote, requiredBy: ['build'] });
+    } else {
+      projectRows.push({ name: 'config', ok: true, note: 'no rosetack.config.js (defaults)', requiredBy: [] });
+    }
+    const cachePath = path.join(OUT_DIR, '.rosetack', 'cache-index.json');
+    if (fs.existsSync(cachePath)) {
+      let cacheOk = true;
+      let cacheNote = 'parses';
+      try { JSON.parse(fs.readFileSync(cachePath, 'utf8')); } catch (err) { cacheOk = false; cacheNote = 'corrupt - delete dist/.rosetack/cache-index.json'; }
+      projectRows.push({ name: 'cache', ok: cacheOk, note: cacheNote, requiredBy: ['serve'] });
+    }
+    rows.push(...projectRows);
+  }
   const missing = rows.filter((r) => !r.ok).length;
   if (asJson) {
     console.log(JSON.stringify(rows, null, 2));
