@@ -45,6 +45,7 @@
     "test:server-timing": "tsx tests/test-server-timing.ts",
     "test:request-id": "tsx tests/test-request-id.ts",
     "test:budget": "tsx tests/test-budget.ts",
+    "test:metrics": "tsx tests/test-metrics.ts",
     "test:plugin-caps": "tsx tests/test-plugin-caps.ts",
     "test:layers": "tsx tests/test-layers.ts",
     "test:roseui:runtime": "node tests/test-roseui-runtime.mjs",

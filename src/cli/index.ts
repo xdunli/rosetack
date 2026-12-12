@@ -3078,11 +3078,54 @@ async function serve(): Promise<void> {
     if (!dynRouteSet || dynRouteSet.size !== list.length) dynRouteSet = new Set(list);
     return dynRouteSet;
   };
+  // Prometheus metrics, matching the Go server's /metrics so an operator reads
+  // the same series from either. Process-local; a cluster reports per worker.
+  const metricsBoot = Date.now();
+  const metricsCodes = new Map<number, number>();
+  let metricsDurSumMs = 0;
+  let metricsCount = 0;
+  let metricsInFlight = 0;
+  const metricsEnabled = (): boolean => process.env.ROSETACK_METRICS !== '0';
+  const metricsText = (): string => {
+    const lines: string[] = [];
+    lines.push('# HELP rosetack_http_requests_total Total HTTP requests by status code.');
+    lines.push('# TYPE rosetack_http_requests_total counter');
+    for (const code of [...metricsCodes.keys()].sort((a, b) => a - b)) {
+      lines.push(`rosetack_http_requests_total{code="${code}"} ${metricsCodes.get(code)}`);
+    }
+    lines.push('# HELP rosetack_http_request_duration_seconds Request duration sum and count.');
+    lines.push('# TYPE rosetack_http_request_duration_seconds summary');
+    lines.push(`rosetack_http_request_duration_seconds_sum ${(metricsDurSumMs / 1000).toFixed(6)}`);
+    lines.push(`rosetack_http_request_duration_seconds_count ${metricsCount}`);
+    lines.push('# HELP rosetack_http_requests_in_flight Requests currently being served.');
+    lines.push('# TYPE rosetack_http_requests_in_flight gauge');
+    lines.push(`rosetack_http_requests_in_flight ${metricsInFlight}`);
+    lines.push('# HELP rosetack_uptime_seconds Process uptime.');
+    lines.push('# TYPE rosetack_uptime_seconds gauge');
+    lines.push(`rosetack_uptime_seconds ${((Date.now() - metricsBoot) / 1000).toFixed(3)}`);
+    return lines.join('\n') + '\n';
+  };
   const server = createHttpServer(async (req: any, res: any) => {
     let bytesWritten = 0;
     const started = highResNow();
     (res as any).__rosetackStartedAt = Date.now();
     trackResponseWrites(res, timeouts.writeTimeout);
+    metricsInFlight++;
+    res.once('finish', () => {
+      metricsInFlight--;
+      metricsCount++;
+      metricsDurSumMs += Date.now() - (res as any).__rosetackStartedAt;
+      const code = res.statusCode || 0;
+      metricsCodes.set(code, (metricsCodes.get(code) ?? 0) + 1);
+    });
+    // /metrics is the server's own endpoint, answered before routing - the same
+    // contract the Go server keeps. A scrape is itself counted like any request.
+    if (req.method === 'GET' && pathnameOf(req.url || '/') === '/metrics' && metricsEnabled()) {
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+      res.end(metricsText());
+      return;
+    }
     if ((req.url || '').startsWith('/__rosetack_store')) return storeStream(req, res);
     try {
       if ((req.method === 'GET' || req.method === 'HEAD') && dynRoutesOf().has(pathnameOf(req.url || '/'))) {

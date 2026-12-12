@@ -48,6 +48,7 @@ const allSuites = [
   ['server-timing', [...TSX, 'tests/test-server-timing.ts']],
   ['request-id', [...TSX, 'tests/test-request-id.ts']],
   ['budget', [...TSX, 'tests/test-budget.ts']],
+  ['metrics', [...TSX, 'tests/test-metrics.ts']],
   ['seal', [...TSX, 'tests/test-seal.ts']],
   ['edge', [...TSX, 'tests/test-edge.ts']],
   ['harness', [...TSX, 'tests/test-harness.ts']],
