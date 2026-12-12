@@ -8311,6 +8311,7 @@ ${appUsesAuth ? "import crypto from 'node:crypto';" : "// no route references __
 ${appUsesNet ? "import * as __rosetackDgram from 'node:dgram';\nimport * as __rosetackNet from 'node:net';" : "// no route opens a network listener ($udp/$tcp/$listen): the node:dgram/node:net imports are omitted, keeping the bundle edge-loadable"}
 ${appUsesWs ? "import * as __rosetackHttp from 'node:http';\nimport * as __rosetackCrypto from 'node:crypto';" : "// no route opens a WebSocket server ($websocket): the node:http/node:crypto imports are omitted, keeping the bundle edge-loadable"}
 import { setState, persistState, clearRequestState, isolateRender, serializeState, resetRequestContext, runWithContext, clientAddress, installContextStore, setRequestQuery, getRequestQuery, getContext, takeCacheTags, serializeRequestCookies, isLocale, setLocales, localeList, localeDir, setStoreTransport, applyStorePatch, ActionError, StateDelta, setStateDelta, esc, beginServerIslands, resolveServerIslandsInline, flushServerIslands, pprBakeRun, pprFillRun, __startNetwork, __stopNetwork, $udp, $tcp, $listen, $websocket, $mqtt } from './runtime.js';
+
 export { __startNetwork, __stopNetwork };
 ${runtimePlugins.length > 0
     ? `import { hooks as __pluginHooks, hasRequestHooks as __hasRequestHooks, hasResponseHooks as __hasResponseHooks } from './plugins.js';`
@@ -8584,19 +8585,228 @@ const v = {
   },
 };
 
-const jobs = {
-  _timers: new Map<string, ReturnType<typeof setInterval>>(),
-  every(name: string, seconds: number, fn: () => void | Promise<void>): void {
-    if (this._timers.has(name)) return;
-    const t = setInterval(() => { Promise.resolve(fn()).catch(() => {}); }, seconds * 1000);
-    this._timers.set(name, t as any);
-  },
+// The background job scheduler. Kept in src/runtime/jobs.ts as the
+// human-readable, independently tested source; embedded here so the generated
+// server entry needs no extra module on disk.
+type JobFn = () => void | Promise<void> | boolean | Promise<boolean>;
+
+interface JobOptions {
+  every?: number;
+  cron?: string;
+  once?: number;
+  onError?: (err: unknown) => void;
+}
+
+interface JobStatus {
+  name: string;
+  kind: 'every' | 'cron' | 'once';
+  running: boolean;
+  runs: number;
+  errors: number;
+  lastRun?: number;
+  lastError?: string;
+}
+
+interface JobRecord extends JobRecordStatus {
+  fn: JobFn;
+  everyMs?: number;
+  expression?: string;
+  due?: number;
+  timer?: ReturnType<typeof setTimeout>;
+  onError?: (err: unknown) => void;
+  stopped: boolean;
+}
+
+interface JobRecordStatus {
+  name: string;
+  kind: 'every' | 'cron' | 'once';
+  running: boolean;
+  runs: number;
+  errors: number;
+  lastRun?: number;
+  lastError?: string;
+}
+
+function cronFieldMatches(field: string, value: number, min: number, max: number): boolean {
+  if (field === '*') return true;
+  for (const part of field.split(',')) {
+    const step = part.split('/');
+    const base = step[0]!;
+    const stride = step.length > 1 ? Number(step[1]) : 1;
+    if (!Number.isFinite(stride) || stride <= 0) continue;
+    let lo = min;
+    let hi = max;
+    if (base !== '*') {
+      const range = base.split('-');
+      if (range.length > 1) {
+        lo = Number(range[0]);
+        hi = Number(range[1]);
+      } else lo = hi = Number(base);
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) continue;
+    if (value >= lo && value <= hi && (value - lo) % stride === 0) return true;
+  }
+  return false;
+}
+
+function cronIsValid(expression: string): boolean {
+  const parts = expression.trim().split(/\s+/);
+  return parts.length === 5 && parts.every((p) => /^[\d*,\-/]+$/.test(p));
+}
+
+function cronMatches(expression: string, at: Date): boolean {
+  const [mi, hr, dom, mon, dow] = expression.trim().split(/\s+/) as string[];
+  return cronFieldMatches(dom!, at.getDate(), 1, 31)
+    && cronFieldMatches(mon!, at.getMonth() + 1, 1, 12)
+    && cronFieldMatches(dow!, at.getDay() % 7, 0, 6)
+    && cronFieldMatches(mi!, at.getMinutes(), 0, 59)
+    && cronFieldMatches(hr!, at.getHours(), 0, 23);
+}
+
+function msUntilCron(expression: string, from: number): number {
+  for (let t = from + 1000; t <= from + 3_660_000; t += 30_000) {
+    const d = new Date(t);
+    if (d.getSeconds() > 57) continue;
+    if (cronMatches(expression, d)) return Math.max(0, t - from);
+  }
+  return 60_000;
+}
+
+class JobScheduler {
+  private jobs = new Map<string, JobRecord>();
+  private started = false;
+  private warned = new Set<string>();
+
+  register(name: string, fn: JobFn, opts: JobOptions = {}): boolean {
+    if (this.jobs.has(name) || !name || typeof fn !== 'function') return false;
+    const spec = opts.every !== undefined ? 'every'
+      : opts.cron !== undefined ? 'cron'
+      : opts.once !== undefined ? 'once' : '';
+    if (!spec) return false;
+    const rec: JobRecord = {
+      name, fn, kind: spec, running: false, stopped: false,
+      runs: 0, errors: 0, onError: opts.onError,
+    } as JobRecord;
+    if (spec === 'every') {
+      const ms = Number(opts.every) * 1000;
+      if (!Number.isFinite(ms) || ms <= 0) return false;
+      rec.everyMs = ms;
+    } else if (spec === 'cron') {
+      if (!cronIsValid(String(opts.cron))) return false;
+      rec.expression = String(opts.cron);
+    } else {
+      const due = Number(opts.once) * 1000;
+      if (!Number.isFinite(due) || due < 0) return false;
+      rec.due = Date.now() + due;
+    }
+    this.jobs.set(name, rec);
+    if (this.started) this.arm(rec);
+    return true;
+  }
+
+  every(name: string, seconds: number, fn: JobFn, onError?: (err: unknown) => void): void {
+    this.register(name, fn, { every: seconds, onError });
+  }
+
+  cron(name: string, expression: string, fn: JobFn, onError?: (err: unknown) => void): void {
+    this.register(name, fn, { cron: expression, onError });
+  }
+
+  once(name: string, delaySeconds: number, fn: JobFn, onError?: (err: unknown) => void): void {
+    this.register(name, fn, { once: delaySeconds, onError });
+  }
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    for (const rec of this.jobs.values()) this.arm(rec);
+  }
+
+  async stop(): Promise<void> {
+    this.started = false;
+    const pending: Promise<void>[] = [];
+    for (const rec of this.jobs.values()) {
+      rec.stopped = true;
+      if (rec.timer !== undefined) {
+        clearTimeout(rec.timer);
+        rec.timer = undefined;
+      }
+      if (rec.running) {
+        pending.push(new Promise<void>((resolve) => {
+          const wait = (): void => { if (rec.running) setTimeout(wait, 5); else resolve(); };
+          wait();
+        }));
+      }
+    }
+    await Promise.all(pending);
+  }
+
   cancel(name: string): void {
-    const t = this._timers.get(name);
-    if (t) { clearInterval(t); this._timers.delete(name); }
-  },
-  cancelAll(): void { for (const t of this._timers.values()) clearInterval(t); this._timers.clear(); }
-};
+    const rec = this.jobs.get(name);
+    if (!rec) return;
+    rec.stopped = true;
+    if (rec.timer !== undefined) {
+      clearTimeout(rec.timer);
+      rec.timer = undefined;
+    }
+    this.jobs.delete(name);
+  }
+
+  cancelAll(): void {
+    for (const name of [...this.jobs.keys()]) this.cancel(name);
+  }
+
+  status(): JobStatus[] {
+    return [...this.jobs.values()].map((r) => ({
+      name: r.name, kind: r.kind, running: r.running, runs: r.runs,
+      errors: r.errors, lastRun: r.lastRun, lastError: r.lastError,
+    }));
+  }
+
+  private arm(rec: JobRecord): void {
+    if (rec.stopped || rec.timer !== undefined) return;
+    let delay: number;
+    if (rec.kind === 'every') delay = rec.everyMs!;
+    else if (rec.kind === 'once') delay = Math.max(0, rec.due! - Date.now());
+    else delay = msUntilCron(rec.expression!, Date.now());
+    if (!Number.isFinite(delay) || delay < 0) return;
+    rec.timer = setTimeout(() => {
+      rec.timer = undefined;
+      void this.fire(rec);
+      if (rec.kind !== 'once' && !rec.stopped) this.arm(rec);
+    }, Math.min(delay, 2 ** 31 - 1));
+  }
+
+  private async fire(rec: JobRecord): Promise<void> {
+    if (rec.stopped || rec.running) return; // overlap guard
+    rec.running = true;
+    rec.runs++;
+    rec.lastRun = Date.now();
+    try {
+      const result = await rec.fn();
+      if (result === false) rec.stopped = true; // a job can ask to stop itself
+    } catch (err) {
+      rec.errors++;
+      rec.lastError = err instanceof Error ? err.message : String(err);
+      if (rec.onError) {
+        try { rec.onError(err); } catch { /* an error hook cannot break the scheduler */ }
+      } else if (!this.warned.has(rec.name)) {
+        this.warned.add(rec.name);
+        console.error('rosetack: job ' + rec.name + ' failed: ' + rec.lastError);
+      }
+    } finally {
+      rec.running = false;
+      if (rec.kind === 'once') this.jobs.delete(rec.name);
+    }
+  }
+}
+
+const jobs = new JobScheduler();
+
+function installJobs(): void {
+  const g = globalThis as unknown as { __rosetackJobs?: JobScheduler };
+  g.__rosetackJobs = jobs;
+}
 
 function sse(handler: (send: (event: string, data: unknown) => void) => Promise<void> | void): Response {
   const encoder = new TextEncoder();
@@ -8622,6 +8832,8 @@ function sse(handler: (send: (event: string, data: unknown) => void) => Promise<
 ${appUsesNet ? `// The isomorphic runtime's $udp/$tcp reach Node's dgram/net only through these globals; injecting them at server boot is what lets __startNetwork() turn a registered spec into a bound socket.\n(globalThis as any).__rosetack_dgram = __rosetackDgram;\n(globalThis as any).__rosetack_net = __rosetackNet;` : ''}
 ${appUsesWs ? `// The isomorphic runtime's $websocket performs the RFC 6455 handshake (sha1) on a node:http upgrade socket; both reach it only through these globals.\n(globalThis as any).__rosetack_http = __rosetackHttp;\n(globalThis as any).__rosetack_crypto = __rosetackCrypto;` : ''}
 globalThis.__rosetackExtras = { v, jobs, sse, udp: $udp, tcp: $tcp, listen: $listen, websocket: $websocket, mqtt: $mqtt };
+globalThis.__rosetackJobs = jobs;
+jobs.start();
 ${dataConfigGlobal}
 ${appUsesAuth ? `
 const auth = {

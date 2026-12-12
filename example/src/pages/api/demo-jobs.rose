@@ -1,0 +1,23 @@
+<script>
+  // Registering a job is safe here: the scheduler is installed before the
+  // first request, and register() is idempotent by name.
+  export function GET() {
+    const jobs = globalThis.__rosetackJobs;
+    if (!jobs) return new Response(JSON.stringify({ jobs: [] }), { headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ jobs: jobs.status() }), {
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+  }
+
+  export function POST(request: Request) {
+    const jobs = globalThis.__rosetackJobs;
+    if (!jobs) return new Response('scheduler unavailable', { status: 503 });
+    const name = 'demo-tick-' + Date.now();
+    jobs.every(name, 60, () => {});
+    const status = jobs.status().find((j: any) => j.name === name);
+    jobs.cancel(name);
+    return new Response(JSON.stringify(status), {
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+  }
+</script>

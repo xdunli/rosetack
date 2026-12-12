@@ -325,6 +325,28 @@ declare var __rosetackExtras: {
   };
 };
 
+/** Server-side background job scheduler, available in API routes and middleware. */
+interface RosetackJobStatus {
+  name: string;
+  kind: 'every' | 'cron' | 'once';
+  running: boolean;
+  runs: number;
+  errors: number;
+  lastRun?: number;
+  lastError?: string;
+}
+declare var __rosetackJobs: {
+  register(name: string, fn: () => void | Promise<void> | boolean | Promise<boolean>, opts: { every?: number; cron?: string; once?: number; onError?: (err: unknown) => void }): boolean;
+  every(name: string, seconds: number, fn: () => void | Promise<void> | boolean | Promise<boolean>, onError?: (err: unknown) => void): void;
+  cron(name: string, expression: string, fn: () => void | Promise<void> | boolean | Promise<boolean>, onError?: (err: unknown) => void): void;
+  once(name: string, delaySeconds: number, fn: () => void | Promise<void> | boolean | Promise<boolean>, onError?: (err: unknown) => void): void;
+  start(): void;
+  stop(): Promise<void>;
+  cancel(name: string): void;
+  cancelAll(): void;
+  status(): RosetackJobStatus[];
+};
+
 /** Named view transitions: `globalThis.__rosetackTransitions.pulse = (el, ms) => () => {}` - used by `transition:pulse` in templates. */
 declare var __rosetackTransitions: Record<string, (el: HTMLElement, duration: number) => () => void>;
 

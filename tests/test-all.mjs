@@ -43,6 +43,7 @@ const allSuites = [
   ['export-native', [...TSX, 'tests/test-export.ts', '--group', 'native']],
   ['export-rust', [...TSX, 'tests/test-export.ts', '--group', 'rust']],
   ['export-shells', [...TSX, 'tests/test-export.ts', '--group', 'shells']],
+  ['jobs', [...TSX, 'tests/test-jobs.ts']],
   ['edge', [...TSX, 'tests/test-edge.ts']],
   ['harness', [...TSX, 'tests/test-harness.ts']],
   ['sliced', [...TSX, 'tests/test-sliced.ts']],
@@ -78,7 +79,7 @@ const GROUP = process.env.ROSETACK_GROUP || '';
 // together they cover every family in tests/test-export.ts's TARGET_FAMILY.
 const EXPORT_FAMILY_SUITES = ['export-web', 'export-python', 'export-java', 'export-dotnet', 'export-native', 'export-rust', 'export-shells'];
 const GROUP_SUITES = {
-  fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'export-lock', 'query-isolation', 'kv', 'kv-swr', 'pqc', 'dev-als', 'client pipeline', 'conditional', 'plugin caps', 'island + content'],
+  fast: ['build + client', 'roseui engine', 'roseui runtime', 'edge', 'harness', 'sliced', 'pack', 'resilience', 'env', 'export-runs', 'export-lock', 'query-isolation', 'kv', 'kv-swr', 'jobs', 'pqc', 'dev-als', 'client pipeline', 'conditional', 'plugin caps', 'island + content'],
   export: ['export'],
   'export-web': ['export-web'],
   'export-python': ['export-python'],
