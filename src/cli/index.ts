@@ -2288,6 +2288,10 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           'ETag': entry.etag,
           'Last-Modified': lastModified(entry.mtimeMs),
         };
+        // An ISR document tells a shared cache how old it already is (RFC 9111
+        // Age): a CDN that just fetched a 40s-old file must not count its
+        // s-maxage window from zero.
+        if (rev && !devMode) fileHeaders['Age'] = String(Math.max(0, Math.floor((Date.now() - entry.mtimeMs) / 1000)));
         if (ext === '.html') Object.assign(fileHeaders, pageHeaders(ssrModule, pathnameOf(req.url)));
         let status = 200;
         if (hookCtx) {
