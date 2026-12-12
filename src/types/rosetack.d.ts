@@ -182,6 +182,11 @@ declare function $clearCookie(
   opts?: { path?: string; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean }
 ): void;
 
+/** Write a sealed cookie: the JSON value is authenticated-encrypted. */
+declare function $sealCookie(name: string, value: unknown, opts?: { secret?: string; aad?: string; path?: string; maxAge?: number; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean }): void;
+/** Read and decode a sealed cookie, or null when absent, tampered or wrong secret. */
+declare function $unsealCookie<T = unknown>(name: string, request?: Request, opts?: { secret?: string; aad?: string }): T | null;
+
 /** True when the request reached a loopback name (localhost/127.x/[::1]) -
  *  the gate a desktop shell puts in front of a convenience switch. */
 declare function $isLocal(request?: Request): boolean;

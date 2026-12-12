@@ -51,3 +51,18 @@ value when it travels to a client that must not see inside.
 
 `tests/test-seal.ts` covers the round trip, nonce uniqueness, ciphertext and
 tag tampering, the wrong secret, AAD binding, and malformed tokens.
+
+## Sealed cookies
+
+The common composition - a small server-readable-but-client-hidden value with
+no session store - is a one-liner:
+
+```ts
+$sealCookie('prefs', { theme: 'dark' }, { secret, maxAge: 3600 });
+// on a later request
+const prefs = $unsealCookie<{ theme: string }>('prefs', request, { secret }); // or null
+```
+
+The value is JSON, sealed, and written `HttpOnly` with the same safe cookie
+defaults as `$setCookie`. `$unsealCookie` returns `null` for a missing,
+tampered or wrong-secret cookie.

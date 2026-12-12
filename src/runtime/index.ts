@@ -4345,6 +4345,34 @@ export function $clearCookie(name: string, opts: { path?: string; sameSite?: 'St
   if (!bag.includes(header)) bag.push(header);
 }
 
+type SealedCookieOpts = {
+  secret?: string; aad?: string;
+  path?: string; maxAge?: number; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean;
+};
+
+/**
+ * Write a sealed cookie: the JSON value is authenticated-encrypted ($seal), so
+ * the client cannot read or forge it, and it carries no server-side session.
+ * The read half is $unsealCookie. Options for the cookie itself (path, maxAge,
+ * sameSite, ...) pass through to $setCookie.
+ */
+export function $sealCookie(name: string, value: unknown, opts: SealedCookieOpts = {}): void {
+  const token = $seal.seal(JSON.stringify(value), { secret: opts.secret, aad: opts.aad });
+  $setCookie(name, token, opts);
+}
+
+/**
+ * Read a sealed cookie and decode its JSON value, or null when it is absent,
+ * tampered with or was written under a different secret or aad.
+ */
+export function $unsealCookie<T = unknown>(name: string, request?: Request, opts: { secret?: string; aad?: string } = {}): T | null {
+  const raw = $cookies(request)[name];
+  if (!raw) return null;
+  const plain = $seal.unseal(raw, { secret: opts.secret, aad: opts.aad });
+  if (plain === null) return null;
+  try { return JSON.parse(plain) as T; } catch { return null; }
+}
+
 /** Session cookie name $auth defaults to; override with $auth.cookieName or per call. */
 const DEFAULT_AUTH_COOKIE = 'session';
 

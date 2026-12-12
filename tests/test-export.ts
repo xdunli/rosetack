@@ -2471,7 +2471,10 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     // Guard-and-write may be one line or an indented block after the indent pass.
     const guarded = (cond: string, value: string): RegExp => {
       const match = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const write = "st\\['s'\\] = \"" + match(value) + "\"";
+      const v = match(value);
+      // The write may be a bare subscript or the value-returning rose_set;
+      // both are the same assignment, and both must sit under the guard.
+      const write = `(?:st\\['s'\\] = "${v}"|rose_set\\(st, 's', "${v}"\\))`;
       return new RegExp('if ' + match(cond) + ':[\\s\\S]{0,40}' + write);
     };
     assert(
