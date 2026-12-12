@@ -9287,9 +9287,10 @@ const notFoundPage = async (pathname) => {
     // The shell drops the state script for a zero-JS document, so keeping the
   // stamp in the returned state costs nothing and lets renderPage() (and the
   // client boot) still see __notFound / __route.
-  return { ...page, ...flags, status: 404, state: JSON.stringify({ ...(noJs ? {} : JSON.parse(page.state)), __route: pathname, __notFound: true }) };
+  return { ...page, ...flags, status: 404, setCookies: serializeRequestCookies() ?? [], state: JSON.stringify({ ...(noJs ? {} : JSON.parse(page.state)), __route: pathname, __notFound: true }) };
   }
-  return { html: '<h1>404</h1><p>Page not found</p>', state: JSON.stringify({ __route: pathname, __notFound: true }), head: [], status: 404, ...docAttrs(pathname) };
+  // A cookie set before notFound() must survive the 404, exactly like a redirect.
+  return { html: '<h1>404</h1><p>Page not found</p>', state: JSON.stringify({ __route: pathname, __notFound: true }), head: [], status: 404, setCookies: serializeRequestCookies() ?? [], ...docAttrs(pathname) };
 };
 
 

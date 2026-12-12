@@ -51,6 +51,11 @@ writeFileSync(path.join(dir, 'src', 'pages', 'redir.rose'), `<script>
   redirect('/', 302);
 </script>
 `);
+writeFileSync(path.join(dir, 'src', 'pages', 'nf.rose'), `<script>
+  $setCookie('seen', 'x', { maxAge: 30 });
+  notFound();
+</script>
+`);
 
 try {
   assert((await run([...TSX, 'build', '.'], dir)).code === 0, 'the fixture builds');
@@ -88,6 +93,14 @@ try {
     assert(res.headers.location === '/', 'the redirect names its target');
     const cookie = String(res.headers['set-cookie'] ?? '');
     assert(cookie.includes('flash=hello'), `the cookie set during the render rides the 302 (${cookie})`);
+
+    const nf = await new Promise<{ status: number; headers: Record<string, any> }>((resolve, reject) => {
+      const req = request(base + '/nf', (r) => { r.resume(); resolve({ status: r.statusCode ?? 0, headers: r.headers }); });
+      req.on('error', reject);
+      req.end();
+    });
+    assert(nf.status === 404, `notFound() answers 404 (got ${nf.status})`);
+    assert(String(nf.headers['set-cookie'] ?? '').includes('seen=x'), 'a cookie set before notFound() rides the 404');
   } finally {
     if (process.platform === 'win32' && p.pid) {
       const { execSync } = await import('node:child_process');
