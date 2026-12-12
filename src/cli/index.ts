@@ -1409,7 +1409,19 @@ function crossSiteWrite(req: any): { status: number; body: string } | null {
 function writeAccessLine(req: any, res: any, bytes: number, tag?: string, startedNs?: bigint): void {
   const ms = Number(highResNow() - (startedNs ?? highResNow())) / 1e6;
   const dur = ms >= 1 ? `${ms.toFixed(3)}ms` : `${(ms * 1000).toFixed(0)}us`;
-  console.log(`${new Date().toISOString().slice(0, 19)}Z${tag ? ` [${tag}]` : ''} ${req.method} ${req.url} ${res.statusCode} ${bytes}B ${dur}`);
+  // The request id the render assigned, when there is one: a log line and a
+  // client error report then join on the same string.
+  const rid = typeof req.__rosetackRequestId === 'string' ? req.__rosetackRequestId : '';
+  // ROSETACK_LOG_FORMAT=json emits one object per request for a log pipeline;
+  // the default stays the human line the docs have always shown.
+  if (process.env.ROSETACK_LOG_FORMAT === 'json') {
+    console.log(JSON.stringify({
+      ts: new Date().toISOString(), tag: tag ?? null, method: req.method, url: req.url,
+      status: res.statusCode, bytes, ms: Number(ms.toFixed(3)), requestId: rid || null,
+    }));
+    return;
+  }
+  console.log(`${new Date().toISOString().slice(0, 19)}Z${tag ? ` [${tag}]` : ''} ${req.method} ${req.url} ${res.statusCode} ${bytes}B ${dur}${rid ? ` rid=${rid}` : ''}`);
 }
 
 function withAccessLog(handler: (req: any, res: any) => void, tag?: string): (req: any, res: any) => void {
@@ -3110,6 +3122,18 @@ async function serve(): Promise<void> {
     const started = highResNow();
     (res as any).__rosetackStartedAt = Date.now();
     trackResponseWrites(res, timeouts.writeTimeout);
+    // One request id for the access log, the render context and the response:
+    // an upstream id is reused only when it is a sane token, else a fresh one
+    // is generated here and handed to the render as a header, so
+    // getContext().requestId, the log line and the response agree.
+    {
+      const incoming = String(req.headers['x-request-id'] ?? '').trim();
+      const rid = /^[A-Za-z0-9._-]{1,200}$/.test(incoming)
+        ? incoming
+        : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+      req.headers['x-request-id'] = rid;
+      req.__rosetackRequestId = rid;
+    }
     metricsInFlight++;
     res.once('finish', () => {
       metricsInFlight--;

@@ -38,11 +38,13 @@ function run(args: string[]): Promise<{ code: number }> {
   });
 }
 
+let logLines: string[] = [];
 type Fetcher = (pathName: string) => Promise<{ status: number; headers: Record<string, any>; body: string }>;
 
 async function withServe(env: Record<string, string>, fn: (get: Fetcher) => Promise<void>): Promise<void> {
   const p = spawn(process.execPath, [...TSX, 'serve', 'example'], { cwd: REPO, env: { ...process.env, rosetack_WORKERS: '1', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
+  logLines = [];
   const port = await new Promise<number>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('serve never printed a URL:\n' + out)), 60_000);
     const onData = (c: Buffer): void => {
@@ -52,6 +54,7 @@ async function withServe(env: Record<string, string>, fn: (get: Fetcher) => Prom
     };
     p.stdout.on('data', onData);
     p.stderr.on('data', onData);
+    p.stdout.on('data', (c: Buffer) => { for (const l of c.toString().split(String.fromCharCode(10))) if (l.trim()) logLines.push(l); });
   });
   const base = `http://127.0.0.1:${port}`;
   // The URL is printed before the socket accepts; wait until it answers.
@@ -111,6 +114,17 @@ await withServe({}, async (get) => {
 await withServe({ ROSETACK_METRICS: '0' }, async (get) => {
   const m = await get('/metrics');
   assert(m.status !== 200, 'ROSETACK_METRICS=0 turns the endpoint off');
+});
+
+// JSON access log: one object per request, carrying the request id.
+await withServe({ ROSETACK_LOG_FORMAT: 'json' }, async (get) => {
+  await get('/buffered');
+  await new Promise((r) => setTimeout(r, 100)); // let the finish event flush
+  const line = logLines.find((l) => l.includes('"url":"/buffered"'));
+  assert(!!line, 'a JSON access line is emitted for the request');
+  const obj = JSON.parse(line!);
+  assert(obj.method === 'GET' && obj.status === 200 && typeof obj.ms === 'number', 'the JSON line carries method, status and duration');
+  assert(typeof obj.requestId === 'string' && obj.requestId.length > 0, 'the JSON line carries the request id');
 });
 
 console.log(`\nAll metrics checks passed - ${checks} assertions.`);
