@@ -51,6 +51,7 @@
     "test:devtools": "tsx tests/test-devtools.ts",
     "test:revalidate": "tsx tests/test-revalidate.ts",
     "test:jobs": "tsx tests/test-jobs.ts",
+    "test:seal": "tsx tests/test-seal.ts",
     "test:route-rules": "tsx tests/test-route-rules.ts",
     "test:ppr": "tsx tests/test-ppr.ts",
     "test:images": "tsx tests/test-images.ts",

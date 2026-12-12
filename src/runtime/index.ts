@@ -4341,6 +4341,14 @@ function isNode(): boolean {
  *  has no HMAC). Returns null on edge / bundled / browser runtimes. */
 function nodeCrypto(): any {
   if (!isNode()) return null;
+  // getBuiltinModule is the one reliable path under every Node loader (tsx,
+  // esbuild-register, plain ESM): import.meta.createRequire is absent under
+  // some of them, which silently disabled HMAC and AES. The createRequire
+  // fallback stays for older Node versions.
+  try {
+    const proc = process as unknown as { getBuiltinModule?: (id: string) => unknown };
+    if (proc.getBuiltinModule) return proc.getBuiltinModule('node:crypto');
+  } catch { /* fall through */ }
   try { return (import.meta as any).createRequire(import.meta.url)('node:crypto'); } catch { return null; }
 }
 
@@ -4401,6 +4409,65 @@ interface AuthCallOpts {
    signSession / verifySession / login / logout / user / requireUser.
    On the client $auth degrades to the SSR-injected read-only snapshot
    (__rosetack_auth_user) plus $auth.refresh() navigation. */
+/**
+ * Authenticated encryption for values that leave the server: a cookie, a magic
+ * link, a signed download token. AES-256-GCM with a random 96-bit nonce per
+ * seal, so the same plaintext never produces the same token twice and a tampered
+ * ciphertext fails to open instead of decrypting to garbage.
+ *
+ * The secret is resolved like the session secret (opts.secret, then the
+ * environment). Outside Node - an edge worker with no node:crypto - it throws
+ * rather than silently falling back to an unauthenticated scheme.
+ */
+export const $seal: {
+  seal(plaintext: string, opts?: { secret?: string; aad?: string }): string;
+  unseal(token: string, opts?: { secret?: string; aad?: string }): string | null;
+} = (() => {
+  const secretOf = (o: { secret?: string } = {}): string => resolveAuthSecret(o).secret;
+  const keyOf = (secret: string): Uint8Array => {
+    // Derive a 32-byte key from an arbitrary-length secret. SHA-256 is fine
+    // here: the secret is already high-entropy, this only fixes its length.
+    const nc = nodeCrypto();
+    const bytes = new TextEncoder().encode(secret);
+    if (nc) return new Uint8Array(nc.createHash('sha256').update(bytes).digest());
+    return sha256Sync(bytes);
+  };
+  return {
+    seal(plaintext: string, o: { secret?: string; aad?: string } = {}): string {
+      const nc = nodeCrypto();
+      if (!nc) throw new Error('$seal.seal needs node:crypto (server-side Node runtime)');
+      const key = keyOf(secretOf(o));
+      const nonce = nc.randomBytes(12);
+      const cipher = nc.createCipheriv('aes-256-gcm', key, nonce);
+      if (o.aad) cipher.setAAD(new TextEncoder().encode(o.aad));
+      const ct = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      // nonce | tag | ciphertext - one opaque token, all base64url.
+      return b64url(new Uint8Array(nonce)) + '.' + b64url(new Uint8Array(tag)) + '.' + b64url(new Uint8Array(ct));
+    },
+    unseal(token: string, o: { secret?: string; aad?: string } = {}): string | null {
+      const nc = nodeCrypto();
+      if (!nc) throw new Error('$seal.unseal needs node:crypto (server-side Node runtime)');
+      const parts = token.split('.');
+      if (parts.length !== 3) return null;
+      try {
+        const key = keyOf(secretOf(o));
+        const nonce = b64urlDecode(parts[0]!);
+        const tag = b64urlDecode(parts[1]!);
+        const ct = b64urlDecode(parts[2]!);
+        const decipher = nc.createDecipheriv('aes-256-gcm', key, nonce);
+        if (o.aad) decipher.setAAD(new TextEncoder().encode(o.aad));
+        decipher.setAuthTag(tag);
+        return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
+      } catch {
+        // A wrong secret, a tampered tag or malformed base64 all land here: the
+        // caller gets null, never a partial plaintext.
+        return null;
+      }
+    },
+  };
+})();
+
 export const $auth: {
   cookieName: string;
   /** Sign `payload` into `payload.sig` token with an `exp` at `now + ttlSeconds`. */

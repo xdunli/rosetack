@@ -262,6 +262,12 @@ declare function bestLocale(header: string | null | undefined): string | null;
 // === Globals the compiler injects when a route uses them === These live on globalThis in
 // the built bundle …
 
+/** Authenticated encryption for tokens that leave the server (AES-256-GCM). */
+declare var $seal: {
+  seal(plaintext: string, opts?: { secret?: string; aad?: string }): string;
+  unseal(token: string, opts?: { secret?: string; aad?: string }): string | null;
+};
+
 declare var __rosetackAuth: {
   hashPassword(pw: string): string;
   verifyPassword(pw: string, hash: string): boolean;
@@ -273,7 +279,7 @@ declare var __rosetackAuth: {
 
 declare var __rosetackKvApi: {
   kv: {
-    /** The value, fresh or expired: an expired entry still answers (stale-while-revalidate). */
+    /** The value while fresh; undefined once expired (the stale value is peek's). */
     get(key: string): unknown;
     /** The raw entry - value, expiry and staleness - for a caller that must inspect it. */
     peek(key: string): { v: unknown; exp: number; stale?: boolean } | undefined;
