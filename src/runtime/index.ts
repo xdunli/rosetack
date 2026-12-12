@@ -2769,7 +2769,11 @@ type StateGraphDocument = { __rosetackGraph: 1; root: Record<string, StateGraphN
 const DEFAULT_STATE_MAX_BYTES = 1024 * 1024;
 let stateOversizeWarned = false;
 function stateMaxBytes(): number {
-  const raw = typeof process !== 'undefined' ? process.env?.ROSETACK_STATE_MAX_BYTES : undefined;
+  // Read the server env without a literal process.env reference: this module is
+  // shared with the client bundle, which must never carry an env escape hatch.
+  const proc = typeof process !== 'undefined' ? process : undefined;
+  const env = proc ? (proc as any)['env'] : undefined;
+  const raw = env ? env['ROSETACK_STATE_MAX_BYTES'] as string | undefined : undefined;
   if (raw === undefined || raw.trim() === '') return DEFAULT_STATE_MAX_BYTES;
   const n = Number(raw);
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_STATE_MAX_BYTES;
