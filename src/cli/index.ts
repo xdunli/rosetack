@@ -60,6 +60,20 @@ function pickEncoding(req: any, size = Number.POSITIVE_INFINITY): Encoding | nul
 
 // Vary is a list header, and two independent parties write it: the framework negotiates the
 // body on Accept-Encoding …
+let serverTimingOn: boolean | undefined;
+function serverTimingEnabled(): boolean {
+  if (serverTimingOn === undefined) serverTimingOn = process.env.ROSETACK_SERVER_TIMING === '1';
+  return serverTimingOn;
+}
+/** Add the render-to-response duration as a Server-Timing metric when enabled.
+ *  Merged, never overwritten, so a route's own metrics survive. */
+function applyServerTiming(res: any): void {
+  if (!serverTimingEnabled() || !res.__rosetackStartedAt) return;
+  const total = Date.now() - (res.__rosetackStartedAt as number);
+  const existing = res.getHeader('Server-Timing');
+  const metric = `total;dur=${total}`;
+  res.setHeader('Server-Timing', existing ? `${existing}, ${metric}` : metric);
+}
 function addVary(res: any, dim: string): void {
   const have = res.getHeader('vary');
   const raw = have == null ? '' : Array.isArray(have) ? have.join(', ') : String(have);
@@ -125,6 +139,7 @@ async function compressAsync(enc: Encoding, data: string | Buffer): Promise<Buff
 async function sendHtml(req: any, res: any, status: number, html: string, extraHeaders?: Record<string, string>): Promise<void> {
   res.statusCode = status;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  applyServerTiming(res);
   // A rendered document is a MISS by definition: no file answered, the server
   // just built these bytes. The static/ISR lanes overwrite this with their own
   // state before the body goes out.
@@ -2275,6 +2290,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         cacheState(res, 'MISS');
         for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+        applyServerTiming(res);
         addVary(res, 'Accept-Encoding');
         const enc = pickEncoding(req);
         let writePpr: (chunk: string) => void;
@@ -2318,6 +2334,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         cacheState(res, 'MISS');
         for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+        applyServerTiming(res);
         // After the route headers and the response hooks: an app-declared Vary must not
         // drop the negotiated-encoding dimension (and vice versa) …
         addVary(res, 'Accept-Encoding');
@@ -2776,6 +2793,7 @@ async function dev(): Promise<void> {
   serverReadBodyTimeout = timeouts.readBodyTimeout;
   const handler = devWrap(serveStatic(OUT_DIR, false, true));
   const server = createHttpServer((req, res) => {
+    (res as any).__rosetackStartedAt = Date.now();
     trackResponseWrites(res, timeouts.writeTimeout);
     handler(req, res);
   }, serverOptions.https);
@@ -2802,6 +2820,7 @@ async function preview(): Promise<void> {
   serverReadBodyTimeout = timeouts.readBodyTimeout;
   const handler = serveStatic(OUT_DIR, true);
   const server = createHttpServer((req, res) => {
+    (res as any).__rosetackStartedAt = Date.now();
     trackResponseWrites(res, timeouts.writeTimeout);
     handler(req, res);
   }, serverOptions.https);
@@ -2994,6 +3013,7 @@ async function serve(): Promise<void> {
   const server = createHttpServer(async (req: any, res: any) => {
     let bytesWritten = 0;
     const started = highResNow();
+    (res as any).__rosetackStartedAt = Date.now();
     trackResponseWrites(res, timeouts.writeTimeout);
     if ((req.url || '').startsWith('/__rosetack_store')) return storeStream(req, res);
     try {
