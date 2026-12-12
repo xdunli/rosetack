@@ -121,8 +121,10 @@ function main() {
     const bundlePath = path.join(tmp, 'rosetack.bundle');
     // Pass HEAD as well: a bundle whose only ref is `main` clones with no
     // checkout ("remote HEAD refers to nonexistent ref"). HEAD here is the
-    // commit the release is cut from, so the clone lands on it.
-    git(['bundle', 'create', bundlePath, 'HEAD', 'main']);
+    // commit the release is cut from, so the clone lands on it. `--tags`
+    // carries the release tag (vX.Y.Z) into the bundle, so a restored clone
+    // has the same tag the release is named for - not just the bare commits.
+    git(['bundle', 'create', bundlePath, 'HEAD', 'main', '--tags']);
     const bundle = fs.readFileSync(bundlePath);
     fs.writeFileSync(zipPath, zipSingle('rosetack.bundle', bundle));
     const heads = git(['rev-parse', '--short', 'main']);
