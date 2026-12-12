@@ -988,6 +988,16 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert((caught as InstanceType<typeof RoseError>).code === 'E-EXPORT', 'the RoseError carries its stable code');
   assert((caught as InstanceType<typeof RoseError>).line === 1, 'the RoseError carries the line the bad export sits on');
   assert((caught as InstanceType<typeof RoseError>).hint !== undefined, 'the RoseError carries the fix');
+  // {#await p as v} is Svelte's shorthand: it must be a clear error, not
+  // `(#await p() as v)` slipping into the emitted JavaScript.
+  let awaitAs: unknown;
+  try {
+    await compiledThorn('<script>\nconst p = Promise.resolve(1);\n</script>\n{#await p as v}\n<p>{v}</p>\n{/await}\n');
+  } catch (err) { awaitAs = err; }
+  assert(awaitAs instanceof RoseError && (awaitAs as InstanceType<typeof RoseError>).code === 'E-TEMPLATE',
+    'the {#await p as v} shorthand is a clear template error');
+  assert(/then v/.test(String((awaitAs as InstanceType<typeof RoseError>).hint ?? '')),
+    'the error hint shows the {:then} spelling');
   // A $derived is read-only in a template handler too, not just in the script.
   const derivedTemplate = async (src: string): Promise<InstanceType<typeof RoseError> | null> => {
     try { await compiledThorn(src); return null; } catch (err) { return err instanceof RoseError ? err : null; }

@@ -4987,6 +4987,16 @@ function expandAwaitBlocks(template: string, filePath: string): { template: stri
         hint: `write the branch on its own line inside the block:\n{#await ${expr.replace(/\s+(then|catch)\s+[A-Za-z_$][\w$]*\s*$/, '')}}\n  ...ending\n{:${inlineBranch[1]} ${inlineBranch[0].trim().split(/\s+/)[1]}}\n  ${inlineBranch[1] === 'then' ? 'fulfilled' : 'rejected'}\n{/await}`,
       });
     }
+    // `{#await p as v}` is Svelte's shorthand: without this check it slips into
+    // the expression and emits `(#await p() as v)`, which is not JavaScript.
+    const asBranch = /\s+as\s+([A-Za-z_$][\w$]*)\s*$/.exec(expr);
+    if (asBranch) {
+      const promise = expr.slice(0, asBranch.index).trim();
+      throw new RoseError('E-TEMPLATE', `${filePath}: {#await ${expr}} uses the "as" shorthand`, {
+        file: filePath,
+        hint: `Rosetack spells the branches on their own lines:\n{#await ${promise}}\n  ...ending\n{:then ${asBranch[1]}}\n  fulfilled\n{:catch error}\n  rejected\n{/await}`,
+      });
+    }
     const blockOpenRe = /\{\#(if|each|boundary|island|await|ppr)\b/g;
     const blockCloseRe = /\{\/(if|each|boundary|island|await|ppr)\}/g;
     const thenRe = /\{:then\b([^}]*)\}/g;
