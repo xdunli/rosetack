@@ -16025,7 +16025,7 @@ mod rosetack_verify {
     const out = join(scratch, 'cold-fast-out');
     const runner = join(scratch, 'cold-fast-runner.mts');
     writeFileSync(runner, `
-import { exportProject } from ${JSON.stringify(join(process.cwd(), 'src', 'export', 'index.ts'))};
+import { exportProject } from ${JSON.stringify(pathToFileURL(join(process.cwd(), 'src', 'export', 'index.ts')).href)};
 const r = await exportProject('rust-native', process.argv[2], { outRoot: process.argv[3] });
 console.log('MEMO:' + (r.warnings ?? []).some((x) => x.includes('restored from the gate memo')));
 `);
