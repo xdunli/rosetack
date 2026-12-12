@@ -2779,18 +2779,27 @@ function stateMaxBytes(): number {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_STATE_MAX_BYTES;
 }
 function safeStateJson(value: unknown): string {
-  const json = JSON.stringify(value).replace(/</g, '\\u003c');
+  const encoded = JSON.stringify(value);
+  // JSON.stringify returns undefined for a bare undefined/function/symbol: the
+  // document needs a string, and there is nothing to measure.
+  if (encoded === undefined) return '{}';
+  const json = encoded.replace(/</g, '\\u003c');
   const max = stateMaxBytes();
-  if (max > 0 && json.length > max) {
-    if (!stateOversizeWarned) {
-      stateOversizeWarned = true;
-      console.warn(
-        `rosetack: the serialized state is ${json.length} bytes, past ROSETACK_STATE_MAX_BYTES=${max} - ` +
-        'the document ships with no snapshot and the client starts fresh. Keep large data out of $state ' +
-        '(use $data or $kv), or raise the cap.',
-      );
+  if (max > 0) {
+    // The cap is a BYTE budget: measure UTF-8 bytes, not UTF-16 code units, or
+    // a document of CJK text could ship three times the intended payload.
+    const bytes = new TextEncoder().encode(json).length;
+    if (bytes > max) {
+      if (!stateOversizeWarned) {
+        stateOversizeWarned = true;
+        console.warn(
+          `rosetack: the serialized state is ${bytes} bytes, past ROSETACK_STATE_MAX_BYTES=${max} - ` +
+          'the document ships with no snapshot and the client starts fresh. Keep large data out of $state ' +
+          '(use $data or $kv), or raise the cap.',
+        );
+      }
+      return '{}';
     }
-    return '{}';
   }
   return json;
 }

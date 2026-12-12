@@ -153,6 +153,39 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
   await jobs.stop();
 }
 
+// 8b: a cron wakeup on a NON-matching minute must not run the callback.
+// This is the failure mode when msUntilCron's safety fallback fires early or
+// the event loop is busy and a timer is delivered late.
+{
+  const jobs = new JobScheduler();
+  let runs = 0;
+  jobs.register('hourly', () => { runs++; }, { cron: '0 3 * * *' });
+  // At injection time the wall clock is 03:00, so msUntilCron schedules a
+  // wakeup; when it arrives, the injected clock says 14:07 (not a match).
+  let first = true;
+  jobs.now = () => (first ? new Date(2026, 5, 12, 2, 59, 59) : new Date(2026, 5, 12, 14, 7, 0));
+  jobs.start();
+  await sleep(120);
+  first = false;
+  assert(runs === 0, `a cron wakeup on a non-matching minute does not fire (runs=${runs})`);
+  await jobs.stop();
+}
+
+// 8c: stop() is reversible, so a hot reload can restart the scheduler.
+{
+  const jobs = new JobScheduler();
+  let runs = 0;
+  jobs.register('restart', () => { runs++; }, { every: 0.02 });
+  jobs.start();
+  await sleep(60);
+  await jobs.stop();
+  const before = runs;
+  jobs.start();
+  await sleep(60);
+  assert(runs > before, `start() after stop() re-arms the jobs (${before} -> ${runs})`);
+  await jobs.stop();
+}
+
 // 9: the generated server bundle installs a usable scheduler.
 {
   const dir = mkdtempSync(join(tmpdir(), 'rosetack-jobs-'));

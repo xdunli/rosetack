@@ -242,6 +242,14 @@ const installDom = (): void => {
   assert(rt.serializeState().includes('"big"'), 'ROSETACK_STATE_MAX_BYTES=0 disables the cap');
   process.env.ROSETACK_STATE_MAX_BYTES = '4000000';
   assert(rt.serializeState().includes('"big"'), 'a raised cap admits the same snapshot');
+  // The cap is a BYTE budget: a string of multi-byte characters that fits the
+  // cap in UTF-16 code units must still be rejected when its UTF-8 size does not.
+  rt.setState('big', 'x'); // drop the previous 1.2M snapshot
+  rt.setState('cjk', '中'.repeat(400_000)); // 400k code units, 1.2M UTF-8 bytes
+  process.env.ROSETACK_STATE_MAX_BYTES = '900000';
+  assert(rt.serializeState() === '{}', 'the cap measures UTF-8 bytes, not code units');
+  process.env.ROSETACK_STATE_MAX_BYTES = '2000000';
+  assert(rt.serializeState().includes('"cjk"'), 'the same snapshot fits once the byte cap is raised');
   delete process.env.ROSETACK_STATE_MAX_BYTES;
 }
 

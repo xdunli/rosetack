@@ -104,6 +104,8 @@ export class JobScheduler {
   private jobs = new Map<string, JobRecord>();
   private started = false;
   private warned = new Set<string>();
+  /** Injectable clock for deterministic tests; defaults to the wall clock. */
+  now: () => Date = () => new Date();
 
   register(name: string, fn: JobFn, opts: JobOptions = {}): boolean {
     if (this.jobs.has(name) || !name || typeof fn !== 'function') return false;
@@ -148,7 +150,10 @@ export class JobScheduler {
   start(): void {
     if (this.started) return;
     this.started = true;
-    for (const rec of this.jobs.values()) this.arm(rec);
+    for (const rec of this.jobs.values()) {
+      rec.stopped = false;
+      this.arm(rec);
+    }
   }
 
   /** Stop all jobs and wait for in-flight callbacks to settle. */
@@ -202,6 +207,13 @@ export class JobScheduler {
     if (!Number.isFinite(delay) || delay < 0) return;
     rec.timer = setTimeout(() => {
       rec.timer = undefined;
+      // A cron timer is a WAKEUP, not a permission to run. A busy event loop
+      // can deliver it late, and msUntilCron's safety fallback can wake on a
+      // non-matching minute; both must re-check before running the callback.
+      if (rec.kind === 'cron' && !cronMatches(rec.expression!, this.now())) {
+        if (!rec.stopped) this.arm(rec);
+        return;
+      }
       void this.fire(rec);
       if (rec.kind !== 'once' && !rec.stopped) this.arm(rec);
     }, Math.min(delay, 2 ** 31 - 1));

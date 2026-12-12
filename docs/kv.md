@@ -39,7 +39,7 @@ two visitors never share an entry whose compute read the request.
 The store itself is available on the server bundle:
 
 ```ts
-kv.get(key)      // the value - fresh OR expired (an expired entry still answers)
+kv.get(key)      // the value while fresh, undefined once expired
 kv.peek(key)     // { v, exp, stale? } - the raw entry, for a caller that must inspect it
 kv.set(key, v, ttlSeconds)
 kv.del(key)
@@ -56,9 +56,10 @@ instead of answering from the expired entry.
 - A background refresh that throws leaves the stale value serving; the key is
   freed so the next reader retries. A refresh error never empties the cache and
   never leaves a key permanently in-flight.
-- `kv.has` is the only call that reports expiry: it answers `true` inside the
-  TTL and `false` after, while `kv.get` keeps answering the stale value. Use
-  `has` for "is this entry still authoritative" and `get` for "what do we know".
+- `kv.get` and `kv.has` agree on expiry: both answer only a fresh entry
+  (`get` returns `undefined` and `has` returns `false` once the TTL passes).
+  The stale value is still in the store and is what `kv.peek` and the
+  `$kv` memo read while the background refresh runs.
 - A hand-set key (`kv.set('x', v)`) reads back verbatim; the request fingerprint
   is only appended to keys the compiler generates for a page declaration.
 

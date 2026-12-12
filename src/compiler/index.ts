@@ -8507,13 +8507,10 @@ export const kv = {
   get(key: string): unknown {
     const e = __kvStore.get(key);
     if (!e) return undefined;
-    if (e.exp < Date.now()) {
-      // Stale-while-revalidate: an expired entry is kept (not deleted) so the
-      // memo below can hand its value back while a background recompute runs.
-      // Deleting here used to make every reader of a hot key wait on compute.
-      e.stale = true;
-      return e.v;
-    }
+    // Keep the original public contract: get() answers only a FRESH value.
+    // The stale-while-revalidate path reads the expired entry through peek(),
+    // so a caller using get() as a cache-hit check never sees old data.
+    if (e.exp < Date.now()) return undefined;
     return e.v;
   },
   /** The entry regardless of expiry, for the stale-read path. */
@@ -8676,6 +8673,8 @@ class JobScheduler {
   private jobs = new Map<string, JobRecord>();
   private started = false;
   private warned = new Set<string>();
+  /** Injectable clock for deterministic tests; defaults to the wall clock. */
+  now: () => Date = () => new Date();
 
   register(name: string, fn: JobFn, opts: JobOptions = {}): boolean {
     if (this.jobs.has(name) || !name || typeof fn !== 'function') return false;
@@ -8719,7 +8718,10 @@ class JobScheduler {
   start(): void {
     if (this.started) return;
     this.started = true;
-    for (const rec of this.jobs.values()) this.arm(rec);
+    for (const rec of this.jobs.values()) {
+      rec.stopped = false;
+      this.arm(rec);
+    }
   }
 
   async stop(): Promise<void> {
@@ -8772,6 +8774,13 @@ class JobScheduler {
     if (!Number.isFinite(delay) || delay < 0) return;
     rec.timer = setTimeout(() => {
       rec.timer = undefined;
+      // A cron timer is a WAKEUP, not a permission to run. A busy event loop
+      // can deliver it late, and msUntilCron's safety fallback can wake on a
+      // non-matching minute; both must re-check before running the callback.
+      if (rec.kind === 'cron' && !cronMatches(rec.expression!, this.now())) {
+        if (!rec.stopped) this.arm(rec);
+        return;
+      }
       void this.fire(rec);
       if (rec.kind !== 'once' && !rec.stopped) this.arm(rec);
     }, Math.min(delay, 2 ** 31 - 1));

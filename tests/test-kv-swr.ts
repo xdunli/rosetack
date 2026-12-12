@@ -65,7 +65,7 @@ try {
     let computes = 0;
     const value = await memo('cold', () => { computes++; return 'first'; }, 1);
     assert(value === 'first' && computes === 1, 'a cold key computes once and returns the value');
-    assert(kv.get('cold') === 'first', 'the cold compute is cached');
+    assert(kv.peek('cold')?.v === 'first', 'the cold compute is cached');
     assert(kv.has('cold') === true, 'a fresh entry reports has() true');
   }
 
@@ -110,7 +110,7 @@ try {
     assert(stale === 'seed', 'a stale read answers before the failing refresh runs');
     await sleep(80);
     assert(attempts === 1, `the failing refresh ran once (got ${attempts})`);
-    assert(kv.get('boom') === 'seed', 'a failed refresh left the stale value in place');
+    assert(kv.peek('boom')?.v === 'seed', 'a failed refresh left the stale value in place');
     // The key must not stay inflight: a later read still reaches the store.
     let recovered = 0;
     const value = await memo('boom', async () => { recovered++; return 'recovered'; }, 60, { fresh: true });
@@ -132,7 +132,7 @@ try {
     assert(kv.has('ttl') === true, 'a fresh key has() true');
     await sleep(1100);
     assert(kv.has('ttl') === false, 'an expired key has() false');
-    assert(kv.get('ttl') === 'v', 'an expired key still answers its value to a stale-read caller');
+    assert(kv.peek('ttl')?.v === 'v', 'an expired key still keeps its stale value for peek');
     kv.del('ttl');
     assert(kv.get('ttl') === undefined && kv.peek('ttl') === undefined, 'del() removes the entry entirely');
   }
