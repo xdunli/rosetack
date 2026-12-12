@@ -3139,13 +3139,21 @@ async function serve(): Promise<void> {
       req.__rosetackRequestId = rid;
     }
     metricsInFlight++;
-    res.once('finish', () => {
+    // One settle per request: 'finish' on a normal response, but a client that
+    // disconnects early fires only 'close' - without it the in-flight gauge
+    // would climb forever.
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
       metricsInFlight--;
       metricsCount++;
       metricsDurSumMs += Date.now() - (res as any).__rosetackStartedAt;
       const code = res.statusCode || 0;
       metricsCodes.set(code, (metricsCodes.get(code) ?? 0) + 1);
-    });
+    };
+    res.once('finish', settle);
+    res.once('close', settle);
     // /metrics is the server's own endpoint, answered before routing - the same
     // contract the Go server keeps. A scrape is itself counted like any request.
     if (req.method === 'GET' && pathnameOf(req.url || '/') === '/metrics' && metricsEnabled()) {
@@ -3185,6 +3193,9 @@ async function serve(): Promise<void> {
         // replaces, so a multi-cookie response would keep only the last one.
         const webHeaders = webHeadersToNode(response);
         for (const [k, v] of Object.entries(webHeaders)) res.setHeader(k, v);
+        // The edge branch copies the app's headers directly, so the request id
+        // (assigned at the top of this handler) is echoed here explicitly.
+        applyRequestId(req, res);
         // The body below is content-negotiated on Accept-Encoding, so a cache must know the
         // response varies by it - the same header the static and streamed branches set.
         addVary(res, 'Accept-Encoding');
