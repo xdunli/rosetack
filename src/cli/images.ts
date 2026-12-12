@@ -33,6 +33,10 @@ export interface ImagesConfig {
   inlineMax?: number;
   /** false: the whole pipeline is off; the web build keeps originals. */
   enabled?: boolean;
+  /** Origin prefix for every generated image URL, e.g. 'https://cdn.example.com'.
+   *  When set, src/srcset point at the CDN instead of the site root; the files
+   *  still land under dist/ so the CDN can pull them from the deploy. */
+  cdn?: string;
 }
 
 export const IMAGES_DEFAULTS: Required<ImagesConfig> = {
@@ -43,6 +47,7 @@ export const IMAGES_DEFAULTS: Required<ImagesConfig> = {
   quality: 82,
   inlineMax: 8192,
   enabled: true,
+  cdn: "",
 };
 
 /** Normalize user config; `images: false` and `{ enabled: false }` both disable. */
@@ -50,6 +55,7 @@ export function resolveImagesConfig(raw: ImagesConfig | boolean | undefined): Re
   if (raw === false) return { ...IMAGES_DEFAULTS, enabled: false };
   if (raw === true || raw === undefined) return { ...IMAGES_DEFAULTS };
   if (typeof raw !== "object") return { ...IMAGES_DEFAULTS };
+  // (the object branch below normalizes cdn with the rest)
   const widths = Array.isArray(raw.widths)
     ? [...new Set(raw.widths.filter((w) => Number.isFinite(w) && w > 0).map((w) => Math.round(w)))].sort((a, b) => a - b)
     : IMAGES_DEFAULTS.widths;
@@ -60,7 +66,8 @@ export function resolveImagesConfig(raw: ImagesConfig | boolean | undefined): Re
     ? Math.max(1, Math.min(100, Math.round(raw.quality)))
     : IMAGES_DEFAULTS.quality;
   const inlineMax = typeof raw.inlineMax === "number" && raw.inlineMax >= 0 ? raw.inlineMax : IMAGES_DEFAULTS.inlineMax;
-  return { widths, formats, quality, inlineMax, enabled: raw.enabled !== false };
+  const cdn = typeof raw.cdn === 'string' ? raw.cdn.trim() : IMAGES_DEFAULTS.cdn;
+  return { widths, formats, quality, inlineMax, enabled: raw.enabled !== false, cdn };
 }
 
 // ------------------------------------------------------------------ hashing
@@ -854,6 +861,10 @@ function rewriteOne(tag: string, ctx: ImageRewriteContext, firstScreen: boolean)
     if (existing) existing.raw = `${existing.name}="${value}"`;
     else attrs.push({ name, value, raw: `${name}="${value}"` });
   };
+  // A CDN origin rewrites every generated URL; the file still deploys under
+  // dist/ so the CDN can pull it. An empty cdn leaves the URLs untouched.
+  const cdnBase = (ctx.config.cdn ?? "").trim().replace(/\/+$/, "");
+  const assetUrl = (u: string): string => (cdnBase ? cdnBase + u : u);
 
   if (isBitmap && dims && dims.width > 0 && dims.height > 0) {
     const widthAttr = attrOf(attrs, "width");
@@ -874,8 +885,11 @@ function rewriteOne(tag: string, ctx: ImageRewriteContext, firstScreen: boolean)
     const hasSS = !!attrOf(attrs, "srcset") || !!attrOf(attrs, "sizes");
     const variants = hasSS ? [] : (ctx.manifest ?? []).filter((v) => v.src === srcKey).sort((a, b) => a.width - b.width);
     if (variants.length) {
-      const entries = variants.map((v) => `${v.url} ${v.width}w`);
-      if (!variants.some((v) => v.width === dims.width)) entries.push(`${srcKey} ${dims.width}w`);
+      const entries = variants.map((v) => `${assetUrl(v.url)} ${v.width}w`);
+      if (!variants.some((v) => v.width === dims.width)) entries.push(`${assetUrl(srcKey)} ${dims.width}w`);
+      // The plain src is the fallback for a browser that ignores srcset: it
+      // must point where the variants do.
+      set("src", assetUrl(srcKey));
       set("srcset", entries.join(", "));
       if (!attrOf(attrs, "sizes")) {
         // `layout` is the page's declaration of how the image is DISPLAYED, not

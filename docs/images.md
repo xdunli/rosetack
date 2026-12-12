@@ -17,6 +17,7 @@ export const images = {
   quality: 82,                         // encoder quality (1..100)
   inlineMax: 8192,                     // bytes below which an image is inlined as data:
   enabled: true,                       // false: no variants, no rewriting
+  cdn: '',                             // origin prefix for src/srcset, e.g. 'https://cdn.example.com'
 };
 
 export default [];
@@ -24,6 +25,11 @@ export default [];
 
 `images: false` (or `{ enabled: false }`) turns the whole pipeline off. Without a
 `formats` entry the variants stay in the source format.
+
+With `cdn` set, every `src` and `srcset` entry points at that origin
+(`https://cdn.example.com/hero.w640.<hash>.webp`) while the variants still land
+under `dist/` - the CDN pulls them from the deploy. A trailing slash on the
+origin is ignored.
 
 ## Build output
 

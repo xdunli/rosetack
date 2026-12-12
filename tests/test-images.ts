@@ -406,6 +406,15 @@ fs.writeFileSync(path.join(project, "rosetack.config.js"),
   assert(/sizes="\(max-width: 1000px\) 100vw, 1000px"/.test(layoutLines[3]), "layout=full keeps the intrinsic sizes");
   assert(layoutLines.every((l) => !/\slayout=/.test(l)), "the layout hint is consumed, never emitted");
 
+  // A CDN origin rewrites src and every srcset entry, but the variants are
+  // still generated under the site root for the CDN to pull.
+  const cdnCfg = resolveImagesConfig({ widths: [320, 640, 960, 1280, 1920], cdn: 'https://cdn.example.com/' });
+  const cdnHtml = rewriteImgTags(`<img src="/hero.png" alt="cdn">`, { ...ctx, config: cdnCfg });
+  assert(/src="https:\/\/cdn\.example\.com\/hero\.png"/.test(cdnHtml), "cdn prefixes the src");
+  const cdnSrcset = /srcset="([^"]+)"/.exec(cdnHtml)?.[1] ?? "";
+  assert(cdnSrcset.length > 0 && cdnSrcset.split(", ").every((e) => e.startsWith("https://cdn.example.com/")), "every srcset entry points at the cdn");
+  assert(!/cdn\.example\.com\/\//.test(cdnHtml), "the trailing slash of the cdn origin is not doubled");
+
   const img = rewriteImgTags(`<Img src="/hero.png" width="300" height="150" alt="explicit" />`, ctx);
   assert(img.startsWith("<img ") && !img.includes("<Img"), "<Img> lowers to <img>");
   assert(/width="300" height="150"/.test(img) && /srcset="/.test(img), "<Img> keeps author dims and gets srcset");
