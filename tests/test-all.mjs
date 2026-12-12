@@ -46,6 +46,7 @@ const allSuites = [
   ['export-shells', [...TSX, 'tests/test-export.ts', '--group', 'shells']],
   ['jobs', [...TSX, 'tests/test-jobs.ts']],
   ['server-timing', [...TSX, 'tests/test-server-timing.ts']],
+  ['request-id', [...TSX, 'tests/test-request-id.ts']],
   ['seal', [...TSX, 'tests/test-seal.ts']],
   ['edge', [...TSX, 'tests/test-edge.ts']],
   ['harness', [...TSX, 'tests/test-harness.ts']],

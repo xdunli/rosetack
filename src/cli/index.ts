@@ -67,6 +67,12 @@ function serverTimingEnabled(): boolean {
 }
 /** Add the render-to-response duration as a Server-Timing metric when enabled.
  *  Merged, never overwritten, so a route's own metrics survive. */
+/** Echo the request id the render assigned, so a log line and a client error
+ *  report can be joined. Absent when the request never reached the context. */
+function applyRequestId(req: any, res: any): void {
+  const id = req && req.__rosetackRequestId;
+  if (typeof id === 'string' && id) res.setHeader('X-Request-Id', id);
+}
 function applyServerTiming(res: any): void {
   if (!serverTimingEnabled() || !res.__rosetackStartedAt) return;
   const total = Date.now() - (res.__rosetackStartedAt as number);
@@ -139,6 +145,7 @@ async function compressAsync(enc: Encoding, data: string | Buffer): Promise<Buff
 async function sendHtml(req: any, res: any, status: number, html: string, extraHeaders?: Record<string, string>): Promise<void> {
   res.statusCode = status;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  applyRequestId(req, res);
   applyServerTiming(res);
   // A rendered document is a MISS by definition: no file answered, the server
   // just built these bytes. The static/ISR lanes overwrite this with their own
@@ -2290,6 +2297,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         cacheState(res, 'MISS');
         for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+        applyRequestId(req, res);
         applyServerTiming(res);
         addVary(res, 'Accept-Encoding');
         const enc = pickEncoding(req);
@@ -2334,6 +2342,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         cacheState(res, 'MISS');
         for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
+        applyRequestId(req, res);
         applyServerTiming(res);
         // After the route headers and the response hooks: an app-declared Vary must not
         // drop the negotiated-encoding dimension (and vice versa) …

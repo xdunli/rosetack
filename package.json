@@ -43,6 +43,7 @@
     "test:coalesce": "tsx tests/test-coalesce.ts",
     "test:early-hints": "tsx tests/test-early-hints.ts",
     "test:server-timing": "tsx tests/test-server-timing.ts",
+    "test:request-id": "tsx tests/test-request-id.ts",
     "test:plugin-caps": "tsx tests/test-plugin-caps.ts",
     "test:layers": "tsx tests/test-layers.ts",
     "test:roseui:runtime": "node tests/test-roseui-runtime.mjs",

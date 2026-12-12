@@ -9157,6 +9157,20 @@ function __captureRequestDims(rawReq) {
   ctx.__rosetackCookie = header('cookie');
   ctx.__rosetackSearch = search;
   ctx.__rosetackLang = header('accept-language').trim().toLowerCase();
+  // One id per request, echoed on the response and readable in the page, a
+  // middleware or a log line. An upstream id is reused only when it is a sane
+  // token, so a client cannot inject log-breaking characters.
+  const incoming = header('x-request-id').trim();
+  ctx.requestId = /^[A-Za-z0-9._-]{1,200}$/.test(incoming) ? incoming : __newRequestId();
+  // Mirror onto the raw request so the server can echo it without importing
+  // the context store (the id must reach the response header).
+  try { rawReq.__rosetackRequestId = ctx.requestId; } catch { /* a frozen request object still has the ctx copy */ }
+}
+
+/** A short, collision-resistant request id: time in base36 + random tail. */
+function __newRequestId() {
+  const rnd = Math.random().toString(36).slice(2, 10);
+  return Date.now().toString(36) + '-' + rnd;
 }
 
 export async function runMiddleware(rawReq, form, fresh = true) {
