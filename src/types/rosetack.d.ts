@@ -168,6 +168,20 @@ declare function $sessionCookie(
   opts?: { path?: string; maxAge?: number; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean }
 ): string;
 
+/** Collect a Set-Cookie for this request's response (server). The options default to the
+ *  same safe values as $sessionCookie. */
+declare function $setCookie(
+  name: string,
+  value: string,
+  opts?: { path?: string; maxAge?: number; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean }
+): void;
+
+/** Expire a cookie (Max-Age=0 + epoch Expires). Pass the same `path` that set it. */
+declare function $clearCookie(
+  name: string,
+  opts?: { path?: string; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean }
+): void;
+
 /** True when the request reached a loopback name (localhost/127.x/[::1]) -
  *  the gate a desktop shell puts in front of a convenience switch. */
 declare function $isLocal(request?: Request): boolean;
