@@ -716,6 +716,8 @@ await tick();
     assert(stale === onDisk, 'a stale request is answered from disk with the old document (stale-while-revalidate)');
     assert(staleRes.headers.get('cache-control') === 'public, max-age=0, s-maxage=2, stale-while-revalidate=2, stale-if-error=2',
       `the ISR route's Cache-Control tells the browser AND a CDN the window (got: ${staleRes.headers.get('cache-control')})`);
+    const age = Number(staleRes.headers.get('age'));
+    assert(Number.isFinite(age) && age >= 0, `the ISR response reports its Age for shared caches (got: ${staleRes.headers.get('age')})`);
 
     await new Promise((r) => setTimeout(r, 700));
     const swapped = readF(freshFile, 'utf-8');
