@@ -34,6 +34,7 @@ interface LayoutScratch {
   skipped: Uint8Array;
   listHint: Uint8Array; listSpan: Float64Array; listEnd: Int32Array;
   listStride: Float64Array;
+  prefixOffsets: Float64Array;
 }
 let pooled: LayoutScratch | null = null;
 
@@ -62,6 +63,7 @@ function scratchFor(n: number): LayoutScratch {
     listSpan: new Float64Array(capacity),
     listEnd: new Int32Array(capacity),
     listStride: new Float64Array(capacity),
+    prefixOffsets: new Float64Array(capacity + 1),
   };
   return pooled;
 }
@@ -146,7 +148,7 @@ export function layoutScene(
     shrunk,
     // Per-line wrap scratch, sized once for the whole tree (lines <= k <= n).
     lineStart, lineFrom, lineTo, lineHeights, crossBase,
-    skipped, listHint, listSpan, listEnd, listStride,
+    skipped, listHint, listSpan, listEnd, listStride, prefixOffsets,
   } = scratchFor(n);
 
   // ---- windowing pre-pass ------------------------------------------------
@@ -334,7 +336,8 @@ export function layoutScene(
         // window branch here would return before placing any child and render
         // the list blank.
         const cache = rowCacheFor(scene, i, rowCount, stride);
-        const offsets = new Float64Array(rowCount + 1);
+        // Reuse the pooled buffer: a variable list must not allocate per frame.
+        const offsets = prefixOffsets.subarray(0, rowCount + 1);
         let fullSpan = rowOffsets(cache.heights, rowCount, offsets);
         if (fullSpan <= mainInner) {
           // Fall through to the ordinary path: do not return, or no child is placed.
