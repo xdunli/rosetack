@@ -80,6 +80,15 @@ function applyServerTiming(res: any): void {
   const metric = `total;dur=${total}`;
   res.setHeader('Server-Timing', existing ? `${existing}, ${metric}` : metric);
 }
+/** Cache-Control for an ISR route. The browser must revalidate every time
+ *  (max-age=0) so a stale document is never shown past its window, but a shared
+ *  CDN cache can hold the document for the whole window (s-maxage) and keep
+ *  serving it while revalidating (stale-while-revalidate) or when the origin is
+ *  down (stale-if-error) - without those, a CDN saw max-age=0 and cached nothing. */
+function isrCacheControl(seconds: number): string {
+  const w = Math.max(1, Math.floor(seconds));
+  return `public, max-age=0, s-maxage=${w}, stale-while-revalidate=${w}, stale-if-error=${w}`;
+}
 function addVary(res: any, dim: string): void {
   const have = res.getHeader('vary');
   const raw = have == null ? '' : Array.isArray(have) ? have.join(', ') : String(have);
@@ -2150,7 +2159,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
           .find((r) => ssrModule.matchRoute(r.pattern, pathnameOf(req.url)));
         const headers2: Record<string, string> = {
           'Content-Type': types2[ext2] || 'application/octet-stream',
-          'Cache-Control': rev2 ? `public, max-age=0, stale-while-revalidate=${rev2.seconds}` : 'public, max-age=3600',
+          'Cache-Control': rev2 ? isrCacheControl(rev2.seconds) : 'public, max-age=3600',
           'ETag': entry.etag,
         };
         Object.assign(headers2, pageHeaders(ssrModule, pathnameOf(req.url)));
@@ -2213,7 +2222,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
         };
         const fileHeaders: Record<string, string> = {
           'Content-Type': types[ext] || 'application/octet-stream',
-          'Cache-Control': devMode ? 'no-cache' : rev ? `public, max-age=0, stale-while-revalidate=${rev.seconds}` : 'public, max-age=3600',
+          'Cache-Control': devMode ? 'no-cache' : rev ? isrCacheControl(rev.seconds) : 'public, max-age=3600',
           'ETag': entry.etag,
           'Last-Modified': lastModified(entry.mtimeMs),
         };
