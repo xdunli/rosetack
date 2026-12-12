@@ -124,4 +124,32 @@ ok('a fixed row list stays byte-identical to the original path', () => {
   assert.ok(after.count > 0);
 });
 
+ok('a short variable list is laid out, not blank', () => {
+  const scene = buildScene(treeOf(3), theme);
+  const lay = layoutScene(scene, viewport, measure);
+  let visible = 0;
+  for (let i = 0; i < lay.count; i++) if (lay.visible[i]) visible++;
+  assert.ok(visible >= 4, 'a 3-row list still paints its rows: ' + visible);
+});
+
+ok('an absolutely positioned sibling does not consume a row slot', () => {
+  const row = (key: string, text: string) => roseListItem({ key }, roseText({ text, font: 'body' }));
+  const tree = roseScaffold({}, roseList({
+    key: 'feed', width: 400, height: 600, itemExtent: 50, overscan: 2, variableRows: true,
+  } as never,
+    row('r0', 'first row') as never,
+    { ...(row('overlay', 'overlay') as any), props: { ...((row('overlay', 'overlay') as any).props ?? {}), absolute: true } } as never,
+    ...Array.from({ length: 120 }, (_, i) => row('r' + (i + 1), 'Row ' + (i + 1)) as never),
+  ) as never);
+  const scene = buildScene(tree, theme);
+  layoutScene(scene, viewport, measure);
+  const cache = scene.rowHeights;
+  assert.ok(cache, 'a variable list creates a cache');
+  const heights = cache!.lists.get(1)!;
+  const measured = cache!.measured.get(1)!;
+  let large = 0;
+  for (let i = 0; i < heights.length; i++) if (measured[i] && heights[i]! > 200) large++;
+  assert.equal(large, 0, 'no real row inherits the absolute overlay height');
+});
+
 console.log(`\nAll RoseUI variable-row checks passed - ${checks} assertions.`);

@@ -329,17 +329,16 @@ export function layoutScene(
       // row uses its measured size instead of the guess. Two passes keep the
       // window honest: pick rows by the current prefix sum, measure them,
       // then recompute offsets from the updated cache and place with those.
-      if (st.variableRows === 1) {
+      if (st.variableRows === 1 && rowCount > 0) {
+        // A short list is laid out by the ordinary path below - taking the
+        // window branch here would return before placing any child and render
+        // the list blank.
         const cache = rowCacheFor(scene, i, rowCount, stride);
         const offsets = new Float64Array(rowCount + 1);
         let fullSpan = rowOffsets(cache.heights, rowCount, offsets);
-        if (rowCount === 0 || fullSpan <= mainInner) {
-          // Not long enough to window: fall through to the ordinary path by
-          // pretending the list is not a windowed one.
-          contentW[i] = innerW;
-          contentH[i] = innerH;
-          return;
-        }
+        if (fullSpan <= mainInner) {
+          // Fall through to the ordinary path: do not return, or no child is placed.
+        } else {
         const overscan = Math.max(0, st.overscan | 0);
         const localStart = 0;
         const localEnd = localStart + mainInner;
@@ -368,6 +367,7 @@ export function layoutScene(
         let probe = node;
         let pOrd = first;
         while (probe !== -1 && probe < n && offsets[pOrd]! <= localEnd + stride) {
+          if (styles[probe].absolute === 1) { probe = scene.nextSibling[probe]; continue; }
           const measured = measureRow(probe);
           if (measured > 0 && Math.abs(measured - cache.heights[pOrd]!) > 0.5) {
             cache.heights[pOrd] = measured;
@@ -382,6 +382,7 @@ export function layoutScene(
         probe = scene.nextSibling[node];
         pOrd = first + 1;
         for (let extra = 0; extra < overscan && probe !== -1 && probe < n; extra++) {
+          if (styles[probe].absolute === 1) { probe = scene.nextSibling[probe]; continue; }
           const measured = measureRow(probe);
           if (measured > 0 && Math.abs(measured - cache.heights[pOrd]!) > 0.5) {
             cache.heights[pOrd] = measured;
@@ -426,13 +427,14 @@ export function layoutScene(
           while (end2 === -1 && up >= 0 && up !== i) { end2 = scene.nextSibling[up]; up = scene.parent[up]; }
           const toExclusive2 = end2 !== -1 ? end2 : n;
           for (let j = c2; j < toExclusive2; j++) placeNode(j);
-          maxRight = Math.max(maxRight, horizontalList ? rowW : rowW);
+          maxRight = Math.max(maxRight, rowW);
           ordinal++;
           c2 = scene.nextSibling[c2];
         }
         contentW[i] = horizontalList ? Math.max(innerW, fullSpan) : Math.max(innerW, maxRight);
         contentH[i] = horizontalList ? Math.max(innerH, maxRight) : Math.max(innerH, fullSpan);
         return;
+        }
       }
 
       const fullSpan = rowCount * stride;
