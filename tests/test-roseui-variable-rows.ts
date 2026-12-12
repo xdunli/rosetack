@@ -108,6 +108,19 @@ ok('a row deep in the list is placed by its cached prefix sum', () => {
   assert.ok(Math.abs(listY + docY - y) < 2, );
 });
 
+ok('content extent reflects measured rows after one frame', () => {
+  // itemExtent is a wild guess (500) but every real row is short: the content
+  // extent must follow the measured average, not the guess, after one frame.
+  const tree = roseScaffold({}, roseList({
+    key: 'feed', width: 400, height: 600, itemExtent: 500, overscan: 1, variableRows: true,
+  } as never, ...rowsOf(60)) as never);
+  const scene = buildScene(tree, theme);
+  const lay = layoutScene(scene, viewport, measure);
+  const extent = lay.contentH[1]!;
+  assert.ok(extent < 60 * 500, 'the extent is below the fixed estimate times the rows: ' + extent);
+  assert.ok(extent > 60 * 10, 'it still spans every row: ' + extent);
+});
+
 ok('a fixed row list stays byte-identical to the original path', () => {
   const fixedTree = (n: number) => roseScaffold({}, roseList({
     key: 'fixed', width: 400, height: 600, itemExtent: 50, overscan: 2,

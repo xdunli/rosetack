@@ -397,6 +397,20 @@ export function layoutScene(
           probe = scene.nextSibling[probe];
         }
 
+        // Fill every still-unmeasured row with the average of what HAS been
+        // measured. A list whose itemExtent is a poor guess otherwise reports a
+        // wrong content extent (and scroll mapping) until the last row is seen;
+        // the measured flag stays 0, so a row is still re-measured when it
+        // enters the window and the estimate never overrides a real height.
+        {
+          let sum = 0, count = 0;
+          for (let r = 0; r < rowCount; r++) if (cache.measured[r]) { sum += cache.heights[r]!; count++; }
+          if (count > 0) {
+            const avg = sum / count;
+            for (let r = 0; r < rowCount; r++) if (!cache.measured[r]) cache.heights[r] = avg;
+          }
+          fullSpan = rowOffsets(cache.heights, rowCount, offsets);
+        }
         // Recompute the window from the corrected prefix sum.
         first = firstRowAt(offsets, cache.heights, rowCount, localStart);
         first = Math.max(0, first - overscan);
