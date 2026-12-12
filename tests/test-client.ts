@@ -998,6 +998,10 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
     'the {#await p as v} shorthand is a clear template error');
   assert(/then v/.test(String((awaitAs as InstanceType<typeof RoseError>).hint ?? '')),
     'the error hint shows the {:then} spelling');
+  // A {:catch}-only await block is legal and must be transformed, not left raw.
+  const catchOnly = await compiledThorn('<script>\nconst p = Promise.resolve(1);\n</script>\n{#await p}\n<p>waiting</p>\n{:catch e}\n<p>{e}</p>\n{/await}\n');
+  assert(catchOnly.ssr.includes('__rvawait') && !catchOnly.ssr.includes('{#await'),
+    'a catch-only await block compiles (no raw {#await survives)');
   // A $derived is read-only in a template handler too, not just in the script.
   const derivedTemplate = async (src: string): Promise<InstanceType<typeof RoseError> | null> => {
     try { await compiledThorn(src); return null; } catch (err) { return err instanceof RoseError ? err : null; }

@@ -5033,17 +5033,19 @@ function expandAwaitBlocks(template: string, filePath: string): { template: stri
       }
       j = m.index + m[0].length;
     }
-    if (closeAt < 0 || thenAt < 0) break;
+    // A {:catch}-only block is legal: the pending body shows until the promise
+    // rejects. Requiring {:then} used to leave such a block un-transformed.
+    if (closeAt < 0 || (thenAt < 0 && catchAt < 0)) break;
     // '{:then' is 6 chars, '{:catch' is 7 - each token end is its opener,
     // the raw name, and the closing brace, so the offsets differ by one.
-    const thenTokenEnd = thenAt + 7 + thenRaw.length;
+    const thenTokenEnd = thenAt >= 0 ? thenAt + 7 + thenRaw.length : -1;
     const catchTokenEnd = catchAt >= 0 ? catchAt + 8 + catchRaw.length : -1;
-    const pending = template.slice(i, thenAt);
-    const thenBody = template.slice(thenTokenEnd, catchAt >= 0 ? catchAt : closeAt);
+    const pending = template.slice(i, thenAt >= 0 ? thenAt : catchAt);
+    const thenBody = thenAt >= 0 ? template.slice(thenTokenEnd, catchAt >= 0 && catchAt > thenAt ? catchAt : closeAt) : '';
     const catchBody = catchAt >= 0 ? template.slice(catchTokenEnd, closeAt) : '';
     const thenVarRaw = thenRaw.trim();
     const catchVarRaw = catchRaw.trim();
-    const thenVar = /^\w+$/.test(thenVarRaw) ? thenVarRaw : `__rvAwaitThen${n + 1}`;
+    const thenVar = thenAt >= 0 ? (/^\w+$/.test(thenVarRaw) ? thenVarRaw : `__rvAwaitThen${n + 1}`) : '';
     const catchVar = catchAt >= 0 ? (/^\w+$/.test(catchVarRaw) ? catchVarRaw : `__rvAwaitCatch${n + 1}`) : '';
     n++;
     const nn = n;
@@ -5051,7 +5053,9 @@ function expandAwaitBlocks(template: string, filePath: string): { template: stri
     blocks.push({ n: nn, expr, thenVar, catchVar });
     out += template.slice(pos, openAt);
     out += `{#if ${stateName}().status === 'pending'}` + pending + '{/if}\n';
-    out += `{#each (${stateName}().status === 'resolved' ? [${stateName}().value] : []) as ${thenVar}}` + thenBody + '{/each}\n';
+    if (thenAt >= 0) {
+      out += `{#each (${stateName}().status === 'resolved' ? [${stateName}().value] : []) as ${thenVar}}` + thenBody + '{/each}\n';
+    }
     if (catchAt >= 0) {
       out += `{#each (${stateName}().status === 'rejected' ? [${stateName}().error] : []) as ${catchVar}}` + catchBody + '{/each}\n';
     }
