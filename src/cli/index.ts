@@ -90,6 +90,24 @@ function isrCacheControl(seconds: number): string {
   const w = Math.max(1, Math.floor(seconds));
   return `public, max-age=0, s-maxage=${w}, stale-while-revalidate=${w}, stale-if-error=${w}`;
 }
+/** Answer /healthz and /readyz before the handler, in every server mode.
+ *  A rendering server is "ready" once it can answer at all; serve adds the
+ *  bundle-loaded check on top. */
+function withProbes(handler: (req: any, res: any) => void): (req: any, res: any) => void {
+  return (req, res) => {
+    if (req.method === 'GET') {
+      const pathName = pathnameOf(req.url || '/');
+      if (pathName === '/healthz' || pathName === '/readyz') {
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.statusCode = 200;
+        res.end(pathName === '/readyz' ? 'ready' : 'ok');
+        return;
+      }
+    }
+    handler(req, res);
+  };
+}
 function addVary(res: any, dim: string): void {
   const have = res.getHeader('vary');
   const raw = have == null ? '' : Array.isArray(have) ? have.join(', ') : String(have);
@@ -2902,7 +2920,7 @@ async function dev(): Promise<void> {
   const timeouts = serverOptions.timeouts;
   serverWriteTimeout = timeouts.writeTimeout;
   serverReadBodyTimeout = timeouts.readBodyTimeout;
-  const handler = devWrap(serveStatic(OUT_DIR, false, true));
+  const handler = withProbes(devWrap(serveStatic(OUT_DIR, false, true)));
   const server = createHttpServer((req, res) => {
     (res as any).__rosetackStartedAt = Date.now();
     trackResponseWrites(res, timeouts.writeTimeout);
@@ -2934,7 +2952,7 @@ async function preview(): Promise<void> {
   jobsQueue = openJobQueue({ config: config.jobs, root: process.cwd() });
   jobsQueue?.installShutdownHook();
   jobsQueue?.start();
-  const staticHandler = serveStatic(OUT_DIR, true);
+  const staticHandler = withProbes(serveStatic(OUT_DIR, true));
   const handler = (req: any, res: any): void => {
     if (handleJobsEndpoint(req, res, jobsQueue, process.env.rosetack_REVALIDATE_TOKEN || '')) return;
     staticHandler(req, res);
