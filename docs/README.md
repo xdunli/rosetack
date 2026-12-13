@@ -27,6 +27,7 @@ One page per feature. Start with the [README](../README.md) for the overview.
 | [server-islands.md](server-islands.md) | streamed server islands |
 | [conditional-compilation.md](conditional-compilation.md) | multi-target pruning |
 | [pwa.md](pwa.md) | the PWA pipeline |
+| [images.md](images.md) | the responsive image pipeline |
 
 ## Data and state
 
