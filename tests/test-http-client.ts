@@ -42,6 +42,8 @@ const server: Server = createServer((req, res) => {
   if (req.method === 'POST') posts++;
   const finish = (): void => { concurrent--; };
   if (key === '/flaky' && seen < 3) { res.statusCode = 503; res.on('finish', finish); res.end('busy'); return; }
+  if (key === '/json') { res.statusCode = 200; res.setHeader('content-type','application/json'); res.on('finish', finish); res.end(JSON.stringify({ hello: 'world' })); return; }
+  if (key === '/boom') { res.statusCode = 500; res.on('finish', finish); res.end('nope'); return; }
   if (key === '/slow') {
     setTimeout(() => { res.statusCode = 200; res.on('finish', finish); res.end('late'); }, 2000);
     return;
@@ -84,6 +86,14 @@ try {
   let aborted = false;
   try { await cancelled; } catch (err) { aborted = (err as Error).name === 'AbortError'; }
   assert(aborted, "a caller's AbortSignal cancels the request");
+  // 6. json() parses a 2xx and throws a typed HttpError on 5xx
+  const jsonClient = new HttpClient({ retries: 0 });
+  const parsed = await jsonClient.json<{ hello: string }>(base + '/json');
+  assert(parsed.hello === 'world', 'json() parses a 2xx body');
+  let httpErr: any;
+  try { await jsonClient.json(base + '/boom'); } catch (err) { httpErr = err; }
+  assert(httpErr?.name === 'HttpError' && httpErr.status === 500 && httpErr.body === 'nope',
+    'json() throws an HttpError carrying the status and body');
 } finally {
   server.close();
 }

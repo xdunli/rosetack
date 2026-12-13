@@ -22,6 +22,9 @@ const res = await api.get('https://api.example.com/items');
 | `concurrency` | 0 (unbounded) | max simultaneous requests |
 | `onAttempt` | - | called once per attempt with method, url, status/error and ms |
 
+`json<T>(url, init)` requests and parses JSON, throwing a typed `HttpError`
+(carrying the `Response`, status and body) on a non-2xx.
+
 `get` / `post` / `put` / `delete` are shorthands. Per-request overrides
 (`timeout`, `retries`, `signal`) go in the init object.
 

@@ -37,6 +37,15 @@ export interface HttpRequestOptions extends Omit<RequestInit, 'signal'> {
 
 const IDEMPOTENT = new Set(['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']);
 
+/** A non-2xx response, carrying the Response and its body (like Go's typed errors). */
+export class HttpError extends Error {
+  constructor(public readonly response: Response, public readonly body: string) {
+    super(`http: ${response.status} ${response.statusText} ${response.url}`);
+    this.name = 'HttpError';
+  }
+  get status(): number { return this.response.status; }
+}
+
 export class HttpClient {
   private readonly timeout: number;
   private readonly retries: number;
@@ -110,6 +119,13 @@ export class HttpClient {
       }
       throw last ?? new Error(`http: ${method} ${url} failed`);
     });
+  }
+
+  /** Request and parse JSON, throwing HttpError on a non-2xx status. */
+  async json<T = unknown>(url: string, init?: HttpRequestOptions): Promise<T> {
+    const response = await this.request(url, init);
+    if (!response.ok) throw new HttpError(response, await response.text());
+    return (await response.json()) as T;
   }
 
   get(url: string, init?: HttpRequestOptions): Promise<Response> { return this.request(url, { ...init, method: 'GET' }); }
