@@ -261,6 +261,22 @@ const total = await $db.scores.aggregate({
 Columns are validated against the table definition before they reach SQL, and
 numeric results are returned as numbers by both drivers.
 
+## File fields
+
+`s.file()` validates an uploaded `File` from a multipart form, alongside the
+other fields:
+
+```ts
+const parsed = await s.request(request, {
+  body: s.object({
+    avatar: s.file().type(['image/*']).maxSize(2 * 1024 * 1024),
+  }),
+});
+```
+
+`type(['image/*'])` matches any image subtype; a mismatch or an oversized file
+is a 422 like any other field error.
+
 ## Relations and `include`
 
 `$db` loads related rows without an N+1 query loop. A column's

@@ -851,6 +851,23 @@ if (await sqliteAvailable()) {
   await driver.close();
 }
 
+// --- file field validation ------------------------------------------------
+{
+  const okFile = new File(['hello'], 'a.txt', { type: 'text/plain' });
+  const big = new File([new Uint8Array(2048)], 'big.png', { type: 'image/png' });
+  const v = $schema.file().maxSize(1024).type(['text/*']);
+  const pass = v.parse(okFile);
+  assert(pass.ok && pass.value === okFile, 'file: a valid File passes');
+  const tooBig = $schema.file().maxSize(1024).parse(big);
+  assert(!tooBig.ok && Object.values(tooBig.errors)[0].includes('at most 1024'), 'file: maxSize rejects an oversized file');
+  const wrongType = $schema.file().type(['image/*']).parse(okFile);
+  assert(!wrongType.ok && Object.values(wrongType.errors)[0].includes('must be one of'), 'file: type rejects a mismatched media type');
+  const wildcard = $schema.file().type(['image/*']).parse(big);
+  assert(wildcard.ok, 'file: a wildcard type accepts any matching subtype');
+  const notFile = $schema.file().parse('nope');
+  assert(!notFile.ok && Object.values(notFile.errors)[0].includes('must be a file'), 'file: a non-file value is rejected');
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }

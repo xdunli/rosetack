@@ -320,6 +320,42 @@ export class LiteralValidator<T extends string | number | boolean> extends Valid
   }
 }
 
+/**
+ * A File from a multipart form (`await request.formData()`). Checks the size
+ * and media type so an upload handler validates its input like any other field:
+ *
+ *   $schema({ body: { avatar: s.file().type(['image/*']).maxSize(2 * 1024 * 1024) } })
+ */
+export class FileValidator extends Validator<File> {
+  protected coerce(input: unknown, path: string, errors: ValidationErrors): File | undefined {
+    if (typeof File === 'undefined' || !(input instanceof File)) {
+      fail(errors, path, `${label(path)} must be a file`);
+      return undefined;
+    }
+    return input;
+  }
+
+  /** Reject a file larger than `bytes`. */
+  maxSize(bytes: number): this {
+    return this.add((value, path, errors) => {
+      if (value instanceof File && value.size > bytes) fail(errors, path, `${label(path)} must be at most ${bytes} bytes (got ${value.size})`);
+      return value;
+    });
+  }
+
+  /** Accept only these media types; `image/*` matches any image subtype. */
+  type(types: readonly string[]): this {
+    return this.add((value, path, errors) => {
+      if (value instanceof File) {
+        const actual = value.type || '';
+        const ok = types.some((want) => want.endsWith('/*') ? actual.startsWith(want.slice(0, -1)) : actual === want);
+        if (!ok) fail(errors, path, `${label(path)} must be one of ${types.join(', ')} (got ${actual || 'unknown'})`);
+      }
+      return value;
+    });
+  }
+}
+
 export interface RequestSchemaShape {
   body?: Validator<unknown>;
   query?: Validator<unknown>;
@@ -398,6 +434,7 @@ export interface SchemaApi {
   object<S extends Shape>(shape: S): ObjectValidator<S>;
   any(): AnyValidator;
   literal<T extends string | number | boolean>(value: T): LiteralValidator<T>;
+  file(): FileValidator;
   parse<V extends Validator<any>>(validator: V, value: unknown): ValidationResult<ValidatorOutput<V>>;
   /** Parse a handler's inputs; on failure the returned `response` is the 422. */
   request(request: Request, shape: RequestSchemaShape, params?: Record<string, unknown>): Promise<RequestParseResult>;
@@ -411,6 +448,7 @@ export const $schema: SchemaApi = {
   object: <S extends Shape>(shape: S) => new ObjectValidator<S>(shape),
   any: () => new AnyValidator(),
   literal: <T extends string | number | boolean>(value: T) => new LiteralValidator<T>(value),
+  file: () => new FileValidator(),
   parse: <V extends Validator<any>>(validator: V, value: unknown) => validator.parse(value),
   request: parseRequest,
 };
