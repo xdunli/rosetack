@@ -1265,7 +1265,9 @@ try {
   const getLines = serveOut.split('\n').filter((l) => l.includes(' GET / 200 '));
   assert(getLines.length > 0, 'every request writes an access line');
   const last = getLines[getLines.length - 1];
-  assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[w\d+\] GET \/ 200 \d+B [\d.]+(ms|us)$/.test(last), `the access line is greppable and worker-tagged: ${last}`);
+  // The line ends with `rid=<request id>` when the render assigned one, so a
+  // log line joins the client's error report; the shape before it is unchanged.
+  assert(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[w\d+\] GET \/ 200 \d+B [\d.]+(ms|us)( rid=[A-Za-z0-9._-]+)?$/.test(last), `the access line is greppable and worker-tagged: ${last}`);
   const http = await import('node:http');
   const get = (url) => new Promise((resolve, reject) => {
     http.get(url, { agent: new http.Agent({ keepAlive: false }) }, (res) => {
