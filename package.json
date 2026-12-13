@@ -74,6 +74,7 @@
       "default": "./dist-cli/content.mjs"
     },
     "./edge": "./dist-cli/edge.mjs",
+    "./http-client": "./dist-cli/http-client.mjs",
     "./runtime": {
       "types": "./src/types/runtime.d.ts",
       "default": "./dist-cli/runtime.mjs"
