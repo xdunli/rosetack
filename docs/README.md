@@ -60,4 +60,4 @@ One page per feature. Start with the [README](../README.md) for the overview.
 
 | doc | what |
 |---|---|
-| [roseui-variable-rows.md](roseui-variable-rows.md) | variable-height virtual lists |
+| [roseui-windowing.md](roseui-windowing.md) | fixed and variable-height virtual lists |
