@@ -37,6 +37,12 @@ const INDEX_VERSION = 1;
 const LOCK_TIMEOUT_MS = 10_000;
 const LOCK_STALE_MS = 30_000;
 
+/** Test seam: run once after an exclusive lock is acquired, before the critical section. */
+let afterLockAcquired: (() => void) | null = null;
+export function setAfterLockAcquiredForTest(fn: (() => void) | null): void {
+  afterLockAcquired = fn;
+}
+
 function sleepSync(ms: number): void {
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -57,6 +63,7 @@ function withIndexLock<T>(indexFile: string, fn: () => T): T {
       const fd = fs.openSync(lockFile, 'wx');
       fs.writeSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
       fs.closeSync(fd);
+      try { afterLockAcquired?.(); } catch { /* a test hook must not break the holder */ }
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
@@ -288,7 +295,10 @@ export class CacheIndex {
         fs.writeFileSync(this.file, JSON.stringify(doc, null, 2) + '\n');
         fs.rmSync(tmp, { force: true });
       }
-      this.tombstones.clear();
+      // Tombstones are this process's memory of paths it deleted. Clearing
+      // them here would let a later merge (or peer re-record) re-index bytes
+      // this process already invalidated, so they live until this process's
+      // own fresh render explicitly clears a path's tombstone.
     } catch { /* a read-only dist: invalidation still works in memory */ }
   }
 

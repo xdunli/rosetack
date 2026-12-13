@@ -18,7 +18,7 @@ import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
-import { CacheIndex, installRevalidateHost, deleteIsrFiles, normalizeCachePath, isrFileFor } from '../src/cli/cache-index.ts';
+import { CacheIndex, installRevalidateHost, deleteIsrFiles, normalizeCachePath, isrFileFor, setAfterLockAcquiredForTest } from '../src/cli/cache-index.ts';
 import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
@@ -139,6 +139,30 @@ const indexDoc = (dist: string): { epoch: number; entries: Record<string, { tags
   const disk = indexDoc(dist);
   assert(!!disk.entries['/one'] && !!disk.entries['/two'], 'concurrent record() calls keep both paths');
 
+  // Force the exact lost-update interleaving: A acquires the lock and pauses
+  // before its read-merge-write; B records /d and commits; A resumes with a
+  // stale {/a,/b} snapshot. The lock must make A sync B's entry before writing.
+  const race = mkdtempSync(join(tmpdir(), 'rosetack-reval-interleave-'));
+  const writer = new CacheIndex(race);
+  writer.record('/a', ['t']);
+  writer.record('/b', ['t']);
+  const other = new CacheIndex(race);
+  let resumed = false;
+  setAfterLockAcquiredForTest(() => {
+    if (!resumed) {
+      resumed = true;
+      other.record('/d', ['t']);
+    }
+  });
+  writer.record('/c', ['t']);
+  setAfterLockAcquiredForTest(null);
+  const interleaved = indexDoc(race);
+  assert(!!interleaved.entries['/a'] && !!interleaved.entries['/b'],
+    'the interleaved writer keeps its own pre-read entries');
+  assert(!!interleaved.entries['/c'] && !!interleaved.entries['/d'],
+    'an interleaved record() cannot overwrite a committed entry (/d survives)');
+  cleanupTmp(race);
+
   // An invalidation must publish an epoch strictly above the disk's, even when
   // this process's local value lags behind another process's bumps.
   const c = make();
@@ -156,6 +180,21 @@ const indexDoc = (dist: string): { epoch: number; entries: Record<string, { tags
   const after = indexDoc(dist).epoch;
   assert(after > held && after > bumped, `a lagging invalidation still publishes a greater epoch (${after})`);
   assert(stale.currentEpoch() === after, 'the local epoch follows the published one');
+
+  // A disk merge must not resurrect a path this process just tombstoned: the
+  // invalidation deleted its bytes, so a lagging write with the same entry can
+  // never re-index them even when the merged epoch is newer.
+  const tomb = mkdtempSync(join(tmpdir(), 'rosetack-reval-tomb-'));
+  const local = new CacheIndex(tomb);
+  local.record('/gone', ['t']);
+  local.invalidate(['/gone']);
+  const peer = new CacheIndex(tomb);
+  for (let i = 0; i < 10; i++) peer.invalidate([]);
+  peer.record('/gone', ['t']);
+  local.reload();
+  assert(!local.has('/gone'), 'merging a higher disk epoch keeps this process’s tombstone');
+  assert(local.currentEpoch() === indexDoc(tomb).epoch, 'the merged epoch follows the disk’s newer value');
+  cleanupTmp(tomb);
 
   // A later render with different tags replaces them: a tag the page stopped
   // depending on must not survive and keep deleting unrelated documents.
@@ -433,6 +472,26 @@ try {
     assert(third.body !== first.body, 'the re-rendered document is not the pre-invalidation bytes');
     const fourth = await live();
     assert(fourth.cache === 'HIT' && fourth.body === third.body, 'the re-rendered bytes are cached again');
+
+    // A hot entry filled under a query must share its pathname's key, so a tag
+    // invalidation by pathname drops it instead of leaving it alive until TTL.
+    const queried = async (): Promise<{ body: string; cache: string | null }> => {
+      const res = await fetch(base2 + '/live?page=2');
+      return { body: await res.text(), cache: res.headers.get('x-rosetack-cache') };
+    };
+    // The anonymous live slot was just refilled; the query must ride that same
+    // slot (no second MISS), proving the hot key drops the query string.
+    const q1 = await queried();
+    assert(q1.cache === 'HIT', `a query string shares the pathname hot key (got ${q1.cache})`);
+    const liveDrop = await fetch(base2 + '/__rosetack/revalidate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-rosetack-token': endpointToken },
+      body: JSON.stringify({ tag: 'live' }),
+    });
+    await liveDrop.json();
+    const q2 = await queried();
+    assert(q2.cache === 'MISS', `revalidateTag drops the query cache entry too (got ${q2.cache})`);
+    assert(q2.body !== q1.body, 'the query entry re-renders instead of replaying pre-invalidation bytes');
   } finally {
     try {
       if (process.platform === 'win32') {
