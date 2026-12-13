@@ -904,6 +904,12 @@ export class MemoryDriver implements DataDriver {
     if (limit !== undefined && limit >= 0) rows = rows.slice(0, limit);
 
     let out: Row[];
+    // Mixing a plain column with an aggregate and no GROUP BY is invalid SQL
+    // (which column of the collapsed row would it be?). SQLite rejects it; the
+    // memory driver must too instead of silently returning the first row's value.
+    if (!groupBy.length && projections.some((p) => p.fn) && projections.some((p) => !p.fn)) {
+      throw new Error('data: a plain column cannot be selected with an aggregate without GROUP BY');
+    }
     // A projection containing only aggregate functions (and optionally COUNT)
     // collapses all filtered rows into ONE result row - SQLite's behaviour.
     const aggregateOnly = !groupBy.length && projections.length > 0 && projections.every((p) => p.fn);
