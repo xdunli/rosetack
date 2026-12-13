@@ -324,6 +324,7 @@ await likePass({}, 'a POST with neither Origin nor Sec-Fetch-Site passes (not CS
   mkdirSync(join(cfgProj, 'src/pages'), { recursive: true });
   writeFileSync(join(cfgProj, 'rosetack.config.js'), `export default [{ name: 'noop', capabilities: ['compiler:transform'], transform: (c) => c }];
 export const csp = { connectSrc: 'http: https://models.local', imgSrc: 'https://img.local' };
+export const securityHeaders = { 'cross-origin-opener-policy': 'same-origin', 'x-frame-options': null };
 export const images = { cdn: 'https://cdn.images.local' };`);
   writeFileSync(join(cfgProj, 'src/pages/index.rose'), `<script>
   export const csp = { nonce: true };
@@ -337,6 +338,8 @@ export const images = { cdn: 'https://cdn.images.local' };`);
   assert(cfgCsp.includes("connect-src 'self' http: https://models.local"), 'the edge serves the config csp connectSrc extensions');
   assert(cfgCsp.includes("img-src 'self' data: https://fastly.picsum.photos https://img.local"), 'the edge serves the config csp imgSrc extensions');
   assert(cfgCsp.includes('https://cdn.images.local'), 'the images.cdn origin is allowed by img-src automatically');
+  assert(cfgRes.headers.get('cross-origin-opener-policy') === 'same-origin', 'a config security header reaches the edge');
+  assert(cfgRes.headers.get('x-frame-options') === null, 'a null config header removes the baseline frame policy at the edge');
   assert(cfgCsp.includes("script-src 'nonce-") && cfgCsp.includes("'strict-dynamic'"), 'the edge policy still carries its script-src clause (a nonce route keeps its nonce form)');
   // The demo (no config csp) keeps the baseline - the file read must not
   // widen a policy that was never configured.

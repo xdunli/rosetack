@@ -157,6 +157,8 @@ export async function createEdgeHandler(
     styles?: string;
     broken?: string[];
     cspTail?: string;
+    /** The baked baseline security header set (dist/headers.json default). */
+    headers?: Record<string, string>;
     rateLimit?: boolean;
     /** runtimes without fs: pathname -> its baked ppr shell (manifest shape from cli/ppr) */
     ppr?: Record<string, { manifest: { ppr: number; holes: number; pattern?: string }; html: string }>;
@@ -212,19 +214,32 @@ export async function createEdgeHandler(
   // The build bakes the config's CSP extensions (rosetack.config.js csp.connectSrc /
   // csp.imgSrc) into dist/headers.json's default policy - computed in the build process …
   let cspTailFromBuild = '';
+  // The baked baseline header set: config-declared securityHeaders (and a
+  // removed baseline header) live here, and the edge has no config file to
+  // re-read, so it starts from these and only re-mints the CSP for the nonce.
+  let bakedHeaders: Record<string, string> = {};
   if (preloaded && 'cspTail' in preloaded) {
     cspTailFromBuild = preloaded.cspTail ?? '';
+    bakedHeaders = (preloaded.headers as Record<string, string> | undefined) ?? {};
   } else {
     try {
-      cspTailFromBuild = cspTailFromHeaders(JSON.parse(await (await import('fs/promises')).readFile(join(outDir, 'headers.json'), 'utf-8')));
+      const doc = JSON.parse(await (await import('fs/promises')).readFile(join(outDir, 'headers.json'), 'utf-8'));
+      cspTailFromBuild = cspTailFromHeaders(doc);
+      const def = (doc?.default ?? {}) as Record<string, string>;
+      for (const [k, v] of Object.entries(def)) bakedHeaders[k.toLowerCase()] = v;
     } catch {
       cspTailFromBuild = '';
     }
   }
 
   const pageHeaders = (pathname: string, nonce = ''): Record<string, string> => {
-    const headers: Record<string, string> = {};
-    for (const [k, v] of Object.entries(securityHeaders(clientFor(pathname), nonce))) headers[k.toLowerCase()] = v;
+    // Start from the baked baseline: the edge cannot re-read rosetack.config.js,
+    // so bakedHeaders is the only record of a header the app added or removed.
+    // Only the CSP is re-minted here (the nonce/hash differs per document).
+    const headers: Record<string, string> = { ...bakedHeaders };
+    const fresh = securityHeaders(clientFor(pathname), nonce);
+    if (fresh['Content-Security-Policy']) headers['content-security-policy'] = fresh['Content-Security-Policy'];
+    else if (!('content-security-policy' in headers)) headers['content-security-policy'] = fresh['Content-Security-Policy'];
     if (cspTailFromBuild && headers['content-security-policy']) {
       const scriptSrc = headers['content-security-policy'].split(';')[0];
       headers['content-security-policy'] = `${scriptSrc}; ${cspTailFromBuild}`;
