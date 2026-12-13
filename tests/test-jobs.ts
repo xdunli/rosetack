@@ -154,6 +154,11 @@ function sqliteStore(file: string): SqliteJobStore | null {
   assert(cronMatches('0 3 12 6 *', at), 'day-of-month and month are ANDed');
   assert(!cronMatches('0 3 13 6 *', at), 'a different day-of-month is rejected');
   assert(cronMatches('0 3 * * 5', at), 'a numeric weekday matches Friday');
+  // Sunday is both 0 and 7 in cron; 7 must match a Sunday.
+  const sunday = new Date(2026, 5, 14, 3, 0, 0); // 2026-06-14 is a Sunday
+  assert(sunday.getDay() === 0, 'the fixture date is a Sunday');
+  assert(cronMatches('0 3 * * 7', sunday), 'weekday 7 matches Sunday (the 0 alias)');
+  assert(cronMatches('0 3 * * 0', sunday), 'weekday 0 matches Sunday');
   const next = msUntilCron('0 3 * * *', new Date(2026, 5, 12, 2, 59, 30).getTime());
   assert(next > 0 && next <= 60_000, `msUntilCron finds the next minute (${next}ms)`);
   // Fired mid-minute for a every-minute cron, the next run is the NEXT minute

@@ -85,7 +85,7 @@ export function cronMatches(expression: string, at: Date): boolean {
   const [mi, hr, dom, mon, dow] = expression.trim().split(/\s+/) as string[];
   return cronFieldMatches(dom!, at.getDate(), 1, 31)
     && cronFieldMatches(mon!, at.getMonth() + 1, 1, 12)
-    && cronFieldMatches(dow!, at.getDay() % 7, 0, 6)
+    && (cronFieldMatches(dow!, at.getDay(), 0, 6) || (at.getDay() === 0 && cronFieldMatches(dow!, 7, 0, 7)))
     && cronFieldMatches(mi!, at.getMinutes(), 0, 59)
     && cronFieldMatches(hr!, at.getHours(), 0, 23);
 }
