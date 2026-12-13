@@ -92,7 +92,7 @@ function sqliteStore(file: string): SqliteJobStore | null {
     running--;
   }, { every: 0.01 });
   overlap.start();
-  await sleep(120);
+  await waitFor(() => fires >= 2, 'the interval to fire again');
   await overlap.stop();
   assert(maxRunning === 1, `a slow callback never overlaps itself (max concurrent ${maxRunning})`);
   assert(fires >= 2, `the job kept firing after each run finished (${fires} runs)`);
@@ -105,7 +105,7 @@ function sqliteStore(file: string): SqliteJobStore | null {
     if (attempts === 1) throw new Error('upstream down');
   }, { every: 0.02 });
   failing.start();
-  await sleep(100);
+  await waitFor(() => attempts >= 2, 'the failing job to retry');
   await failing.stop();
   const st = failing.status()[0]!;
   assert(attempts >= 2, `a job that threw once continues on later ticks (${attempts} attempts)`);
