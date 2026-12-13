@@ -4891,11 +4891,20 @@ export interface JobOptions {
 export interface CronOptions {
   /** Deadline for one cron callback. */
   timeout?: number;
+  /**
+   * Stable identity for this callback. A page script runs on every render, so
+   * without a name an identical registration is matched by its source text and
+   * replaced in place - a name makes that explicit and lets two callbacks with
+   * the same body coexist.
+   */
+  name?: string;
 }
 
 export interface CronRegistration {
   fn: () => unknown;
   timeout?: number;
+  /** Identity used to replace (not duplicate) a registration from a re-render. */
+  key?: string;
 }
 
 /** The worker installed by the CLI (`rosetack serve/preview/dev`) on globalThis. */
@@ -4923,6 +4932,11 @@ function jobQueueBridge(): JobQueueBridge | undefined {
   return jobGlobal.__rosetackJobQueue;
 }
 
+/** The identity a `$cron` registration replaces on a re-render. */
+function cronKeyOf(fn: () => unknown, name?: string): string {
+  return name ? 'name:' + name : 'fn:' + Function.prototype.toString.call(fn);
+}
+
 /**
  * Register a durable background job. `$dispatch(name, payload)` persists an
  * instance and returns its id immediately; the worker (started by
@@ -4940,6 +4954,8 @@ function jobQueueBridge(): JobQueueBridge | undefined {
  */
 export function $job(name: string, options: JobOptions): boolean {
   if (typeof name !== 'string' || !name || !options || typeof options.run !== 'function') return false;
+  // A browser has no worker: registering there would return true and never run.
+  if (typeof window !== 'undefined') return false;
   jobDefs.set(name, options);
   try { jobQueueBridge()?.register(name, options); } catch { /* the worker reads the shared registry */ }
   return true;
@@ -4968,10 +4984,16 @@ export function $dispatch(name: string, payload?: unknown): string {
 export function $cron(expression: string, fn: () => unknown, options: CronOptions = {}): boolean {
   const expr = String(expression ?? '').trim();
   if (!/^[\d*,\-/]+(?:\s+[\d*,\-/]+){4}$/.test(expr) || typeof fn !== 'function') return false;
+  if (typeof window !== 'undefined') return false;
+  // ONE registry, owned here. The worker reads it; registering through the
+  // bridge as well used to run every callback twice per minute. A re-render
+  // replaces the previous closure by its stable key instead of appending.
+  const key = cronKeyOf(fn, options.name);
   const list = cronDefs.get(expr) ?? [];
-  list.push({ fn, timeout: options.timeout });
+  const at = list.findIndex((entry) => (entry.key ?? cronKeyOf(entry.fn ?? (() => {}))) === key);
+  const registration: CronRegistration = { fn, timeout: options.timeout, key };
+  if (at >= 0) list[at] = registration; else list.push(registration);
   cronDefs.set(expr, list);
-  try { jobQueueBridge()?.cron(expr, fn, options); } catch { /* the worker reads the shared registry */ }
   return true;
 }
 

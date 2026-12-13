@@ -365,9 +365,33 @@ function sqliteStore(file: string): SqliteJobStore | null {
   const store = new MemoryJobStore();
   const row = store.enqueue({ name: 'ghost' }, 0, 'id-ghost');
   store.claim('w1', 0, ['ghost']);
-  store.release(row.id);
+  store.release(row.id, 'w1');
   const again = store.claim('w1', 0, ['ghost'])!;
   assert(again.attempts === 1, `release undoes the claim's attempt increment (attempts ${again.attempts})`);
+}
+
+// 13c: a stale claim cannot write its result over a newer worker's row.
+{
+  const store = new MemoryJobStore();
+  const now = Date.now();
+  const row = store.enqueue({ name: 'fenced' }, now, 'id-fenced');
+  store.claim('old', now, ['fenced']);
+  store.recover(now + 10_000, 1_000);
+  store.claim('new', now + 10_000, ['fenced']);
+  assert(store.complete(row.id, 'old', now + 10_001) === false, 'an old worker cannot complete a recovered row');
+  const current = store.recent(1)[0]!;
+  assert(current.status === 'running' && current.claimed_by === 'new', 'the recovered row still belongs to the new worker');
+}
+
+// 13d: a cron lease lost to a newer worker cannot be completed by the old one.
+{
+  const store = new MemoryJobStore();
+  store.registerCron('* * * * *', 0);
+  store.cronClaim('* * * * *', 'old', 0, 1_000);
+  store.cronClaim('* * * * *', 'new', 2_000, 60_000);
+  assert(store.cronDone('* * * * *', 'old', 60_000, 2_001, true) === false, 'an old cron worker cannot complete a stolen lease');
+  const lease = store.crons()[0]!;
+  assert(lease.locked_by === 'new' && lease.runs === 0, 'the newer cron lease is untouched');
 }
 
 // 14: cron next-time is exact across hours, days and steps.
@@ -408,9 +432,13 @@ function sqliteStore(file: string): SqliteJobStore | null {
       b.start();
       for (let i = 0; i < 12; i++) a.dispatch('exactly-once', i);
       await waitFor(() => runs.size === 12, 'twelve jobs across two workers');
-      assert([...runs.values()].every((n) => n === 1), 'no job ran twice across two workers on one file');
+      await waitFor(() => a.pending() === 0 && b.pending() === 0 && a.snapshot().stats.succeeded === 12,
+        'both workers to finish all twelve jobs');
       await a.stop(2000);
       await b.stop(2000);
+      a.close();
+      b.close();
+      assert([...runs.values()].every((n) => n === 1), 'no job ran twice across two workers on one file');
 
       // Durability: enqueue without a worker, reopen, then run.
       const durableFile = join(dir, 'durable.db');
@@ -424,6 +452,7 @@ function sqliteStore(file: string): SqliteJobStore | null {
       consumer.start();
       await waitFor(() => got?.kept === true, 'a job enqueued before a restart to run after it');
       await consumer.stop(2000);
+      consumer.close();
     }
   } finally {
     cleanupTmp(dir, 'rosetack-jobs-q');
@@ -456,10 +485,36 @@ function sqliteStore(file: string): SqliteJobStore | null {
       assert(lease.runs === 1 && lease.lastStatus === 'ok' && lease.nextRun > clock, 'the lease records the run and the next minute');
       await a.stop(2000);
       await b.stop(2000);
+      a.close();
+      b.close();
     }
   } finally {
     cleanupTmp(dir, 'rosetack-jobs-cron');
   }
+}
+
+// 15c: a cron registered BEFORE the worker gets a lease row, and a page
+//      re-render (or a bridge + global double) still runs it once.
+{
+  const expression = '*/7 * * * *';
+  let runs = 0;
+  const fn = () => { runs++; };
+  (globalThis as any).__rosetackCronDefs?.delete(expression);
+  assert($cron(expression, fn) === true, '$cron registers into the shared registry');
+  assert($cron(expression, fn) === true, 'the same registration is idempotent');
+  assert((globalThis as any).__rosetackCronDefs.get(expression).length === 1, 'a repeated $cron replaces, never appends');
+
+  let clock = new Date(2026, 5, 12, 10, 0, 0).getTime();
+  const queue = new JobQueue({ store: new MemoryJobStore(), pollMs: 2, now: () => clock });
+  queue.registerCron(expression, fn); // explicit and runtime registries are the same task
+  clock += 10 * 60_000;              // past the first lease minute
+  queue.start();
+  await waitFor(() => runs === 1, 'a pre-worker cron to run');
+  await sleep(60);
+  assert(runs === 1, `one cron minute runs exactly once despite two registries (${runs})`);
+  assert(queue.snapshot().crons[0]!.runs === 1, 'the worker created the lease row for a pre-worker registration');
+  await queue.stop(2000);
+  (globalThis as any).__rosetackCronDefs?.delete(expression);
 }
 
 // 16: the snapshot endpoint is token-guarded exactly like revalidate.
@@ -504,16 +559,33 @@ function sqliteStore(file: string): SqliteJobStore | null {
   assert(queue.snapshot().stats.queued === 1, 'the waiting job is still queued for the next boot');
 }
 
+// 17b: the drain deadline aborts an in-flight job's signal.
+{
+  const queue = new JobQueue({ store: new MemoryJobStore(), pollMs: 2, concurrency: 1 });
+  let aborted = false;
+  queue.register('hang', {
+    timeout: 30_000,
+    run: (_payload, ctx) => new Promise<void>((resolve) => {
+      ctx.signal.addEventListener('abort', () => { aborted = true; resolve(); });
+    }),
+  });
+  queue.start();
+  queue.dispatch('hang');
+  await waitFor(() => queue.pending() === 1, 'the hanging job to start');
+  const result = await queue.stop(20);
+  assert(aborted, 'the drain deadline aborts the in-flight job signal');
+  assert(result.drained === false, 'the deadline reports the drain as forced');
+  assert(queue.pending() === 0, 'the aborted job settles and releases its slot');
+}
+
 // 18: the runtime bridge - $job/$cron register, $dispatch hands off, and
 //     without a worker $dispatch refuses instead of losing the work.
 {
   const registrations: string[] = [];
   const dispatched: Array<[string, unknown]> = [];
-  const crons: string[] = [];
   (globalThis as any).__rosetackJobQueue = {
     register: (name: string) => { registrations.push(name); return true; },
     dispatch: (name: string, payload: unknown) => { dispatched.push([name, payload]); return 'id-1'; },
-    cron: (expression: string) => { crons.push(expression); return true; },
   };
   assert($job('bridge-job', { run: () => {} }) === true, '$job accepts a valid registration');
   assert($job('', { run: () => {} }) === false, '$job rejects an empty name');
@@ -522,7 +594,7 @@ function sqliteStore(file: string): SqliteJobStore | null {
   assert(JSON.stringify(dispatched[0]) === JSON.stringify(['bridge-job', { a: 1 }]), '$dispatch forwards name and payload');
   assert($cron('*/5 * * * *', () => {}) === true, '$cron accepts a five-field expression');
   assert($cron('nope', () => {}) === false, '$cron rejects a malformed expression');
-  assert(crons.includes('*/5 * * * *'), '$cron reaches the installed worker');
+  assert((globalThis as any).__rosetackCronDefs.get('*/5 * * * *').length === 1, '$cron reaches the shared registry once');
   delete (globalThis as any).__rosetackJobQueue;
   let threw = false;
   try { $dispatch('bridge-job'); } catch { threw = true; }
@@ -536,6 +608,8 @@ function sqliteStore(file: string): SqliteJobStore | null {
   const cfg = resolveJobsConfig({ driver: 'memory', concurrency: 2 }, 'C:/app', { ROSETACK_JOBS_CONCURRENCY: '7' } as any);
   assert(cfg.driver === 'memory' && cfg.concurrency === 7, 'the environment overrides the config file');
   assert(cfg.file.endsWith('jobs.db') && cfg.file.includes('.rosetack'), 'the default queue file lives in .rosetack');
+  const dbOverride = resolveJobsConfig({ file: 'config.db' }, 'C:/app', { ROSETACK_JOBS_DB: 'env.db' } as any);
+  assert(dbOverride.file.endsWith('env.db'), 'ROSETACK_JOBS_DB wins over jobs.file');
   const off = resolveJobsConfig(undefined, 'C:/app', { ROSETACK_JOBS: '0' } as any);
   assert(off.enabled === false, 'ROSETACK_JOBS=0 disables the worker');
 }

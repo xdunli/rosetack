@@ -74,6 +74,7 @@ guard are the guarantees.
 ## Durable jobs
 
 ```rose
+// src/pages/api/ops.rose - a server-only module loaded at boot
 <script>
   $job('send-email', {
     run: async (payload, ctx) => {
@@ -87,8 +88,17 @@ guard are the guarantees.
   $cron('*/5 * * * *', async () => {
     await sweepExpiredSessions();
   });
+
+  export function POST(request: Request) { /* ... */ }
 </script>
 ```
+
+Register `$job`/`$cron` in server-only code that loads when the server boots:
+`pages/api/*.rose`, `_middleware.rose` or a plugin's `onServe` module. A page
+`<script>` runs inside `render()`, once per render: a statically served page is
+never rendered in `serve`, so its registrations would not reach that process.
+(`$cron` still replaces a re-render's previous callback by a stable key rather
+than appending a second copy.)
 
 Enqueue from an action or API route:
 
@@ -114,27 +124,37 @@ The worker starts with `rosetack serve`, `rosetack preview` and `rosetack dev`
 | Retry | A throw (or a timeout) is rescheduled with exponential backoff, capped at 5 minutes. |
 | Dead | After the last attempt the row is `dead` with its last error - never silently dropped. |
 | Timeout | The run's `AbortSignal` is aborted and the attempt counts as failed; a hung promise cannot hold a slot forever. |
-| Crash recovery | Rows still `running` after five minutes go back to `queued` on the next boot (at-least-once delivery - make handlers idempotent). |
-| Drain | Shutdown stops claiming first, then waits for in-flight runs up to the drain deadline. |
+| Crash recovery | Rows still `running` after five minutes go back to `queued` on the next boot (at-least-once delivery - make handlers idempotent). A late result from the old worker is fenced out by `claimed_by`, so it cannot overwrite the new claim. |
+| Drain | Shutdown stops claiming first, then waits for in-flight runs up to the drain deadline; at the deadline it aborts their signals and gives handlers a short settle window. |
 
 Job handlers can receive anything JSON-serialisable as payload. A payload that
 cannot be serialised makes `$dispatch` throw instead of enqueueing a broken row.
 
 ### Cron
 
-`$cron(expression, fn)` registers a five-field expression. Every worker
-registers the same callbacks, but the store keeps one lease row per expression:
-a due minute is claimed by exactly one worker (`UPDATE ... WHERE next_run <= now
-AND locked_until expired`), so a multi-process deployment still runs the task
-once per tick. A crashed worker's lease expires and the minute is retried.
-`next_run` is recomputed from the expression after every run; the calculation
-is exact across hours, days and steps.
+`$cron(expression, fn, options?)` registers a five-field expression. There is
+ONE registry (the runtime's shared table): registering the same callback again
+replaces it, so a page re-render or a dev rebuild cannot stack duplicate runs.
+Pass `{ name: 'nightly-digest' }` when the identity is clearer than the
+callback's source text.
+
+Every worker reads the same registry, but the store keeps one lease row per
+expression: a due minute is claimed by exactly one worker (`UPDATE ... WHERE
+next_run <= now AND locked_until expired`), so a multi-process deployment still
+runs the task once per tick. The worker also ensures the lease row for a
+registration that happened before it started (a build, a preload), so a fresh
+database cannot leave a cron silently unscheduled. The lease length covers the
+sum of the task's callback timeouts plus a margin, and a completion from a
+worker whose lease was stolen is ignored. A crashed worker's lease expires and
+the minute is retried. `next_run` is recomputed from the finish time; the
+calculation is exact across hours, days and steps.
 
 ### Storage
 
 The queue lives in `.rosetack/jobs.db` (SQLite, WAL) by default, or in memory
-when configured. Both stores implement the same interface and the test suite
-runs the same assertions against each.
+when configured. Both stores implement the same contract; the suite drives the
+state transitions against memory and proves multi-worker claim/durability
+against SQLite.
 
 ```js
 // rosetack.config.js
@@ -148,7 +168,7 @@ export default {
     timeout: 30_000,        // default per-run deadline
     retries: 0,             // default when a job does not say
     backoff: 1_000,
-    drainTimeout: 10_000,
+    drainTimeout: 5_000,
   },
 };
 ```
@@ -159,7 +179,10 @@ Environment overrides (winning over the config file): `ROSETACK_JOBS=0`
 `ROSETACK_JOBS_RETRIES`, `ROSETACK_JOBS_BACKOFF`, `ROSETACK_JOBS_DRAIN_MS`.
 
 If `node:sqlite` is unavailable, the worker falls back to the memory store with
-one warning instead of failing the server boot.
+one warning instead of failing the server boot. A memory store is per process:
+run a single worker (`ROSETACK_WORKERS=1`) in that mode, or check that
+`node:sqlite` exists, because every cluster worker would otherwise run its own
+copy of each cron.
 
 ### Observability
 

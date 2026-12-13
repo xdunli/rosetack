@@ -15,8 +15,9 @@
  *   - shutdown stops claiming first, then waits for in-flight work, bounded by
  *     a deadline.
  *
- * The memory store mirrors the SQLite store exactly; the queue is tested
- * against both.
+ * The memory store mirrors the SQLite store's contract (claim fencing lives in
+ * both); the queue's transitions are tested against memory and its multi-worker
+ * claim/durability against SQLite.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -136,18 +137,19 @@ export interface JobStore {
   readonly kind: 'sqlite' | 'memory';
   enqueue(input: EnqueueInput, now: number, id: string): JobRow;
   claim(worker: string, now: number, names: string[]): JobRow | null;
-  complete(id: string, now: number): void;
+  /** Complete a run only if THIS worker still owns the row (claim fencing). */
+  complete(id: string, worker: string, now: number): boolean;
   /** Put a claimed row back untouched (the definition vanished, not the work). */
-  release(id: string): void;
-  retry(id: string, runAt: number, error: string): void;
-  dead(id: string, error: string, now: number): void;
+  release(id: string, worker: string): void;
+  retry(id: string, worker: string, runAt: number, error: string): boolean;
+  dead(id: string, worker: string, error: string, now: number): boolean;
   recover(now: number, staleMs: number): number;
   stats(now: number): JobStats;
   recent(limit: number): JobRow[];
   registerCron(expression: string, nextRun: number): void;
   cronClaim(expression: string, worker: string, now: number, lockMs: number): CronRow | null;
-  cronDone(expression: string, nextRun: number, now: number, ok: boolean, error?: string): void;
-  cronRelease(expression: string): void;
+  cronDone(expression: string, worker: string, nextRun: number, now: number, ok: boolean, error?: string): boolean;
+  cronRelease(expression: string, worker: string): void;
   crons(): CronRow[];
   close(): void;
 }
@@ -197,22 +199,25 @@ export class MemoryJobStore implements JobStore {
     let best: JobRow | null = null;
     for (const row of this.rows.values()) {
       if (row.status !== 'queued' || row.run_at > now || !known.has(row.name)) continue;
-      if (!best || row.run_at < best.run_at || (row.run_at === best.run_at && row.created_at < best.created_at)) best = row;
+      if (!best || row.run_at < best.run_at
+        || (row.run_at === best.run_at && row.created_at < best.created_at)
+        || (row.run_at === best.run_at && row.created_at === best.created_at && row.id < best.id)) best = row;
     }
     return best ? claimRow(best, _worker, now) : null;
   }
 
-  complete(id: string, now: number): void {
+  complete(id: string, worker: string, now: number): boolean {
     const row = this.rows.get(id);
-    if (!row) return;
+    if (!row || row.status !== 'running' || row.claimed_by !== worker) return false;
     row.status = 'succeeded';
     row.finished_at = now;
     row.last_error = null;
+    return true;
   }
 
-  release(id: string): void {
+  release(id: string, worker: string): void {
     const row = this.rows.get(id);
-    if (!row) return;
+    if (!row || row.status !== 'running' || row.claimed_by !== worker) return;
     row.status = 'queued';
     row.claimed_by = null;
     row.claimed_at = null;
@@ -220,22 +225,24 @@ export class MemoryJobStore implements JobStore {
     if (row.attempts > 0) row.attempts -= 1;
   }
 
-  retry(id: string, runAt: number, error: string): void {
+  retry(id: string, worker: string, runAt: number, error: string): boolean {
     const row = this.rows.get(id);
-    if (!row) return;
+    if (!row || row.status !== 'running' || row.claimed_by !== worker) return false;
     row.status = 'queued';
     row.run_at = runAt;
     row.last_error = error;
     row.claimed_by = null;
     row.claimed_at = null;
+    return true;
   }
 
-  dead(id: string, error: string, now: number): void {
+  dead(id: string, worker: string, error: string, now: number): boolean {
     const row = this.rows.get(id);
-    if (!row) return;
+    if (!row || row.status !== 'running' || row.claimed_by !== worker) return false;
     row.status = 'dead';
     row.finished_at = now;
     row.last_error = error;
+    return true;
   }
 
   recover(now: number, staleMs: number): number {
@@ -288,9 +295,9 @@ export class MemoryJobStore implements JobStore {
     return { ...row };
   }
 
-  cronDone(expression: string, nextRun: number, now: number, ok: boolean, error?: string): void {
+  cronDone(expression: string, worker: string, nextRun: number, now: number, ok: boolean, error?: string): boolean {
     const row = this.cronRows.get(expression);
-    if (!row) return;
+    if (!row || row.locked_by !== worker) return false;
     row.next_run = nextRun;
     row.locked_until = null;
     row.locked_by = null;
@@ -299,11 +306,12 @@ export class MemoryJobStore implements JobStore {
     row.last_error = ok ? null : (error ?? 'error');
     row.runs += 1;
     if (!ok) row.errors += 1;
+    return true;
   }
 
-  cronRelease(expression: string): void {
+  cronRelease(expression: string, worker: string): void {
     const row = this.cronRows.get(expression);
-    if (!row) return;
+    if (!row || row.locked_by !== worker) return;
     row.locked_until = null;
     row.locked_by = null;
   }
@@ -435,22 +443,28 @@ export class SqliteJobStore implements JobStore {
     return row ?? null;
   }
 
-  complete(id: string, now: number): void {
-    this.stmt(`UPDATE _rosetack_jobs SET status = 'succeeded', finished_at = ?, last_error = NULL WHERE id = ?`).run(now, id);
+  complete(id: string, worker: string, now: number): boolean {
+    const changed = this.stmt(`UPDATE _rosetack_jobs SET status = 'succeeded', finished_at = ?, last_error = NULL
+      WHERE id = ? AND status = 'running' AND claimed_by = ?`).run(now, id, worker);
+    return Number(changed.changes) === 1;
   }
 
-  release(id: string): void {
+  release(id: string, worker: string): void {
     this.stmt(`UPDATE _rosetack_jobs SET status = 'queued', claimed_by = NULL, claimed_at = NULL, started_at = NULL,
-      attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END WHERE id = ?`).run(id);
+      attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END
+      WHERE id = ? AND status = 'running' AND claimed_by = ?`).run(id, worker);
   }
 
-  retry(id: string, runAt: number, error: string): void {
-    this.stmt(`UPDATE _rosetack_jobs SET status = 'queued', run_at = ?, last_error = ?, claimed_by = NULL, claimed_at = NULL WHERE id = ?`)
-      .run(runAt, error, id);
+  retry(id: string, worker: string, runAt: number, error: string): boolean {
+    const changed = this.stmt(`UPDATE _rosetack_jobs SET status = 'queued', run_at = ?, last_error = ?, claimed_by = NULL, claimed_at = NULL
+      WHERE id = ? AND status = 'running' AND claimed_by = ?`).run(runAt, error, id, worker);
+    return Number(changed.changes) === 1;
   }
 
-  dead(id: string, error: string, now: number): void {
-    this.stmt(`UPDATE _rosetack_jobs SET status = 'dead', finished_at = ?, last_error = ? WHERE id = ?`).run(now, error, id);
+  dead(id: string, worker: string, error: string, now: number): boolean {
+    const changed = this.stmt(`UPDATE _rosetack_jobs SET status = 'dead', finished_at = ?, last_error = ?
+      WHERE id = ? AND status = 'running' AND claimed_by = ?`).run(now, error, id, worker);
+    return Number(changed.changes) === 1;
   }
 
   recover(now: number, staleMs: number): number {
@@ -491,14 +505,17 @@ export class SqliteJobStore implements JobStore {
     return row;
   }
 
-  cronDone(expression: string, nextRun: number, now: number, ok: boolean, error?: string): void {
-    this.stmt(`UPDATE _rosetack_job_crons SET next_run = ?, locked_until = NULL, locked_by = NULL,
-      last_run = ?, last_status = ?, last_error = ?, runs = runs + 1, errors = errors + ? WHERE expression = ?`)
-      .run(nextRun, now, ok ? 'ok' : 'error', ok ? null : (error ?? 'error'), ok ? 0 : 1, expression);
+  cronDone(expression: string, worker: string, nextRun: number, now: number, ok: boolean, error?: string): boolean {
+    const changed = this.stmt(`UPDATE _rosetack_job_crons SET next_run = ?, locked_until = NULL, locked_by = NULL,
+      last_run = ?, last_status = ?, last_error = ?, runs = runs + 1, errors = errors + ?
+      WHERE expression = ? AND locked_by = ?`)
+      .run(nextRun, now, ok ? 'ok' : 'error', ok ? null : (error ?? 'error'), ok ? 0 : 1, expression, worker);
+    return Number(changed.changes) === 1;
   }
 
-  cronRelease(expression: string): void {
-    this.stmt('UPDATE _rosetack_job_crons SET locked_until = NULL, locked_by = NULL WHERE expression = ?').run(expression);
+  cronRelease(expression: string, worker: string): void {
+    this.stmt('UPDATE _rosetack_job_crons SET locked_until = NULL, locked_by = NULL WHERE expression = ? AND locked_by = ?')
+      .run(expression, worker);
   }
 
   crons(): CronRow[] {
@@ -578,10 +595,18 @@ interface NormalizedJob {
 interface CronFn {
   fn: () => unknown;
   timeout?: number;
+  /** Stable identity: a re-render replaces this entry instead of appending. */
+  key?: string;
+}
+
+/** The identity a `$cron`/`registerCron` registration replaces on re-register. */
+function cronKeyOf(fn: () => unknown, name?: string): string {
+  return name ? 'name:' + name : 'fn:' + Function.prototype.toString.call(fn);
 }
 
 const HARD_MAX_BACKOFF = 5 * 60_000;
 const STALE_CLAIM_MS = 5 * 60_000;
+const ABORT_SETTLE_MS = 250;
 
 let idCounter = 0;
 
@@ -591,6 +616,7 @@ export class JobQueue {
   private readonly defs = new Map<string, NormalizedJob>();
   private readonly cronFns = new Map<string, CronFn[]>();
   private readonly active = new Map<string, Promise<void>>();
+  private readonly activeControllers = new Map<string, AbortController>();
   private readonly cronActive = new Map<string, Promise<void>>();
   private readonly concurrency: number;
   private readonly pollMs: number;
@@ -628,7 +654,7 @@ export class JobQueue {
     (globalThis as unknown as { __rosetackJobQueue?: unknown }).__rosetackJobQueue = {
       register: (name: string, def: JobDefinition) => this.register(name, def),
       dispatch: (name: string, payload?: unknown) => this.dispatch(name, payload),
-      cron: (expression: string, fn: () => unknown, options?: { timeout?: number }) => this.registerCron(expression, fn, options),
+      cron: (expression: string, fn: () => unknown, options?: { timeout?: number; name?: string }) => this.registerCron(expression, fn, options),
       snapshot: () => this.snapshot(),
     };
     return this;
@@ -645,11 +671,14 @@ export class JobQueue {
     return true;
   }
 
-  registerCron(expression: string, fn: () => unknown, options?: { timeout?: number }): boolean {
+  registerCron(expression: string, fn: () => unknown, options?: { timeout?: number; name?: string }): boolean {
     const expr = String(expression ?? '').trim();
     if (!cronIsValid(expr) || typeof fn !== 'function') return false;
+    const key = cronKeyOf(fn, options?.name);
     const list = this.cronFns.get(expr) ?? [];
-    list.push({ fn, timeout: options?.timeout });
+    const at = list.findIndex((entry) => (entry.key ?? cronKeyOf(entry.fn)) === key);
+    const registration: CronFn = { fn, timeout: options?.timeout, key };
+    if (at >= 0) list[at] = registration; else list.push(registration);
     this.cronFns.set(expr, list);
     try { this.store.registerCron(expr, nextCronTime(expr, this.now())); } catch (err) { this.warn(err); }
     return true;
@@ -691,7 +720,8 @@ export class JobQueue {
 
   /**
    * Stop claiming, wait for in-flight jobs and cron runs up to `timeoutMs`,
-   * then release the store. Returns whether everything settled.
+   * then abort whatever remains and release the store. Returns whether
+   * everything settled before the deadline.
    */
   async stop(timeoutMs = this.drainTimeout): Promise<{ drained: boolean; pending: number; durationMs: number }> {
     const started = this.now();
@@ -709,15 +739,28 @@ export class JobQueue {
         const outcome = await Promise.race([Promise.allSettled(pending).then(() => 'done' as const), deadline]);
         if (timer) clearTimeout(timer);
         drained = outcome === 'done';
+        if (!drained) {
+          // The deadline reached: tell every run to stop, then give the
+          // handlers one short turn to observe the signal and settle.
+          for (const controller of this.activeControllers.values()) {
+            try { controller.abort(); } catch { /* already aborted */ }
+          }
+          let settleTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            Promise.allSettled([...this.active.values(), ...this.cronActive.values()]),
+            new Promise<void>((resolve) => { settleTimer = setTimeout(resolve, ABORT_SETTLE_MS); }),
+          ]);
+          if (settleTimer) clearTimeout(settleTimer);
+        }
       }
     }
     const remaining = this.active.size + this.cronActive.size;
-    if (drained || timeoutMs <= 0) this.closeStore();
     this.changed();
     return { drained, pending: remaining, durationMs: this.now() - started };
   }
 
-  private closeStore(): void {
+  /** Close the backing store explicitly (shutdown hooks call stop(), not this). */
+  close(): void {
     if (this.closed) return;
     this.closed = true;
     try { this.store.close(); } catch { /* best effort */ }
@@ -776,7 +819,14 @@ export class JobQueue {
   }
 
   private cronList(expression: string): CronFn[] {
-    return [...(this.cronFns.get(expression) ?? []), ...(this.globalCrons()?.get(expression) ?? [])];
+    // One list, deduped by stable key: the runtime registry and an explicit
+    // registerCron for the same callback are the SAME task, never two runs.
+    const merged = new Map<string, CronFn>();
+    for (const entry of [...(this.cronFns.get(expression) ?? []), ...(this.globalCrons()?.get(expression) ?? [])]) {
+      const key = entry.key ?? cronKeyOf(entry.fn);
+      if (!merged.has(key)) merged.set(key, entry);
+    }
+    return [...merged.values()];
   }
 
   private cronExpressions(): string[] {
@@ -818,11 +868,18 @@ export class JobQueue {
 
   private fireCrons(): void {
     const now = this.now();
-    const lockMs = Math.max(60_000, this.defaultTimeout + 30_000);
     for (const expression of this.cronExpressions()) {
       if (this.cronActive.has(expression)) continue;
       const fns = this.cronList(expression);
       if (!fns.length) continue;
+      // A registration can predate the worker (a build/render, an API module
+      // loaded before the queue): the lease row is ensured HERE, not only in
+      // registerCron, so a fresh database still gets its cron.
+      try { this.store.registerCron(expression, nextCronTime(expression, now)); } catch (err) { this.warn(err); }
+      // The lease covers every callback in this task, not just the default
+      // timeout; a slow cron cannot be stolen by a second worker mid-run.
+      const total = fns.reduce((sum, entry) => sum + Math.max(0, entry.timeout ?? this.defaultTimeout), 0);
+      const lockMs = Math.max(60_000, total + 30_000);
       let row: CronRow | null = null;
       try { row = this.store.cronClaim(expression, this.workerId, now, lockMs); } catch (err) { this.warn(err); }
       if (!row) continue;
@@ -851,7 +908,8 @@ export class JobQueue {
       // Next from the FINISH time: an overrunning run skips the minutes it
       // missed instead of immediately catching up on itself.
       const finished = this.now();
-      this.store.cronDone(expression, nextCronTime(expression, finished), finished, !error, error);
+      const owned = this.store.cronDone(expression, this.workerId, nextCronTime(expression, finished), finished, !error, error);
+      if (!owned) this.log(`cron ${expression}: lease was lost before completion; a newer worker owns the minute`);
     } catch (err) { this.warn(err); }
   }
 
@@ -860,7 +918,7 @@ export class JobQueue {
     if (!def) {
       // Another worker may still have the definition loaded: put the row back
       // untouched - a claim that never ran must not count as an attempt.
-      try { this.store.release(row.id); } catch (err) { this.warn(err); }
+      try { this.store.release(row.id, this.workerId); } catch (err) { this.warn(err); }
       return;
     }
     let payload: unknown = undefined;
@@ -868,21 +926,24 @@ export class JobQueue {
       try { payload = JSON.parse(row.payload); } catch { payload = row.payload; }
     }
     const controller = new AbortController();
+    this.activeControllers.set(row.id, controller);
     const timeout = row.timeout_ms ?? def.timeout;
     const ctx: JobContext = { id: row.id, name: row.name, attempt: row.attempts, maxAttempts: row.max_attempts, signal: controller.signal };
     try {
       await withTimeout(Promise.resolve().then(() => def.run(payload, ctx)), timeout, controller);
-      this.store.complete(row.id, this.now());
+      this.store.complete(row.id, this.workerId, this.now());
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.report(err, row);
       try {
         if (row.attempts < row.max_attempts) {
-          this.store.retry(row.id, this.now() + backoffFor(def, row.attempts), message);
+          this.store.retry(row.id, this.workerId, this.now() + backoffFor(def, row.attempts), message);
         } else {
-          this.store.dead(row.id, message, this.now());
+          this.store.dead(row.id, this.workerId, message, this.now());
         }
       } catch (storeErr) { this.warn(storeErr); }
+    } finally {
+      this.activeControllers.delete(row.id);
     }
   }
 
@@ -986,7 +1047,7 @@ function envInt(env: NodeJS.ProcessEnv, name: string): number | undefined {
 
 /** Config file < environment; `ROSETACK_JOBS=0` disables the worker entirely. */
 export function resolveJobsConfig(config: JobsConfig | undefined, root: string, env: NodeJS.ProcessEnv = process.env): ResolvedJobsConfig {
-  const file = config?.file ?? env.ROSETACK_JOBS_DB;
+  const file = env.ROSETACK_JOBS_DB ?? config?.file;
   return {
     enabled: env.ROSETACK_JOBS === '0' ? false : config?.enabled !== false,
     driver: (env.ROSETACK_JOBS_DRIVER as 'sqlite' | 'memory' | undefined) ?? config?.driver ?? 'sqlite',
@@ -996,7 +1057,7 @@ export function resolveJobsConfig(config: JobsConfig | undefined, root: string, 
     timeout: envInt(env, 'ROSETACK_JOBS_TIMEOUT') ?? config?.timeout ?? 30_000,
     retries: envInt(env, 'ROSETACK_JOBS_RETRIES') ?? config?.retries ?? 0,
     backoff: envInt(env, 'ROSETACK_JOBS_BACKOFF') ?? config?.backoff ?? 1_000,
-    drainTimeout: envInt(env, 'ROSETACK_JOBS_DRAIN_MS') ?? config?.drainTimeout ?? 10_000,
+    drainTimeout: envInt(env, 'ROSETACK_JOBS_DRAIN_MS') ?? config?.drainTimeout ?? 5_000,
   };
 }
 
@@ -1022,7 +1083,7 @@ export function openJobQueue(options: {
     try {
       store = SqliteJobStore.open(cfg.file);
     } catch (err) {
-      log(`SQLite unavailable (${err instanceof Error ? err.message : String(err)}) - using the memory store; jobs do not survive a restart`);
+      log(`SQLite unavailable (${err instanceof Error ? err.message : String(err)}) - using a per-process memory store; run a single worker, because cron tasks would otherwise run once per process`);
       store = new MemoryJobStore();
     }
   }

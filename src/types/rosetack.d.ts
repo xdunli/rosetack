@@ -244,7 +244,7 @@ declare function $job(name: string, options: JobOptions): boolean;
 declare function $dispatch(name: string, payload?: unknown): string;
 
 /** Register a five-field cron task; one worker in a cluster claims each due minute. */
-declare function $cron(expression: string, fn: () => unknown, options?: { timeout?: number }): boolean;
+declare function $cron(expression: string, fn: () => unknown, options?: { timeout?: number; name?: string }): boolean;
 
 /** Run once after the client has adopted the server's DOM. */
 declare function onMount(fn: () => void): void;
