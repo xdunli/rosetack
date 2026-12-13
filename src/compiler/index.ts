@@ -9095,12 +9095,23 @@ export async function renderPageCached(pathname: string, cookieHeader: string, s
       try {
         setRequestQuery(__q);
         return renderPage(pathname).then((fresh: any) => {
-          if (fresh.status === 200 && !fresh.redirect) {
-            __dynCache.set(key, { page: fresh, expires: Date.now() + cfg.seconds * 1000 });
-          } else {
-            __dynCache.delete(key);
+          // stale-if-error: a failing refresh keeps the last good page serving
+          // for a short retry window instead of deleting it, which would make
+          // the next request block on a render that is already failing.
+          const e = __dynCache.get(key);
+          if (e) {
+            if (fresh.status === 200 && !fresh.redirect) {
+              e.page = fresh;
+              e.expires = Date.now() + cfg.seconds * 1000;
+            } else {
+              e.expires = Date.now() + 1000;
+            }
+            e.refreshing = false;
           }
-        }).catch(() => { __dynCache.delete(key); })
+        }).catch(() => {
+          const e = __dynCache.get(key);
+          if (e) { e.expires = Date.now() + 1000; e.refreshing = false; }
+        })
           .finally(() => { setRequestQuery(__prevQ); });
       } catch (err) {
         setRequestQuery(__prevQ);
