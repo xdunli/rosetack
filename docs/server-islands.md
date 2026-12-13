@@ -95,6 +95,11 @@ A client island on a page that navigates client-side paints the island's body
 once (the client entry renders the same body for its own close list); there is
 no `$data` re-run on the client.
 
+A server island can contain another server island. The outer body queues the
+inner one while it renders, so its `<template>` is streamed after the outer
+one's; the client adopts the outer content first and then the inner wrapper it
+brought with it. The same wrapper/placeholder pair is used at every level.
+
 ## Zero-JS
 
 A **pure** server island - a page with no event wiring, no `onMount`, no other
@@ -113,9 +118,9 @@ re-enters the client island machinery.
 ## Testing
 
 `tests/test-server-islands.ts` covers chunk order, adoption node identity, island
-order, error fallback containment, pure-server zero script output, the non-web
-buffered degradation, mixing with a normal island, buffered renders, and the
-props rules.
+order, nested islands, error fallback containment, pure-server zero script output,
+the non-web buffered degradation, mixing with a normal island, buffered renders,
+and the props rules.
 
 ```bash
 npx tsx tests/test-server-islands.ts   # or: npm run test:server-islands

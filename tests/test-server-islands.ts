@@ -341,6 +341,29 @@ async function main(): Promise<void> {
   assert(componentPage.html.includes('Component island'), 'a component named Island still renders through the component machinery');
   assert(!componentPage.html.includes('data-rv-island-hydrate="server"'), 'a component named Island is not rewritten into a server island');
 
+  // === 14. A nested server island is queued by its parent's body =============
+  const nestedRoot = join(scratch, 'nested');
+  write(nestedRoot, 'src/pages/index.rose', `<script>
+  let n = $state(0);
+  function bump() { $setState('n', n() + 1); }
+</script>
+<button on:click={bump}>c</button>
+{#island name="outer" hydrate="server"}
+  <section>OUTER_BODY</section>
+  {#island name="inner" hydrate="server" fallback="inner-loading"}<p>INNER_BODY</p>{/island}
+{/island}
+`);
+  const nestedOut = join(scratch, 'nested-dist');
+  await buildProject(nestedRoot, nestedOut);
+  const nestedServer: any = await import(pathToFileURL(esmCopy(join(nestedOut, 'server.js'))).href);
+  const nested = await collect(nestedServer, '/');
+  assert(nested.status === 200, `a nested server island renders at 200 (got ${nested.status})`);
+  assert(nested.html.includes('OUTER_BODY'), 'the outer island body renders');
+  assert(nested.html.includes('INNER_BODY'), 'the inner island queued by the outer body also renders');
+  assert((nested.html.match(/data-rv-island-hydrate="server"/g) ?? []).length === 2, 'both island placeholders reach the stream');
+  const nestedSlots = [...nested.html.matchAll(/data-rv-island-content="(\d+)"/g)].map((m) => Number(m[1]));
+  assert(nestedSlots.length === 2 && nestedSlots[0] < nestedSlots[1], 'the inner template streams after its outer template');
+
   cleanupTmp(scratch);
   dom.window.close();
   console.log(`\nAll server-island checks passed - ${checks} assertions`);

@@ -978,17 +978,23 @@ export async function resolveServerIslandsInline(html: string): Promise<string> 
  */
 export async function flushServerIslands(write: (chunk: string) => void): Promise<string> {
   const st = serverIslandState();
-  if (st.mode !== 'stream' || st.tasks.length === 0) return '';
-  const tasks = st.tasks.splice(0, st.tasks.length);
+  if (st.mode !== 'stream') return '';
   let all = '';
-  for (const task of tasks) {
-    const { html, propsJson, error } = task.run();
-    const tpl = `<template data-rv-island-content="${esc(task.slot)}"` +
-      (propsJson ? ` data-rv-island-props="${esc(propsJson)}"` : '') +
-      (error ? ' data-rv-island-error="1"' : '') +
-      `>${html}</template>`;
-    all += tpl;
-    write(tpl);
+  // Drain until quiet: a server island's body can itself queue a nested
+  // server island. Its placeholder is already inside the outer <template>,
+  // so the inner template is written after the outer one and adopted when
+  // the outer content is installed.
+  while (st.tasks.length > 0) {
+    const tasks = st.tasks.splice(0, st.tasks.length);
+    for (const task of tasks) {
+      const { html, propsJson, error } = task.run();
+      const tpl = `<template data-rv-island-content="${esc(task.slot)}"` +
+        (propsJson ? ` data-rv-island-props="${esc(propsJson)}"` : '') +
+        (error ? ' data-rv-island-error="1"' : '') +
+        `>${html}</template>`;
+      all += tpl;
+      write(tpl);
+    }
   }
   return all;
 }
@@ -1042,39 +1048,49 @@ function adoptServerIsland(isl: Element, closes: Array<unknown>, scope: unknown)
   const slot = isl.getAttribute('data-rv-island-slot') ?? '';
   isl.removeAttribute('data-rv-island-body');
   activeIslands.add(isl);
-  const finish = () => {
+  const install = (tpl: HTMLTemplateElement) => {
+    // Move the server's nodes into the wrapper - identity preserved, no
+    // re-parse - and wire this wrapper's own close list. Nested wrappers stay
+    // inert until their template is adopted by the same path.
+    isl.replaceChildren(tpl.content);
+    tpl.remove();
     isl.setAttribute('data-rv-island-ready', '1');
     const body = islandBodies.get(key);
     wire(isl, body ? body.last.closes : closes, scope);
+    isl.querySelectorAll('[data-rv-island-hydrate="server"]').forEach((inner) => {
+      if (inner.getAttribute('data-rv-island-ready') !== '1') adoptServerIsland(inner, closes, scope);
+    });
   };
   if (isl.getAttribute('data-rv-island-ready') === '1') {
     // Buffered render (a non-web target, a zero-JS page, prerender): the wrapper
     // already holds the server DOM - adopt it as it stands.
-    finish();
+    isl.setAttribute('data-rv-island-ready', '1');
+    const body = islandBodies.get(key);
+    wire(isl, body ? body.last.closes : closes, scope);
+    isl.querySelectorAll('[data-rv-island-hydrate="server"]').forEach((inner) => {
+      if (inner.getAttribute('data-rv-island-ready') !== '1') adoptServerIsland(inner, closes, scope);
+    });
     return;
   }
   const findTemplate = (): HTMLTemplateElement | null =>
     slot === '' ? null : document.querySelector(`template[data-rv-island-content="${cssEscape(slot)}"]`) as HTMLTemplateElement | null;
   const tpl = findTemplate();
   if (tpl) {
-    // Streamed render, content arrived before the bootstrap ran: adopt its
-    // DocumentFragment - the nodes are the server's, moved not re-parsed.
-    isl.replaceChildren(tpl.content);
-    tpl.remove();
-    finish();
+    // Streamed render, content arrived before the bootstrap ran.
+    install(tpl);
     return;
   }
   if (typeof MutationObserver === 'undefined') {
-    finish();
+    isl.setAttribute('data-rv-island-ready', '1');
+    const body = islandBodies.get(key);
+    wire(isl, body ? body.last.closes : closes, scope);
     return;
   }
   const mo = new MutationObserver(() => {
     const hit = findTemplate();
     if (!hit) return;
     mo.disconnect();
-    isl.replaceChildren(hit.content);
-    hit.remove();
-    finish();
+    install(hit);
   });
   mo.observe(document.documentElement ?? document.body, { childList: true, subtree: true });
 }
