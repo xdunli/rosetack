@@ -646,7 +646,7 @@ Numbers, dates, and relative time format through the same locale:
 <p>{$rel(created())}</p>
 ```
 
-`$num` and `$date` take the `Intl.NumberFormat` / `Intl.DateTimeFormat` options. `$date` defaults to UTC so the server render and the client resume print the same string; pass `timeZone` to format a specific zone. `$rel` defaults to the current instant and accepts a second reference argument, which keeps tests and SSR deterministic. Native exports freeze a constant `$date`/`$rel` into the same readable string instead of a raw epoch, using en-US (the export has no visitor locale); dynamic values still resolve through the target's own helper.
+`$num` and `$date` take the `Intl.NumberFormat` / `Intl.DateTimeFormat` options. `$plural(count, { one, other, few, ... })` selects the CLDR plural form for the active locale (a language with `few`/`many` like Polish is honoured), and `$list(items)` joins a list with the locale's conjunction ("a and b", "甲和乙"). `$date` defaults to UTC so the server render and the client resume print the same string; pass `timeZone` to format a specific zone. `$rel` defaults to the current instant and accepts a second reference argument, which keeps tests and SSR deterministic. Native exports freeze a constant `$date`/`$rel` into the same readable string instead of a raw epoch, using en-US (the export has no visitor locale); dynamic values still resolve through the target's own helper.
 
 <div align="center">
 
