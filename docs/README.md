@@ -40,6 +40,7 @@ One page per feature. Start with the [README](../README.md) for the overview.
 | [cache-invalidation.md](cache-invalidation.md) | tags, paths and revalidation |
 | [request-coalescing.md](request-coalescing.md) | one render for concurrent identical requests |
 | [jobs.md](jobs.md) | the scheduler and the durable job queue (`$job`/`$dispatch`/`$cron`) |
+| [http-client.md](http-client.md) | the server HTTP client (timeout, retries, concurrency) |
 
 ## Security and sessions
 
