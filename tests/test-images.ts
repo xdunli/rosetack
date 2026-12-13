@@ -266,6 +266,17 @@ fs.writeFileSync(path.join(project, "rosetack.config.js"),
   });
   assert(m.length === 2 && m.every((v) => v.ext === ".webp"), "an available encoder emits WebP variants");
   assert(m.every((v) => fs.readFileSync(path.join(out, v.url.slice(1))).toString().startsWith("WEBP:")), "encoded bytes are written");
+  // The variant name keeps the source's directory and stem: hero.png encoded
+  // to WebP is hero.w320.<hash>.webp, never herohero.png.w320... (basename with
+  // the TARGET extension) moved to the public root.
+  assert(m.every((v) => /^\/photo\.w\d+\.[0-9a-z]{12}\.webp$/.test(v.url)), "a cross-format variant keeps its stem and directory");
+  const nestedRoot = path.join(tmp, "encoded-nested");
+  fs.mkdirSync(path.join(nestedRoot, "public", "icons"), { recursive: true });
+  fs.writeFileSync(path.join(nestedRoot, "public", "icons", "star.png"), encodePng(gradient(100, 50)));
+  const nm = await processPublicImages(nestedRoot, path.join(tmp, "encoded-nested-out", "public"),
+    { widths: [64], formats: ["webp"] }, { webp: () => Buffer.from("WEBP") });
+  assert(nm.length === 1 && /^\/icons\/star\.w64\.[0-9a-z]{12}\.webp$/.test(nm[0].url),
+    "a nested cross-format variant stays in its directory");
 }
 
 // ------------------------------------------------------------ build: content-hash cache keys + staging check

@@ -78,22 +78,36 @@ function shaHex(bytes: Buffer): string {
 
 const BITMAP_EXT = new Set([".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif"]);
 
-/** `dir/name.png` + 640 + `.png` + hash -> `dir/name.w640.<hash>.png` (public-relative). */
+/** `dir/name.png` + 640 + `.webp` + hash -> `dir/name.w640.<hash>.webp` (public-relative). */
 function variantFile(url: string, width: number, ext: string, hash: string): string {
-  const base = path.basename(url, ext);
-  const dirUrl = url.slice(0, url.length - (base + ext).length);
+  // Strip the SOURCE extension: the target format differs when an encoder runs
+  // (hero.png -> hero.w640.<hash>.webp), and basename(url, ".webp") would keep
+  // "hero.png", lose the directory and emit "herohero.png.w640...".
+  const srcExt = path.extname(url);
+  const base = path.basename(url, srcExt);
+  const dirUrl = url.slice(0, url.length - (base + srcExt).length);
   return `${dirUrl.replace(/^\//, "")}${base}.w${width}.${hash}${ext}`;
 }
 
 /**
  * Resolve a public-relative URL to a file inside `publicDir`, or null when the
  * normalized path escapes it (`/../../secret.png`, an absolute drive path).
+ * A symlink under public/ can still point outside it, so when both paths
+ * exist their real paths are checked too.
  */
-function resolveInside(publicDir: string, rel: string): string | null {
+export function resolveInside(publicDir: string, rel: string): string | null {
   const root = path.resolve(publicDir);
   const full = path.resolve(root, rel);
+  if (!isInside(root, full)) return null;
+  try {
+    if (!isInside(fs.realpathSync(root), fs.realpathSync(full))) return null;
+  } catch { /* not on disk (yet): the lexical check stands */ }
+  return full;
+}
+
+function isInside(root: string, full: string): boolean {
   const prefix = root.endsWith(path.sep) ? root : root + path.sep;
-  return full === root || full.startsWith(prefix) ? full : null;
+  return full === root || full.startsWith(prefix);
 }
 
 // ------------------------------------------------------------------ bitmap codec
