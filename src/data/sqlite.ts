@@ -45,9 +45,36 @@ export class SqliteDriver implements DataDriver {
   private readonly db: SqliteDatabase;
   private readonly queue = new SerialQueue();
   private closed = false;
+  // Prepared statements are reused by SQL text: a bulk insert or a page that
+  // runs the same query per row otherwise pays prepare() every time. Bounded
+  // (LRU by re-insert) so a long-lived server cannot grow it forever, and
+  // cleared on DDL because an ALTER/DROP can invalidate a cached plan.
+  private readonly statements = new Map<string, SqliteStatement>();
+  private static readonly MAX_STATEMENTS = 256;
 
   private constructor(db: SqliteDatabase) {
     this.db = db;
+  }
+
+  private prepared(sql: string): SqliteStatement {
+    const hit = this.statements.get(sql);
+    if (hit) {
+      this.statements.delete(sql);
+      this.statements.set(sql, hit);
+      return hit;
+    }
+    const stmt = this.db.prepare(sql);
+    this.statements.set(sql, stmt);
+    if (this.statements.size > SqliteDriver.MAX_STATEMENTS) {
+      const oldest = this.statements.keys().next().value;
+      if (oldest !== undefined) this.statements.delete(oldest);
+    }
+    return stmt;
+  }
+
+  /** A schema change invalidates every cached plan. */
+  private invalidateIfDdl(sql: string): void {
+    if (/^\s*(?:CREATE|ALTER|DROP|VACUUM|ATTACH|DETACH|PRAGMA)\b/i.test(sql) && this.statements.size) this.statements.clear();
   }
 
   /** Open (or create) a database file; ':memory:' is a private in-memory one. */
@@ -104,6 +131,7 @@ export class SqliteDriver implements DataDriver {
     await this.queue.run(() => {
       if (this.closed) return;
       this.closed = true;
+      this.statements.clear();
       this.db.close();
     });
   }
@@ -125,6 +153,7 @@ export class SqliteDriver implements DataDriver {
   }
 
   private rawExecute(sql: string, params: unknown[]): ExecuteResult {
+    this.invalidateIfDdl(sql);
     // A parameterless multi-statement string is a migration body or setup
     // script. Count real statements with the same SQL-aware splitter the
     // migration runner uses: a semicolon inside a string literal, a comment or
@@ -138,14 +167,14 @@ export class SqliteDriver implements DataDriver {
         let changes = 0;
         let lastInsertRowid: number | bigint | null = null;
         for (const statement of statements) {
-          const info = this.db.prepare(statement).run();
+          const info = this.prepared(statement).run();
           changes += Number(info.changes ?? 0);
           if (info.lastInsertRowid !== undefined && info.lastInsertRowid !== null) lastInsertRowid = info.lastInsertRowid;
         }
         return { changes, lastInsertRowid };
       }
     }
-    const info = this.db.prepare(sql).run(...params);
+    const info = this.prepared(sql).run(...params);
     return {
       changes: Number(info.changes ?? 0),
       lastInsertRowid: info.lastInsertRowid === undefined ? null : info.lastInsertRowid,
@@ -153,6 +182,6 @@ export class SqliteDriver implements DataDriver {
   }
 
   private rawQuery(sql: string, params: unknown[]): unknown[] {
-    return this.db.prepare(sql).all(...params);
+    return this.prepared(sql).all(...params);
   }
 }

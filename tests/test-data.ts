@@ -762,6 +762,26 @@ if (await sqliteAvailable()) {
   await driver.close();
 }
 
+// --- prepared-statement cache: DDL invalidates it -------------------------
+{
+  const dir = mkdtempSync(join(tmpdir(), 'rosetack-stmt-'));
+  tmpDirs.push(dir);
+  const driver = await SqliteDriver.open(join(dir, 'stmt.db'));
+  try {
+    await driver.execute('CREATE TABLE sc (id INTEGER PRIMARY KEY, name TEXT)');
+    await driver.execute('INSERT INTO sc (name) VALUES (?)', ['a']);
+    const before = await driver.query<Record<string, unknown>>('SELECT * FROM sc');
+    assert(before.length === 1 && !('extra' in before[0]), 'the first SELECT runs and caches its plan');
+    // A schema change must invalidate the cached plan: SELECT * would otherwise
+    // keep returning the old column set.
+    await driver.execute('ALTER TABLE sc ADD COLUMN extra TEXT');
+    const after = await driver.query<Record<string, unknown>>('SELECT * FROM sc');
+    assert('extra' in after[0], 'a cached plan is dropped after DDL');
+  } finally {
+    await driver.close();
+  }
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }

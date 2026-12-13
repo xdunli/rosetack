@@ -78,6 +78,13 @@ root a relative file resolves against) into the server bundle, so a built app
 does not need the config file at runtime. `ROSETACK_DB` always wins at runtime
 and is taken as the operator wrote it (relative to the process's directory).
 
+## Prepared statements
+
+The SQLite driver caches prepared statements by SQL text (bounded, LRU), so a
+bulk insert or a per-row query prepares once. A schema-changing statement
+(`CREATE`/`ALTER`/`DROP`/`PRAGMA`/...) clears the cache, because a cached plan
+can go stale after DDL.
+
 ## Drivers
 
 | Driver | Use | Notes |
