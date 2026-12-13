@@ -3282,6 +3282,39 @@ export function $num(value: number, options?: Intl.NumberFormatOptions): string 
 }
 
 /**
+ * Locale-aware plural selection. `forms` is keyed by CLDR plural category; a
+ * language with more than one/none (Polish `few`/`many`, Arabic `two`) is
+ * honoured, and `other` is the fallback every language has.
+ *
+ *   $plural(n, { one: '1 file', other: n + ' files' })
+ */
+export function $plural(
+  count: number,
+  forms: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string },
+  options: { locale?: string; type?: 'cardinal' | 'ordinal' } = {},
+): string {
+  try {
+    const rule = new Intl.PluralRules(options.locale ?? currentLocale(), { type: options.type ?? 'cardinal' }).select(count);
+    return forms[rule] ?? forms.other;
+  } catch {
+    return forms.other;
+  }
+}
+
+/**
+ * Locale-aware list joining: `$list(['a', 'b', 'c'])` -> "a, b and c" (en),
+ * "a、b和c" (zh). Options are Intl.ListFormat's.
+ */
+export function $list(items: readonly string[], options: Intl.ListFormatOptions & { locale?: string } = {}): string {
+  const { locale, ...intl } = options;
+  try {
+    return new Intl.ListFormat(locale ?? currentLocale(), intl).format(items as string[]);
+  } catch {
+    return items.join(', ');
+  }
+}
+
+/**
  * Locale-aware date formatting. The default time zone is UTC so the server
  * render and the client resume print the same string; pass `{ timeZone }` to
  * format in a specific zone (or the visitor's, from an onMount).

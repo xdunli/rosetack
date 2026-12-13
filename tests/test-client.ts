@@ -761,6 +761,17 @@ assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifec
   console.log('ok - $navigate delegates to the router or falls back to a page load');
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  assert(rt.$plural(1, { one: '1 file', other: 'files' }, { locale: 'en' }) === '1 file', '$plural picks the one form');
+  assert(rt.$plural(2, { one: '1 file', other: 'files' }, { locale: 'en' }) === 'files', '$plural picks other for many');
+  // Polish has few/many: the category comes from Intl, not a count > 1 check.
+  assert(rt.$plural(3, { one: 'plik', few: 'pliki', many: 'plików', other: 'pliku' }, { locale: 'pl' }) === 'pliki', '$plural honours a language with few/many');
+  assert(rt.$list(['a', 'b'], { locale: 'en' }) === 'a and b', '$list joins with the locale conjunction');
+  assert(rt.$list(['甲', '乙'], { locale: 'zh' }) === '甲和乙', '$list uses the locale separator');
+  console.log('ok - $plural and $list are locale-aware');
+}
+
 const rt = await import('../src/runtime/index.js');
 const order: string[] = [];
 rt.onMount(() => order.push('a'));

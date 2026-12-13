@@ -105,6 +105,11 @@ declare function $t(key: string, vars?: Record<string, string | number>): string
 declare function $num(value: number, options?: Intl.NumberFormatOptions): string;
 
 /** Locale-aware date formatting (`Intl.DateTimeFormat`); the default time zone is UTC so SSR and the client agree. */
+/** Locale-aware plural by CLDR category ({ one, other, few, ... }). */
+declare function $plural(count: number, forms: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }, options?: { locale?: string; type?: 'cardinal' | 'ordinal' }): string;
+/** Locale-aware list join (Intl.ListFormat). */
+declare function $list(items: readonly string[], options?: Intl.ListFormatOptions & { locale?: string }): string;
+
 declare function $date(value: Date | number | string, options?: Intl.DateTimeFormatOptions): string;
 
 /** Locale-aware relative time ("3 days ago"); `now` pins the reference instant. */
