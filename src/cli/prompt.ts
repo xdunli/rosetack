@@ -187,6 +187,34 @@ Rules the compiler enforces (breaking one fails the build):
 - export const params = { id: ['1'] }  prerender these param values at build time
 - export const prerender = true     (api routes) bake the GET body for static deploys
 
+## Server-only helpers (API routes, middleware, server actions)
+
+These run on the server only - use them in src/pages/api/*.rose,
+_middleware.rose or an action, never in template markup:
+
+- $cookies(request) parses the request's cookies. $setCookie(name, value,
+  opts) adds one to THIS response and $clearCookie(name, opts) expires it
+  (pass the same path). A cookie set before redirect() or notFound() rides
+  that response.
+- $seal.seal(text, { secret, aad }) / $seal.unseal(token, ...) is
+  authenticated encryption (AES-256-GCM): the client cannot read or forge it.
+  $sealCookie(name, value, opts) / $unsealCookie(name, request, opts) wrap a
+  JSON value in a sealed cookie.
+- $kv(compute, ttlSeconds) memoizes one server computation for a TTL: inside
+  it every request shares the value; past it the stale value answers while ONE
+  background refresh runs.
+- $job(name, { run, retries, timeout }) registers durable work;
+  $dispatch(name, payload) enqueues it and returns an id; $cron('0 3 * * *',
+  fn) registers a scheduled task. The worker runs under rosetack serve.
+- $store(name, initial) is shared server state (a Map-like box); $shared(
+  initial) is one reactive store across a page's islands.
+- $sse((send) => { ... }) returns a text/event-stream Response.
+
+## Formatting and i18n helpers
+
+- $t('key', { name }) translates reactively; $num(1234.5, opts) and
+  $date(value, opts) format through Intl; $rel(value) is a relative time.
+
 ## i18n
 
 src/locales/<lang>.json is a dictionary; a [lang] route segment selects one;
