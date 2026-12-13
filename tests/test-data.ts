@@ -30,6 +30,7 @@ import {
   closeData,
   dataDriver,
   defineTable,
+  defineRelations,
   generateMigration,
   integer,
   json,
@@ -651,6 +652,51 @@ if (await sqliteAvailable()) {
     assert((await dataDriver()) === fresh, 'runtime: resetData + setDataDriver restores a fresh driver');
     resetData();
   }
+}
+
+// --- relation include: batch loading, no N+1 -------------------------------
+{
+  const authors = defineTable('rel_authors', {
+    id: integer().primaryKey(),
+    name: text().notNull(),
+  });
+  const posts = defineTable('rel_posts', {
+    id: integer().primaryKey(),
+    title: text().notNull(),
+    author_id: integer().references('rel_authors', 'id'),
+  });
+  defineRelations('rel_posts', {
+    author: { kind: 'belongsTo', to: 'rel_authors', local: 'author_id', foreign: 'id' },
+  });
+  defineRelations('rel_authors', {
+    posts: { kind: 'hasMany', to: 'rel_posts', local: 'id', foreign: 'author_id' },
+  });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(authors));
+  await driver.execute(tableSql(posts));
+  const ada = await db.rel_authors.insert({ name: 'Ada' });
+  const grace = await db.rel_authors.insert({ name: 'Grace' });
+  await db.rel_posts.insert([
+    { title: 'p1', author_id: ada.id },
+    { title: 'p2', author_id: ada.id },
+    { title: 'p3', author_id: grace.id },
+  ]);
+  const withAuthor = await db.rel_posts.find({ include: { author: true } });
+  assert(withAuthor.length === 3 && withAuthor.every((p: any) => p.author?.id === p.author_id),
+    'include:belongsTo attaches the related row to every child');
+  const withPosts = await db.rel_authors.find({ include: { posts: true } });
+  const adaRow = withPosts.find((a: any) => a.id === ada.id) as any;
+  assert(adaRow?.posts?.length === 2 && adaRow.posts.every((p: any) => p.author_id === ada.id),
+    'include:hasMany attaches all children for each parent');
+  // Only two queries for the parents + one for the children: no per-row query.
+  let queries = 0;
+  const counting = Object.create(driver) as DataDriver;
+  counting.query = async (sql: string, params?: readonly unknown[]) => { queries++; return driver.query(sql, params); };
+  const countedDb = makeDbClient(async () => counting);
+  await countedDb.rel_posts.find({ include: { author: true } });
+  assert(queries === 2, `include loads the relation in ONE extra query, not N (got ${queries})`);
+  await driver.close();
 }
 
 for (const dir of tmpDirs) {

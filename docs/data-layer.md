@@ -196,6 +196,37 @@ instead of reopening the database (the same answer SQLite gives: "database is
 not open"). In-flight queries finish first, `closeData()` is idempotent, and an
 injected test driver is not closed by it - the test owns it.
 
+## Relations and `include`
+
+`$db` loads related rows without an N+1 query loop. A column's
+`.references(table, column)` declares a `belongsTo` automatically; declare the
+reverse (`hasMany`) or rename a relation with `defineRelations`:
+
+```ts
+import { defineRelations } from 'rosetack/data';
+
+defineRelations('posts', {
+  author: { kind: 'belongsTo', to: 'users', local: 'author_id', foreign: 'id' },
+});
+defineRelations('users', {
+  posts: { kind: 'hasMany', to: 'posts', local: 'id', foreign: 'author_id' },
+});
+
+const posts = await $db.posts.find({
+  include: { author: true },
+});
+const users = await $db.users.find({
+  include: { posts: { where: { published: true } } },
+});
+```
+
+Each `include` adds ONE query per level regardless of the number of parent
+rows: collect the parents' key values, load every child with `IN (...)`, group
+by key in memory. Nested `include` stacks the same way. The result rows carry
+the related value under the relation name (`null` for a missing `belongsTo`,
+`[]` for an empty `hasMany`). An unknown relation is an error naming the table
+and relation, never a silent empty join.
+
 ## Migrations
 
 `migrations/*.sql` are applied in filename order, each inside its own
@@ -295,7 +326,7 @@ import {
   // drivers
   SqliteDriver, MemoryDriver,
   // runtime
-  $db, $schema, makeDbClient, setDataDriver, closeData,
+  $db, $schema, defineRelations, makeDbClient, setDataDriver, closeData,
   // migrations
   migrate, migrationStatus, generateMigration,
 } from 'rosetack/data';

@@ -8,6 +8,7 @@ export * from './sql.js';
 export * from './memory.js';
 export * from './sqlite.js';
 export * from './query.js';
+export * from './relations.js';
 export * from './validate.js';
 export * from './migrate.js';
 export * from './generate.js';

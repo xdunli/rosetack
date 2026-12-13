@@ -7,6 +7,7 @@ import type { DataDriver } from './types.js';
 import type { InsertOf, OrderBy, RowOf, TableDefinition, Where } from './table.js';
 import { fromDbRow, getTable, toDbValue } from './table.js';
 import { compileLimit, compileOrderBy, compileWhere, quoteIdent } from './sql.js';
+import { loadRelations, type IncludeMap } from './relations.js';
 
 export interface FindOptions<T extends TableDefinition<any>> {
   where?: Where<T>;
@@ -15,6 +16,8 @@ export interface FindOptions<T extends TableDefinition<any>> {
   offset?: number;
   /** Columns to return; all of them when omitted. */
   select?: readonly (keyof T['columns'] & string)[];
+  /** Eager-load declared relations, optionally nested (two queries per level). */
+  include?: IncludeMap;
 }
 
 export interface TableClient<T extends TableDefinition<any>> {
@@ -90,6 +93,7 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
       `SELECT ${select} FROM ${quoteIdent(name)}${where.sql}${order}${limit.sql}`,
       [...where.params, ...limit.params],
     );
+    if (options?.include) await loadRelations(driver, name, rows, options.include);
     return rows.map(convert);
   };
 
