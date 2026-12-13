@@ -487,7 +487,9 @@ async function build(planned?: RuntimePlan): Promise<void> {
   // 22.0-22.6 (where it parses as CJS and fails on import) …
   await writeIfChanged(path.join(OUT_DIR, 'package.json'), '{"type":"module"}\n');
   setBundleMode(bundle);
-  setExtraCsp(config.csp?.connectSrc ?? '', config.csp?.imgSrc ?? '');
+  // A CDN origin for images must be allowed by img-src, or the browser blocks
+  // every variant the pipeline rewrites to it.
+  setExtraCsp(config.csp?.connectSrc ?? '', [config.csp?.imgSrc ?? '', (config.images as { cdn?: string } | false | undefined) ? ((config.images as { cdn?: string }).cdn ?? '') : ''].filter(Boolean).join(' '));
   // Dev serves documents on demand (renderPage per request) so a save only has to
   // recompile, never re-render every route …
   // A full build bakes a fresh set of documents, so its tag index starts fresh too
@@ -3094,7 +3096,7 @@ async function serve(): Promise<void> {
   if (serveConfigError) {
     console.error('rosetack: rosetack.config.js failed to load for the serve hooks:', serveConfigError instanceof Error ? serveConfigError.message : String(serveConfigError));
   } else {
-    setExtraCsp(serveConfig.csp?.connectSrc ?? '', serveConfig.csp?.imgSrc ?? '');
+    setExtraCsp(serveConfig.csp?.connectSrc ?? '', [serveConfig.csp?.imgSrc ?? '', (serveConfig.images as { cdn?: string } | false | undefined) ? ((serveConfig.images as { cdn?: string }).cdn ?? '') : ''].filter(Boolean).join(' '));
     servicePlugins = (serveConfig.plugins ?? []).filter((p: any) => p && p.onServe);
   }
   const serverOptions = resolveServerOptions({ https: cliTls }, serveConfig.server ?? {});
