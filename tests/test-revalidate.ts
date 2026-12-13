@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { CacheIndex, installRevalidateHost, deleteIsrFiles, normalizeCachePath, isrFileFor, setAfterLockAcquiredForTest } from '../src/cli/cache-index.ts';
+import { tokenEqual } from '../src/cli/validator.ts';
 import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
@@ -29,6 +30,15 @@ function assert(cond: boolean, what: string): void {
     process.exit(1);
   }
   console.log(`ok - ${what}`);
+}
+
+// The admin token compare is constant-time and rejects an empty expected token.
+{
+  assert(tokenEqual('abc123', 'abc123'), 'tokenEqual accepts the exact token');
+  assert(!tokenEqual('abc124', 'abc123'), 'tokenEqual rejects a wrong token');
+  assert(!tokenEqual('abc', 'abc123'), 'tokenEqual rejects a shorter token');
+  assert(!tokenEqual(undefined, 'abc123'), 'tokenEqual rejects a missing token');
+  assert(!tokenEqual('', ''), 'tokenEqual never matches an empty expected token');
 }
 
 const indexDoc = (dist: string): { epoch: number; entries: Record<string, { tags: string[] }> } =>

@@ -14,7 +14,7 @@ import { createEdgeHandler } from './edge.ts';
 import { requestOrigin } from './origin.ts';
 import { hotVaryValues } from './hot-vary.js';
 import { earlyHintLinks as earlyHintLinksOf } from './early-hints.js';
-import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
+import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag, tokenEqual } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
 import { drainServer, onShutdown, runShutdownHooks } from './shutdown.ts';
 import { applyServerTimeouts, createHttpServer, readBodyBounded, resolveServerOptions, trackResponseWrites } from './server-options.js';
@@ -724,7 +724,7 @@ jobQueue?.start();
 function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): boolean {
   if (req.method !== 'POST' || !req.url!.startsWith('/__rosetack/revalidate')) return false;
   if (!REVALIDATE_TOKEN) { res.statusCode = 404; res.end(); return true; }
-  if (req.headers['x-rosetack-token'] !== REVALIDATE_TOKEN) {
+  if (!tokenEqual(req.headers['x-rosetack-token'], REVALIDATE_TOKEN)) {
     res.statusCode = 403; res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ error: 'invalid token' })); return true;
   }

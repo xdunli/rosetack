@@ -24,6 +24,7 @@ import path from 'node:path';
 import type http from 'node:http';
 import { cronFieldMatches, cronIsValid } from '../runtime/jobs.ts';
 import { onShutdown } from './shutdown.ts';
+import { tokenEqual } from './validator.ts';
 
 /* ------------------------------------------------------------------ types */
 
@@ -1116,7 +1117,7 @@ export function handleJobsEndpoint(
   const url = String(req.url ?? '');
   if (url !== '/__rosetack/jobs' && !url.startsWith('/__rosetack/jobs?')) return false;
   if (!token) { res.statusCode = 404; res.end(); return true; }
-  if (req.headers['x-rosetack-token'] !== token) {
+  if (!tokenEqual(req.headers['x-rosetack-token'], token)) {
     res.statusCode = 403;
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ error: 'invalid token' }));

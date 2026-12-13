@@ -27,7 +27,7 @@ import { hotVaryValues } from './hot-vary.js';
 import { earlyHintLinks as earlyHintLinksOf } from './early-hints.js';
 import { KeyedInflight, type CoalesceScope } from './coalesce.js';
 import { watchTree } from './watch.js';
-import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag } from './validator.js';
+import { ifModifiedSince, ifNoneMatch, lastModified, responseEtag, tokenEqual } from './validator.js';
 import { checkLimit, clientIp } from './limit.js';
 import { applyServerTimeouts, createHttpServer, readBodyBounded, resolveServerOptions, trackResponseWrites, SERVER_TIMEOUT_DEFAULTS, type TlsOptions } from './server-options.js';
 import { pickContentEncoding, shouldCompressResponse } from './compression.js';
@@ -1888,7 +1888,7 @@ function serveStatic(dir: string, isr = false, dev = false): (req: any, res: any
     if (req.method === 'POST' && (req.url || '').startsWith('/__rosetack/revalidate')) {
       const token = process.env.rosetack_REVALIDATE_TOKEN || '';
       if (!token) { res.statusCode = 404; res.end(); return; }
-      if (req.headers['x-rosetack-token'] !== token) {
+      if (!tokenEqual(req.headers['x-rosetack-token'], token)) {
         res.statusCode = 403; res.setHeader('content-type', 'application/json');
         res.end(JSON.stringify({ error: 'invalid token' })); return;
       }

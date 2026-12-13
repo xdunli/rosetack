@@ -1,6 +1,17 @@
 // The conditional-request validator a dynamic response answers with. A server-side cache
 // key can name a representation perfectly and still hand the client the wrong answer …
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
+
+/** Compare a caller-supplied token header against the expected secret without
+ *  leaking its length or content through timing. An empty expected token never
+ *  matches (the caller treats that as "the endpoint is off"). */
+export function tokenEqual(given: string | string[] | undefined, expected: string): boolean {
+  if (!expected) return false;
+  const a = Buffer.from(Array.isArray(given) ? given.join(',') : (given ?? ''), 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
 
 /** A weak, content-derived validator for the exact bytes going on the wire. */
 export function contentEtag(raw: Buffer): string {
