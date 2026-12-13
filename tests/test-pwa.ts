@@ -619,3 +619,8 @@ export default [];
 // ------------------------------------------------------------ report
 
 console.log(`\nall ${checks} PWA checks passed`);
+
+// The in-process buildProject calls above start esbuild's service child
+// process; left running it keeps the event loop alive and the suite never
+// exits. Stop it so a direct `tsx tests/test-pwa.ts` terminates.
+(await import('esbuild')).stop();
