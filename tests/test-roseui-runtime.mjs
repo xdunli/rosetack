@@ -1159,7 +1159,7 @@ do {
   // Gate on the AppKit link: on macOS swiftc links it fine, but a Swift without
   // AppKit (or a toolchain hiccup) is reported honestly instead of passing blind.
   const compile = spawnSync(swiftc, [frameSwift, mainSwift, '-o', probeBin],
-    { encoding: 'utf8', timeout: 180_000, maxBuffer: 16 * 1024 * 1024 });
+    { encoding: 'utf8', timeout: 360_000, maxBuffer: 16 * 1024 * 1024 });
   if (compile.error || compile.status !== 0) {
     const msg = compile.error?.message
       || (compile.stderr || '').trim().split('\n').find(Boolean)
@@ -1213,7 +1213,7 @@ line += "CONTENT \\(Int(engine.contentHeight))\\n"
 print(line, terminator: "")
 `, 'utf8');
     const compileLive = spawnSync(swiftc, [frameSwift, engineSwiftPath, mainLive,
-      '-o', probeBin], { encoding: 'utf8', timeout: 240_000, maxBuffer: 16 * 1024 * 1024 });
+      '-o', probeBin], { encoding: 'utf8', timeout: 360_000, maxBuffer: 16 * 1024 * 1024 });
     if (compileLive.error || compileLive.status !== 0) {
       const msg = compileLive.error?.message
         || (compileLive.stderr || '').trim().split('\n').find(Boolean) || 'unknown error';
