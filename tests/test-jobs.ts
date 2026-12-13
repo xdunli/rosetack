@@ -646,6 +646,17 @@ function sqliteStore(file: string): SqliteJobStore | null {
     const asJson = spawnSync(process.execPath, [tsxCli, cli, 'jobs', dir, '--json'], { encoding: 'utf8', timeout: 60_000 });
     const parsed = JSON.parse(asJson.stdout.trim().split('\n').slice(asJson.stdout.trim().indexOf('{') >= 0 ? 0 : -1).join('\n'));
     assert(parsed.stats.total === 1 && parsed.recent[0].name === 'cli-demo', 'the --json form is machine-readable');
+
+    // A dead job can be re-queued from the CLI.
+    const store2 = SqliteJobStore.open(join(dir, '.rosetack', 'jobs.db'));
+    store2.claim('w', Date.now(), ['cli-demo']);
+    store2.dead('j_cli_1', 'w', 'boom', Date.now());
+    store2.close();
+    const retry = spawnSync(process.execPath, [tsxCli, cli, 'jobs', 'retry', 'j_cli_1', dir], { encoding: 'utf8', timeout: 60_000 });
+    assert(retry.status === 0 && /re-queued j_cli_1/.test(retry.stdout), 'jobs retry re-queues a dead job');
+    const store3 = SqliteJobStore.open(join(dir, '.rosetack', 'jobs.db'));
+    assert(store3.recent(5).every((r) => r.id !== 'j_cli_1' || r.status === 'queued'), 'the retried row is queued again');
+    store3.close();
   } finally {
     try { fsx.rmSync(dir, { recursive: true, force: true }); } catch { /* windows lock */ }
   }

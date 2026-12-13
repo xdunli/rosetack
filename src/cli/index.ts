@@ -3848,7 +3848,11 @@ async function routesCmd(): Promise<void> {
  *  file) and prints the per-status counts, the most recent rows and the cron
  *  leases. A missing or empty file is a plain message, not an error. */
 async function jobsCmd(): Promise<void> {
-  const dirArg = argv.slice(1).find((a) => a && !a.startsWith('-'));
+  const rest = argv.slice(1);
+  // `jobs retry <id> [dir]` re-queues a dead job; `jobs [dir]` inspects.
+  const isRetry = rest[0] === 'retry';
+  const retryId = isRetry ? rest[1] : undefined;
+  const dirArg = isRetry ? rest[2] : rest.find((a) => a && !a.startsWith('-'));
   const root = path.resolve(dirArg ?? '.');
   const { SqliteJobStore, resolveJobsConfig } = await import('./jobs.js');
   let config: any = {};
@@ -3869,6 +3873,18 @@ async function jobsCmd(): Promise<void> {
   const store = SqliteJobStore.open(cfg.file);
   try {
     const now = Date.now();
+    if (isRetry) {
+      if (!retryId) {
+        console.error('rosetack jobs retry: needs a job id (see `rosetack jobs`)');
+        process.exitCode = 1;
+        return;
+      }
+      const ok = store.requeue(retryId, now);
+      console.log(ok
+        ? `rosetack jobs: re-queued ${retryId}`
+        : `rosetack jobs: ${retryId} is not a dead job - nothing to retry`);
+      return;
+    }
     const stats = store.stats(now);
     const recent = store.recent(20);
     const crons = store.crons();

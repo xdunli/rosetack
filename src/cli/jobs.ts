@@ -145,6 +145,8 @@ export interface JobStore {
   retry(id: string, worker: string, runAt: number, error: string): boolean;
   dead(id: string, worker: string, error: string, now: number): boolean;
   recover(now: number, staleMs: number): number;
+  /** Requeue a DEAD row for another run (an operator fixed the cause). */
+  requeue(id: string, now: number): boolean;
   stats(now: number): JobStats;
   recent(limit: number): JobRow[];
   registerCron(expression: string, nextRun: number): void;
@@ -258,6 +260,20 @@ export class MemoryJobStore implements JobStore {
       }
     }
     return n;
+  }
+
+  requeue(id: string, now: number): boolean {
+    const row = this.rows.get(id);
+    if (!row || row.status !== 'dead') return false;
+    row.status = 'queued';
+    row.attempts = 0;
+    row.run_at = now;
+    row.started_at = null;
+    row.finished_at = null;
+    row.claimed_by = null;
+    row.claimed_at = null;
+    row.last_error = null;
+    return true;
   }
 
   stats(now: number): JobStats {
@@ -472,6 +488,13 @@ export class SqliteJobStore implements JobStore {
     const changed = this.stmt(`UPDATE _rosetack_jobs SET status = 'queued', claimed_by = NULL, claimed_at = NULL, run_at = ?
       WHERE status = 'running' AND claimed_at < ?`).run(now, now - staleMs);
     return Number(changed.changes);
+  }
+
+  requeue(id: string, now: number): boolean {
+    const changed = this.stmt(`UPDATE _rosetack_jobs SET status = 'queued', attempts = 0, run_at = ?,
+      started_at = NULL, finished_at = NULL, claimed_by = NULL, claimed_at = NULL, last_error = NULL
+      WHERE id = ? AND status = 'dead'`).run(now, id);
+    return Number(changed.changes) > 0;
   }
 
   stats(now: number): JobStats {
