@@ -2571,7 +2571,7 @@ const bareErr = JSON.parse(bareJson.out.trim()).errors[0];
 assert(bareErr.code === 'E-ROUTE' && bareErr.file.endsWith('pages'), 'a project with no pages reports E-ROUTE naming the directory');
 const prompt = await run(['prompt'], REPO);
 assert(prompt.code === 0 && prompt.out.includes('# rosetack authoring contract'), 'rosetack prompt prints the contract');
-for (const rule of ['There is NO {:else}', 'export const csr', '$data() is banned in components', 'E-NODE-ONLY', 'ONE request with ZERO hydration']) {
+for (const rule of ['There is NO {:else}', 'export const csr', '$data() is banned in components', 'E-NODE-ONLY', 'ONE request with ZERO hydration', 'Server-only helpers', '$seal.seal', '$dispatch', '$kv(compute']) {
   assert(prompt.out.includes(rule), `the contract states the rule: ${rule}`);
 }
 const usageOut = await run([], REPO);
