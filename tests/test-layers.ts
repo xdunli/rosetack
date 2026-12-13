@@ -18,6 +18,10 @@ import { pathToFileURL } from 'node:url';
 import { buildProject, loadConfig, resolveProjectLayers } from '../src/compiler/index.ts';
 import { mergeLayerConfigs } from '../src/compiler/layers.ts';
 import { scanContentDir } from '../src/cli/content.ts';
+import { encodePng } from '../src/cli/images.ts';
+import { buildDocManifest } from '../src/cli/doc.ts';
+import { watchTree } from '../src/cli/watch.ts';
+import { emitMiniProgram } from '../src/export/miniprogram.ts';
 import { cleanupTmp } from './cleanup.mjs';
 
 let checks = 0;
@@ -71,6 +75,11 @@ try {
   write(base, 'src/locales/en.json', '{"hello":"base"}');
   write(base, 'public/logo.svg', '<svg>base</svg>');
   write(base, 'public/shared.txt', 'shared');
+  write(base, 'src/app.rose', `<script>
+  export const globalData = { origin: 'from-shared-base' };
+  export function onLaunch() { console.log('base-layer-launch'); }
+</script>
+`);
   write(base, 'dist/old.js', 'never inherited');
   write(base, '.rosetack/cache/old.json', 'never inherited');
 
@@ -137,6 +146,39 @@ try {
   assert.equal(appConfig.site, 'https://brand.example', 'loadConfig sees the merged site');
   assert.deepEqual(appConfig.plugins.map((p) => p.name), ['shared', 'brand', 'dup', 'app'], 'loadConfig sees the merged plugin list');
   check(true, 'config shallow merge, plugin concat/dedupe');
+
+  // A layer's `watch` path resolves against that layer, and `viewport` (a
+  // documented config key) reaches loadConfig from a base layer.
+  const watchBase = project('watch-base');
+  write(watchBase, 'theme.css', 'body { color: rebeccapurple; }\n');
+  write(watchBase, 'rosetack.config.js', [
+    "export const watch = ['./theme.css'];",
+    "export const viewport = 'width=device-width, initial-scale=1.0, viewport-fit=cover';",
+    "export const site = 'https://watch-base.example';",
+    'export default [];',
+    '',
+  ].join('\n'));
+  const watchApp = project('watch-app');
+  write(watchApp, 'rosetack.config.js', "export const layers = ['../watch-base'];\nexport default [];\n");
+  write(watchApp, 'src/pages/index.rose', page('watch-home'));
+  const watchConfig = await loadConfig(watchApp);
+  assert.ok(watchConfig.watch?.includes(join(watchBase, 'theme.css')), 'a base layer watch path is absolute against its own root');
+  assert.equal(watchConfig.viewport, 'width=device-width, initial-scale=1.0, viewport-fit=cover', 'a base layer viewport is returned by loadConfig');
+  check(true, 'layer watch origins and viewport survive loadConfig');
+
+  // Two resolves in the same millisecond must not reuse the first config module.
+  // Rewriting the config between them is the reproduction; a Date.now() cache
+  // key would still report the old site.
+  write(watchBase, 'rosetack.config.js', [
+    "export const watch = ['./theme.css'];",
+    "export const viewport = 'width=device-width, initial-scale=1.0, viewport-fit=cover';",
+    "export const site = 'https://watch-base-edited.example';",
+    'export default [];',
+    '',
+  ].join('\n'));
+  const reloaded = await loadConfig(watchApp);
+  assert.equal(reloaded.site, 'https://watch-base-edited.example', 'a same-millisecond layer config reload imports the edited module');
+  check(true, 'layer config imports use a monotonic nonce');
 
   // --------------------------------------------------------------- content
   const contentDir = layers.contentDir();
@@ -228,6 +270,76 @@ try {
   assert.deepEqual(posts.map((p) => p.slug).sort(), ['base', 'brand', 'shared'], 'the server bundle carries the merged content');
   assert.equal(posts.find((p) => p.slug === 'shared')?.origin, 'brand', 'the overridden content entry is in the server bundle');
   check(true, 'build uses the merged layout, public and content');
+
+  // ------------------------------------------------------ downstream: doc/export
+  const doc = await buildDocManifest(app);
+  assert.ok(doc.files.some((f) => f.file === 'src/pages/about.rose'), 'doc manifest uses the merged page path for an inherited page');
+  assert.ok(!doc.files.some((f) => f.file.startsWith('../')), 'doc manifest never shows a ../shared-base path');
+  check(true, 'doc manifest uses merged relative paths');
+
+  const mpOut = join(app, 'mini-out');
+  const mpWarnings: string[] = [];
+  await emitMiniProgram({ projectRoot: app, outDir: mpOut, target: 'weapp', warnings: mpWarnings });
+  const mpApp = readFileSync(join(mpOut, 'weapp', 'app.js'), 'utf8');
+  assert.ok(mpApp.includes('from-shared-base') && mpApp.includes('base-layer-launch'), 'the mini program exports an inherited src/app.rose');
+  check(true, 'mini program export reads the layer-aware app.rose');
+
+  // ------------------------------------------------------ downstream: images
+  // The review reproduction: a base-layer public image got no responsive
+  // variants because the pipeline only saw <project>/public.
+  const imgBase = project('img-base');
+  write(imgBase, 'rosetack.config.js', [
+    "export const watch = ['./theme.css'];",
+    "export const viewport = 'width=device-width, initial-scale=1.0';",
+    'export default [];',
+    '',
+  ].join('\n'));
+  write(imgBase, 'theme.css', '/* layer theme */\n');
+  const png = (w: number, h: number, fill: number): Buffer => encodePng({
+    width: w,
+    height: h,
+    data: new Uint8ClampedArray(w * h * 4).fill(fill),
+  });
+  write(imgBase, 'public/base.png', png(800, 400, 11));
+  const imgApp = project('img-app');
+  write(imgApp, 'rosetack.config.js', [
+    "export const layers = ['../img-base'];",
+    'export const images = { inlineMax: 0, widths: [320, 640] };',
+    'export default [];',
+    '',
+  ].join('\n'));
+  write(imgApp, 'public/own.png', png(800, 400, 22));
+  write(imgApp, 'src/pages/index.rose', '<img src="/base.png" alt="from base layer">\n<img src="/own.png" alt="from project">\n');
+  const imgDist = join(imgApp, 'dist');
+  await buildProject(imgApp, imgDist, { quiet: true, minify: false, cache: false });
+  const manifest = JSON.parse(readFileSync(join(imgDist, 'images.json'), 'utf8')) as Array<{ src: string; url: string; width: number }>;
+  assert.ok(manifest.some((v) => v.src === '/base.png' && v.width === 320), 'the image manifest includes a base-layer public asset');
+  assert.ok(manifest.some((v) => v.src === '/own.png' && v.width === 320), 'the image manifest still includes project public assets');
+  const baseVariant = manifest.find((v) => v.src === '/base.png' && v.width === 320);
+  assert.ok(baseVariant && existsSync(join(imgDist, 'public', baseVariant.url.slice(1))), 'the base-layer variant file is written to dist');
+  const imgServer = await import(pathToFileURL(join(imgDist, 'server.js')).href) as { renderPage(route: string): Promise<{ html: string }> };
+  const imgHtml = (await imgServer.renderPage('/')).html;
+  assert.ok(imgHtml.includes('/base.w320.') && imgHtml.includes(' 320w'), 'the rendered base-layer image carries a srcset');
+  check(true, 'image pipeline optimizes the merged layers public directory');
+
+  // ------------------------------------------------------ downstream: watcher
+  // A recursive watch that is unavailable falls through to per-directory
+  // watchers; the same helper watches a layer root outside the project.
+  const watchRoot = project('watch-tree');
+  write(watchRoot, 'src/pages/index.rose', page('watched'));
+  let watcher: ReturnType<typeof watchTree> | null = null;
+  const watched = await new Promise<string | null>((resolve) => {
+    const timer = setTimeout(() => resolve(null), 5000);
+    watcher = watchTree(watchRoot, false, (_event, filename) => {
+      if (filename && filename.replace(/\\/g, '/').endsWith('src/pages/added.rose')) {
+        clearTimeout(timer);
+        resolve(filename);
+      }
+    }, { extensions: new Set(['.rose']) });
+    setTimeout(() => write(watchRoot, 'src/pages/added.rose', page('added')), 100);
+  });
+  watcher?.close();
+  check(!!watched, 'the per-directory watcher reports a nested source change in a layer-like tree');
 
   // ------------------------------------------------- build: error names layer
   const brokenBase = project('broken-base');
