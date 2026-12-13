@@ -156,6 +156,11 @@ function sqliteStore(file: string): SqliteJobStore | null {
   assert(cronMatches('0 3 * * 5', at), 'a numeric weekday matches Friday');
   const next = msUntilCron('0 3 * * *', new Date(2026, 5, 12, 2, 59, 30).getTime());
   assert(next > 0 && next <= 60_000, `msUntilCron finds the next minute (${next}ms)`);
+  // Fired mid-minute for a every-minute cron, the next run is the NEXT minute
+  // boundary - never a re-fire inside the same minute.
+  const midMinute = new Date(2026, 5, 12, 10, 0, 50).getTime();
+  const toNext = msUntilCron('* * * * *', midMinute);
+  assert(toNext >= 9_000 && toNext <= 11_000, `msUntilCron waits for the next minute boundary (${toNext}ms)`);
 }
 
 // 8: cron job fires through the real timer loop.

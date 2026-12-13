@@ -8720,10 +8720,12 @@ function cronMatches(expression: string, at: Date): boolean {
 }
 
 function msUntilCron(expression: string, from: number): number {
-  for (let t = from + 1000; t <= from + 3_660_000; t += 30_000) {
-    const d = new Date(t);
-    if (d.getSeconds() > 57) continue;
-    if (cronMatches(expression, d)) return Math.max(0, t - from);
+  // A cron fires at most once per minute, so look only at minute boundaries.
+  // Scanning from one second past the start used to match the CURRENT minute and re-fire the
+  // job every second until the minute rolled over.
+  const start = Math.floor(from / 60_000) * 60_000 + 60_000;
+  for (let t = start; t <= start + 3_660_000; t += 60_000) {
+    if (cronMatches(expression, new Date(t))) return Math.max(0, t - from);
   }
   return 60_000;
 }
