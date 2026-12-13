@@ -782,6 +782,31 @@ if (await sqliteAvailable()) {
   }
 }
 
+// --- contains: literal substring, wildcards in the term are literal --------
+{
+  const t = defineTable('search_items', { id: integer().primaryKey(), name: text().notNull() });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(t));
+  await db.search_items.insert([{ name: 'discount 50%' }, { name: 'discount 500' }, { name: 'a_b' }, { name: 'axb' }]);
+  const pct = await db.search_items.find({ where: { name: { contains: '50%' } } });
+  assert(pct.length === 1 && pct[0].name === 'discount 50%', 'contains treats % in the term literally');
+  const under = await db.search_items.find({ where: { name: { contains: 'a_b' } } });
+  assert(under.length === 1 && under[0].name === 'a_b', 'contains treats _ in the term literally');
+  const ci = await db.search_items.find({ where: { name: { contains: 'DISCOUNT' } } });
+  assert(ci.length === 2, 'contains is case-insensitive');
+  await driver.close();
+
+  // The same operator on real SQLite: LIKE ... ESCAPE '!' must be valid SQL.
+  const lite = await SqliteDriver.open(':memory:');
+  const ldb = makeDbClient(async () => lite);
+  await lite.execute(tableSql(t));
+  await ldb.search_items.insert([{ name: 'x 10%' }, { name: 'x 100' }]);
+  const litePct = await ldb.search_items.find({ where: { name: { contains: '10%' } } });
+  assert(litePct.length === 1 && litePct[0].name === 'x 10%', 'contains works on SQLite (LIKE ESCAPE)');
+  await lite.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }

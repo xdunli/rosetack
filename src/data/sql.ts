@@ -105,7 +105,7 @@ export interface CompiledWhere {
   params: unknown[];
 }
 
-const OPERATOR_KEYS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn', 'like', 'notLike', 'isNull', 'between']);
+const OPERATOR_KEYS = new Set(['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'in', 'notIn', 'like', 'notLike', 'contains', 'isNull', 'between']);
 
 function isOperatorObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -178,6 +178,14 @@ export function compileWhere(where: Where<any> | undefined, columns: Record<stri
           break;
         }
         case 'like': push(`${name} LIKE ?`, [bind(value)]); break;
+        case 'contains': {
+          // A literal substring search: escape the LIKE wildcards in the term
+          // and use '!' as the escape, so searching for '50%' does not match
+          // everything starting with '50'.
+          const text = String(value ?? '').replace(/[!%_]/g, (m) => '!' + m);
+          push(`${name} LIKE ? ESCAPE '!'`, [bind('%' + text + '%')]);
+          break;
+        }
         case 'notLike': push(`${name} NOT LIKE ?`, [bind(value)]); break;
         case 'isNull': push(value ? `${name} IS NULL` : `${name} IS NOT NULL`); break;
         case 'between': {

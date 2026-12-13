@@ -231,9 +231,16 @@ function evalDefault(sql: string | undefined): unknown {
   return trimmed;
 }
 
-function likeToRegex(pattern: string): RegExp {
+function likeToRegex(pattern: string, escape = ''): RegExp {
   let source = '^';
-  for (const ch of pattern) {
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    // An escaped character is literal, whatever it is ('!' escapes % and _).
+    if (escape && ch === escape) {
+      const next = pattern[++i];
+      if (next !== undefined) source += next.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      continue;
+    }
     if (ch === '%') source += '[\\s\\S]*';
     else if (ch === '_') source += '[\\s\\S]';
     else source += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -348,10 +355,12 @@ function parseExpression(c: Cursor, table: MemoryTable): Predicate {
     }
     if (c.matchWord('LIKE')) {
       const right = parseOperand();
+      let escape = '';
+      if (c.matchWord('ESCAPE')) escape = String(c.next().value ?? '').slice(0, 1);
       return (row) => {
         const value = left(row);
         const pattern = right(row);
-        return value != null && pattern != null && likeToRegex(String(pattern)).test(String(value));
+        return value != null && pattern != null && likeToRegex(String(pattern), escape).test(String(value));
       };
     }
     const token = c.peek();

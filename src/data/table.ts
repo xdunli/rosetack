@@ -172,6 +172,8 @@ export type WhereOperators<V> = {
   notIn?: readonly V[];
   like?: string;
   notLike?: string;
+  /** Case-insensitive substring; % and _ in the value are literal. */
+  contains?: string;
   isNull?: boolean;
   between?: readonly [V, V];
 };

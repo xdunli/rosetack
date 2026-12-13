@@ -203,6 +203,16 @@ instead of reopening the database (the same answer SQLite gives: "database is
 not open"). In-flight queries finish first, `closeData()` is idempotent, and an
 injected test driver is not closed by it - the test owns it.
 
+## Search operators
+
+`where` supports `eq, ne, gt, gte, lt, lte, in, notIn, like, notLike, contains,
+isNull, between`, plus `AND`/`OR`. `contains` is a literal, case-insensitive
+substring - `%` and `_` in the term match themselves:
+
+```ts
+await $db.posts.find({ where: { title: { contains: '50%' } } }); // not a wildcard
+```
+
 ## Upsert
 
 `upsert(values, { conflict })` inserts, or updates the row that conflicts on
