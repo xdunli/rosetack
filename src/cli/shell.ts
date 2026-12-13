@@ -221,6 +221,14 @@ function __navigate(pathname, restore) {
   return paint();
 }
 window.addEventListener('popstate', () => __navigate(window.location.pathname, true));
+// Programmatic navigation, the client half of $navigate: push (or replace) the
+// URL, then render it in place. A pushState that throws (a file:// WebView)
+// falls back to a real navigation rather than a broken history entry.
+globalThis.__rosetackNavigate = function (url, opts) {
+  try { history[opts && opts.replace ? 'replaceState' : 'pushState'](null, '', url); }
+  catch (e) { window.location.assign(url); return; }
+  return __navigate(url, false);
+};
 // A click this router may take over: an unmodified primary click on a plain
 // same-origin path link. Everything else belongs to the browser - a new tab or
 // window (target), a download, an external rel, and cmd/ctrl/shift/alt clicks

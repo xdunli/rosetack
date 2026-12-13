@@ -168,6 +168,9 @@ declare function $sessionCookie(
   opts?: { path?: string; maxAge?: number; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean }
 ): string;
 
+/** Client-side navigation (SPA) to a URL; a full load on the server or without the router. */
+declare function $navigate(url: string, opts?: { replace?: boolean }): void;
+
 /** Collect a Set-Cookie for this request's response (server). The options default to the
  *  same safe values as $sessionCookie. */
 declare function $setCookie(

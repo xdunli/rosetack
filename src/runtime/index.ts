@@ -4337,6 +4337,20 @@ export function $sessionCookie(
  * lets a wall-less middleware refresh a session cookie (sliding expiry)
  * without short-circuiting the render. Cleared with the request context.
  */
+/**
+ * Client-side navigation to `url`: the shell router renders it in place
+ * (pushState, no full reload) when available, a normal page load otherwise.
+ * `{ replace: true }` rewrites the current history entry instead of pushing.
+ * A no-op on the server, where there is no history to move.
+ */
+export function $navigate(url: string, opts: { replace?: boolean } = {}): void {
+  if (typeof window === 'undefined') return;
+  const nav = (globalThis as { __rosetackNavigate?: (u: string, o: { replace?: boolean }) => unknown }).__rosetackNavigate;
+  if (nav) { void nav(url, opts); return; }
+  if (opts.replace) window.location.replace(url);
+  else window.location.assign(url);
+}
+
 export function $setCookie(name: string, value: string, opts: { path?: string; maxAge?: number; sameSite?: 'Strict' | 'Lax' | 'None'; secure?: boolean; httpOnly?: boolean } = {}): void {
   const header = $sessionCookie(name, value, opts);
   const ctx = getContext() as Record<string, unknown>;

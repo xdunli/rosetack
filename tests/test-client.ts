@@ -737,6 +737,30 @@ assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifec
   console.log('ok - $isLocal admits loopback names only');
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  const g = globalThis as any;
+  const savedWindow = g.window, savedNav = g.__rosetackNavigate;
+  const calls: any[] = [];
+  g.window = { location: { assign: (u: string) => calls.push(['assign', u]), replace: (u: string) => calls.push(['replace', u]) } };
+  try {
+    g.__rosetackNavigate = (u: string, o: any) => { calls.push(['nav', u, o?.replace]); };
+    rt.$navigate('/a');
+    rt.$navigate('/b', { replace: true });
+    delete g.__rosetackNavigate;
+    rt.$navigate('/c');
+    rt.$navigate('/d', { replace: true });
+    if (!(calls[0]?.[0] === 'nav' && calls[0]?.[1] === '/a')) throw new Error('$navigate delegates a push to the router');
+    if (!(calls[1]?.[0] === 'nav' && calls[1]?.[2] === true)) throw new Error('$navigate delegates a replace to the router');
+    if (!(calls[2]?.[0] === 'assign' && calls[2]?.[1] === '/c')) throw new Error('$navigate falls back to a page load');
+    if (!(calls[3]?.[0] === 'replace' && calls[3]?.[1] === '/d')) throw new Error('$navigate replace falls back to location.replace');
+  } finally {
+    if (savedWindow === undefined) delete g.window; else g.window = savedWindow;
+    if (savedNav === undefined) delete g.__rosetackNavigate; else g.__rosetackNavigate = savedNav;
+  }
+  console.log('ok - $navigate delegates to the router or falls back to a page load');
+}
+
 const rt = await import('../src/runtime/index.js');
 const order: string[] = [];
 rt.onMount(() => order.push('a'));
