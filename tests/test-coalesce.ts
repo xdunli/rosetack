@@ -272,7 +272,7 @@ try {
   const base = `http://127.0.0.1:${port}`;
   const get = async (p: string): Promise<{ status: number; body: string; cache: string | null; age: string | null }> => {
     const res = await fetch(base + p);
-    return { status: res.status, body: await res.text(), cache: res.headers.get('x-rosetack-cache'), age: res.headers.get('age') };
+    return { status: res.status, body: await res.text(), cache: res.headers.get('x-rosetack-cache'), age: res.headers.get('age'), rid: res.headers.get('x-request-id') };
   };
   const post = (body: unknown): Promise<Response> =>
     fetch(base + '/__rosetack/revalidate', {
@@ -300,6 +300,8 @@ try {
       'the owner filled the hot cache from the coalesced render');
     assert(afterBurst.age !== null && Number(afterBurst.age) >= 0,
       `a hot-cache hit reports Age for shared caches (got ${afterBurst.age})`);
+    assert(typeof (afterBurst as any).rid === 'string' && (afterBurst as any).rid.length > 0,
+      'the production server echoes an X-Request-Id');
 
     // --- 2. revalidation while a render is in flight -------------------------
     // Clear, start a slow render, invalidate mid-render, then ask again: the new

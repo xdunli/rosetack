@@ -963,6 +963,27 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
 
 const server = createHttpServer(async (req, res) => {
   trackResponseWrites(res, timeouts.writeTimeout);
+  // One request id per request, echoed in the response and the access line: an
+  // upstream id is reused only when it is a sane token.
+  {
+    const incoming = String(req.headers['x-request-id'] ?? '').trim();
+    const rid = /^[A-Za-z0-9._-]{1,200}$/.test(incoming) ? incoming : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+    (req as any).__rosetackRequestId = rid;
+    res.setHeader('X-Request-Id', rid);
+    // Server-Timing: the render time, opt-in so the default response is
+    // unchanged. It must be set BEFORE the body is written, so res.end is
+    // wrapped rather than listening for 'finish' (by then headers are sent).
+    if (process.env.ROSETACK_SERVER_TIMING === '1') {
+      const started = Date.now();
+      const end = res.end.bind(res);
+      (res as any).end = (...args: any[]) => {
+        const existing = res.getHeader('Server-Timing');
+        const metric = `total;dur=${Date.now() - started}`;
+        try { res.setHeader('Server-Timing', existing ? `${existing}, ${metric}` : metric); } catch { /* already sent */ }
+        return end(...args);
+      };
+    }
+  }
   // The generation this request's renders belong to: captured before handle() runs …
   const reqGen = hotGen;
   const reqEpoch = cacheIndex.currentEpoch();
