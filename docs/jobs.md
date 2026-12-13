@@ -205,6 +205,20 @@ instead of pretending the job was queued. Run the Node server (or a separate
 worker process pointed at the same database) when you need durable background
 work.
 
+## Inspecting the queue
+
+`rosetack jobs [dir]` reads the on-disk queue without starting a worker - useful
+from a terminal or a health script when the server is not running:
+
+```
+rosetack jobs            # counts by status, the 20 most recent rows, cron leases
+rosetack jobs --json     # the same as one machine-readable document
+```
+
+It prints a plain message (not an error) when the queue is disabled, uses the
+memory driver, or has not been created yet. A dead-letter row shows its last
+error, so the CLI is the fastest way to see why a job stopped.
+
 ## Tests
 
 `tests/test-jobs.ts` (`npm run test:jobs`) verifies the scheduler's
