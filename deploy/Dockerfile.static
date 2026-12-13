@@ -29,6 +29,8 @@ FROM alpine:3.20
 COPY --from=bin /app/rosetack-server /usr/local/bin/rosetack-server
 ENV PORT=8080
 EXPOSE 8080
+# The Go binary answers /healthz from memory.
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3   CMD wget -qO- http://127.0.0.1:${PORT:-8080}/healthz >/dev/null 2>&1 || exit 1
 # The access log goes to stdout and errors to stderr, so `docker logs`
 # and any collector see them without mounting a file.
 ENTRYPOINT ["rosetack-server"]
