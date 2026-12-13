@@ -211,9 +211,14 @@ work.
 from a terminal or a health script when the server is not running:
 
 ```
-rosetack jobs            # counts by status, the 20 most recent rows, cron leases
-rosetack jobs --json     # the same as one machine-readable document
+rosetack jobs                    # counts by status, the 20 most recent rows, cron leases
+rosetack jobs --json             # the same as one machine-readable document
+rosetack jobs retry <id> [dir]    # re-queue a dead job after fixing its cause
 ```
+
+`jobs retry` only touches a row in the `dead` state - it resets the attempt
+count and run time and clears the last error, so a fixed handler gets a clean
+run. A row that is not dead is left alone.
 
 It prints a plain message (not an error) when the queue is disabled, uses the
 memory driver, or has not been created yet. A dead-letter row shows its last
