@@ -833,6 +833,24 @@ if (await sqliteAvailable()) {
   await driver.close();
 }
 
+// --- select + include: the join key is added and then removed --------------
+{
+  const u = defineTable('si_users', { id: integer().primaryKey(), name: text().notNull() });
+  const po = defineTable('si_posts', { id: integer().primaryKey(), user_id: integer().references('si_users', 'id'), title: text() });
+  defineRelations('si_posts', { author: { kind: 'belongsTo', to: 'si_users', local: 'user_id', foreign: 'id' } });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(u));
+  await driver.execute(tableSql(po));
+  const author = await db.si_users.insert({ name: 'Ada' });
+  await db.si_posts.insert({ user_id: author.id, title: 'hello' });
+  const rows = await db.si_posts.find({ select: ['title'], include: { author: true } });
+  assert((rows[0] as any).author?.name === 'Ada', 'include works even when select omits the join key');
+  assert(!('user_id' in rows[0]), 'the join key added for the include is removed from the result');
+  assert((rows[0] as any).title === 'hello', 'the requested column is still returned');
+  await driver.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }

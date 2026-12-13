@@ -7,7 +7,7 @@ import type { DataDriver } from './types.js';
 import type { InsertOf, OrderBy, RowOf, TableDefinition, Where } from './table.js';
 import { fromDbRow, getTable, toDbValue } from './table.js';
 import { compileLimit, compileOrderBy, compileWhere, quoteIdent } from './sql.js';
-import { loadRelations, type IncludeMap } from './relations.js';
+import { loadRelations, relationOf, type IncludeMap } from './relations.js';
 
 export interface FindOptions<T extends TableDefinition<any>> {
   where?: Where<T>;
@@ -104,9 +104,20 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
     const order = compileOrderBy(options?.orderBy, columns());
     const limit = compileLimit(options?.limit, options?.offset);
     let select = '*';
+    // Extra columns pulled in only so a relation can join on them, removed
+    // from the result afterwards. Without this, select + include silently
+    // loads nothing when the local key was not selected.
+    const includeOnly = new Set<string>();
     if (options?.select?.length) {
       checkColumns(definition(), name, options.select as string[]);
-      select = options.select.map((column) => quoteIdent(column as string)).join(', ');
+      const wanted = new Set(options.select as string[]);
+      if (options.include) {
+        for (const relName of Object.keys(options.include)) {
+          const rel = relationOf(name, relName);
+          if (rel && !wanted.has(rel.local)) includeOnly.add(rel.local);
+        }
+      }
+      select = [...wanted, ...includeOnly].map((column) => quoteIdent(column)).join(', ');
     }
     const driver = await getDriver();
     const rows = await driver.query<Record<string, unknown>>(
@@ -114,6 +125,7 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
       [...where.params, ...limit.params],
     );
     if (options?.include) await loadRelations(driver, name, rows, options.include);
+    if (includeOnly.size) for (const row of rows) for (const key of includeOnly) delete row[key];
     return rows.map(convert);
   };
 
