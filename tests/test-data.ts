@@ -744,6 +744,24 @@ if (await sqliteAvailable()) {
   await driver.close();
 }
 
+// --- upsert: insert-or-update on the primary key --------------------------
+{
+  const t = defineTable('upsert_items', { id: integer().primaryKey(), name: text().notNull(), score: integer() });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(t));
+  const first = await db.upsert_items.upsert({ id: 1, name: 'a', score: 1 });
+  assert(first.id === 1 && first.name === 'a', 'upsert inserts when the row is absent');
+  const second = await db.upsert_items.upsert({ id: 1, name: 'b', score: 2 });
+  assert(second.id === 1 && second.name === 'b' && second.score === 2, 'upsert updates when the row exists');
+  const all = await db.upsert_items.find();
+  assert(all.length === 1, 'upsert never creates a duplicate');
+  // A no-op upsert (only the pk) still returns the row.
+  const third = await db.upsert_items.upsert({ id: 1 });
+  assert(third.name === 'b', 'an upsert with no new columns returns the existing row');
+  await driver.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }

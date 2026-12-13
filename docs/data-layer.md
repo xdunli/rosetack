@@ -196,6 +196,19 @@ instead of reopening the database (the same answer SQLite gives: "database is
 not open"). In-flight queries finish first, `closeData()` is idempotent, and an
 injected test driver is not closed by it - the test owns it.
 
+## Upsert
+
+`upsert(values, { conflict })` inserts, or updates the row that conflicts on
+`conflict` (default: the primary key), in one transaction:
+
+```ts
+await $db.users.upsert({ id: 7, email: 'a@b.c', name: 'Ada' });
+await $db.metrics.upsert({ day: '2026-12-13', views: 10 }, { conflict: ['day'] });
+```
+
+It returns the stored row. The conflict columns must be present in `values`;
+a table with no primary key needs an explicit `conflict`.
+
 ## Raw SQL
 
 `$db.query` and `$db.execute` are the escape hatch for SQL the builder cannot

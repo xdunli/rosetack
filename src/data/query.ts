@@ -41,6 +41,9 @@ export interface TableClient<T extends TableDefinition<any>> {
   delete(where: Where<T>): Promise<number>;
   count(where?: Where<T>): Promise<number>;
   aggregate(spec?: AggregateSpec<T>): Promise<Record<string, unknown>[]>;
+  /** Insert, or update the row that conflicts on `conflict` (default: the
+   *  primary key), atomically in one transaction. */
+  upsert(values: InsertOf<T>, options?: { conflict?: readonly (keyof T['columns'] & string)[] }): Promise<RowOf<T>>;
 }
 
 /**
@@ -257,9 +260,52 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
     });
   };
 
+  const upsert = async (values: InsertOf<T>, options: { conflict?: readonly (keyof T['columns'] & string)[] } = {}): Promise<RowOf<T>> => {
+    const def = definition();
+    const record = values as Record<string, unknown>;
+    const conflictCols = (options.conflict ?? def?.primaryKey ?? []) as string[];
+    if (!conflictCols.length) throw new Error(`data.upsert('${name}'): the table has no primary key - pass options.conflict`);
+    const names = Object.keys(record).filter((key) => record[key] !== undefined);
+    checkColumns(def, name, names);
+    for (const col of conflictCols) {
+      if (record[col] === undefined) throw new Error(`data.upsert('${name}'): the conflict column '${col}' must be in the values`);
+    }
+    const filterWhere: Record<string, unknown> = {};
+    for (const col of conflictCols) filterWhere[col] = record[col];
+    const driver = await getDriver();
+    // One transaction closes the select-then-write race between concurrent upserts
+    // on the same connection; the WHERE re-check on the UPDATE keeps it honest even
+    // if another writer slipped in.
+    return driver.transaction(async (tx) => {
+      const filter = compileWhere(filterWhere as never, columns());
+      const existing = await tx.query<Record<string, unknown>>(`SELECT * FROM ${quoteIdent(name)}${filter.sql} LIMIT 1`, filter.params);
+      if (existing.length) {
+        const setCols = names.filter((k) => !conflictCols.includes(k));
+        if (!setCols.length) return convert(existing[0]!);
+        const setParams = setCols.map((k) => toDbValue(def?.columns[k], record[k]));
+        await tx.execute(
+          `UPDATE ${quoteIdent(name)} SET ${setCols.map((k) => `${quoteIdent(k)} = ?`).join(', ')}${filter.sql}`,
+          [...setParams, ...filter.params],
+        );
+        const updated = await tx.query<Record<string, unknown>>(`SELECT * FROM ${quoteIdent(name)}${filter.sql} LIMIT 1`, filter.params);
+        return convert(updated[0]!);
+      }
+      const params = names.map((k) => toDbValue(def?.columns[k], record[k]));
+      const returning = supportsReturning(tx) ? ' RETURNING *' : '';
+      const inserted = await tx.query<Record<string, unknown>>(
+        `INSERT INTO ${quoteIdent(name)} (${names.map(quoteIdent).join(', ')}) VALUES (${names.map(() => '?').join(', ')})${returning}`,
+        params,
+      );
+      if (inserted.length) return convert(inserted[0]!);
+      const fetch = await tx.query<Record<string, unknown>>(`SELECT * FROM ${quoteIdent(name)}${filter.sql} LIMIT 1`, filter.params);
+      return convert(fetch[0]!);
+    });
+  };
+
   return {
     name,
     aggregate,
+    upsert,
     find,
     findOne,
     insert: insert as TableClient<T>['insert'],
