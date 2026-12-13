@@ -45,3 +45,6 @@ cookies.txt
 # local toolchains and benchmark scratch (never published)
 toolchains/
 bench/
+
+# generated declarations inside a project
+**/src/.rosetack/
