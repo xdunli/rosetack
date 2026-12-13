@@ -381,6 +381,16 @@ function compareForSort(a: unknown, b: unknown): number {
   return ls < rs ? -1 : ls > rs ? 1 : 0;
 }
 
+/** Evaluate one aggregate function over a group of rows (SQL semantics). */
+function aggregateOf(rows: Row[], column: string, fn: 'SUM' | 'AVG' | 'MIN' | 'MAX'): number | null {
+  const values = rows.map((r) => Number(r[column])).filter((n) => Number.isFinite(n));
+  if (!values.length) return null;
+  if (fn === 'MIN') return Math.min(...values);
+  if (fn === 'MAX') return Math.max(...values);
+  const sum = values.reduce((a, b) => a + b, 0);
+  return fn === 'SUM' ? sum : sum / values.length;
+}
+
 export class MemoryDriver implements DataDriver {
   readonly kind = 'memory' as const;
   private tables = new Map<string, MemoryTable>();
@@ -768,7 +778,7 @@ export class MemoryDriver implements DataDriver {
     let count = false;
     let countAlias = 'count';
     let star = false;
-    const projections: Array<{ column: string; alias: string }> = [];
+    const projections: Array<{ column: string; alias: string; fn?: 'SUM' | 'AVG' | 'MIN' | 'MAX' }> = [];
     if (c.matchPunct('*')) {
       star = true;
     } else {
@@ -780,10 +790,26 @@ export class MemoryDriver implements DataDriver {
           count = true;
           if (c.matchWord('AS')) countAlias = c.identifier();
         } else {
-          const column = c.identifier();
-          let alias = column;
-          if (c.matchWord('AS')) alias = c.identifier();
-          projections.push({ column, alias });
+          // SUM/AVG/MIN/MAX(column) AS alias: the aggregate subset the data
+          // layer's `aggregate()` emits. Each is computed over a group below.
+          let fn: 'SUM' | 'AVG' | 'MIN' | 'MAX' | undefined;
+          if (c.matchWord('SUM')) fn = 'SUM';
+          else if (c.matchWord('AVG')) fn = 'AVG';
+          else if (c.matchWord('MIN')) fn = 'MIN';
+          else if (c.matchWord('MAX')) fn = 'MAX';
+          if (fn) {
+            c.expectPunct('(');
+            const column = c.identifier();
+            c.expectPunct(')');
+            let alias = fn + '_' + column;
+            if (c.matchWord('AS')) alias = c.identifier();
+            projections.push({ column, alias, fn });
+          } else {
+            const column = c.identifier();
+            let alias = column;
+            if (c.matchWord('AS')) alias = c.identifier();
+            projections.push({ column, alias });
+          }
         }
       } while (c.matchPunct(','));
     }
@@ -855,6 +881,9 @@ export class MemoryDriver implements DataDriver {
         if (having && !having(group)) continue;
         const representative: Row = { ...group[0] };
         if (count) representative[countAlias] = group.length;
+        for (const p of projections) {
+          if (p.fn) representative[p.alias] = aggregateOf(group, columnKey(table, p.column) ?? p.column, p.fn);
+        }
         rows.push(representative);
       }
     }
@@ -875,11 +904,23 @@ export class MemoryDriver implements DataDriver {
     if (limit !== undefined && limit >= 0) rows = rows.slice(0, limit);
 
     let out: Row[];
-    if (count && !groupBy.length) out = [{ [countAlias]: rows.length }];
+    // A projection containing only aggregate functions (and optionally COUNT)
+    // collapses all filtered rows into ONE result row - SQLite's behaviour.
+    const aggregateOnly = !groupBy.length && projections.length > 0 && projections.every((p) => p.fn);
+    if (aggregateOnly) {
+      const projected: Row = {};
+      if (count) projected[countAlias] = rows.length;
+      for (const item of projections) projected[item.alias] = aggregateOf(rows, columnKey(table, item.column) ?? item.column, item.fn!);
+      out = [projected];
+    } else if (count && !groupBy.length) out = [{ [countAlias]: rows.length }];
     else if (star) out = rows.map((row) => ({ ...row }));
     else out = rows.map((row) => {
       const projected: Row = {};
-      for (const item of projections) projected[item.alias] = row[columnKey(table, item.column) ?? item.column];
+      for (const item of projections) {
+        if (groupBy.length && item.fn) projected[item.alias] = row[item.alias];
+        else if (item.fn) projected[item.alias] = aggregateOf(rows, columnKey(table, item.column) ?? item.column, item.fn);
+        else projected[item.alias] = row[columnKey(table, item.column) ?? item.column];
+      }
       if (groupBy.length && count) projected[countAlias] = row[countAlias];
       return projected;
     });

@@ -699,6 +699,35 @@ if (await sqliteAvailable()) {
   await driver.close();
 }
 
+// --- aggregate: groupBy + sum/avg/min/max/count ---------------------------
+{
+  const t = defineTable('agg_items', {
+    id: integer().primaryKey(),
+    team: text().notNull(),
+    score: integer().notNull(),
+  });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(t));
+  await db.agg_items.insert([
+    { team: 'a', score: 10 }, { team: 'a', score: 20 },
+    { team: 'b', score: 5 },
+  ]);
+  const grouped = await db.agg_items.aggregate({
+    groupBy: ['team'], _count: true, _sum: ['score'], _avg: ['score'], _min: ['score'], _max: ['score'],
+  });
+  const a = grouped.find((r: any) => r.team === 'a') as any;
+  assert(a?.count === 2 && a.sum_score === 30 && a.avg_score === 15 && a.min_score === 10 && a.max_score === 20,
+    'aggregate: groupBy with all five functions returns correct values');
+  assert(grouped.length === 2, 'aggregate: one row per group');
+  const filtered = await db.agg_items.aggregate({ where: { team: { eq: 'b' } }, _count: true, _sum: ['score'] });
+  assert((filtered[0] as any).count === 1 && (filtered[0] as any).sum_score === 5, 'aggregate: where filters before grouping');
+  let threw = false;
+  try { await db.agg_items.aggregate({ groupBy: ['no_such_column' as any] }); } catch { threw = true; }
+  assert(threw, 'aggregate: an unknown groupBy column is refused');
+  await driver.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }

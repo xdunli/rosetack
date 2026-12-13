@@ -196,6 +196,29 @@ instead of reopening the database (the same answer SQLite gives: "database is
 not open"). In-flight queries finish first, `closeData()` is idempotent, and an
 injected test driver is not closed by it - the test owns it.
 
+## Aggregates
+
+`$db.<table>.aggregate()` covers `groupBy` with `COUNT`, `SUM`, `AVG`, `MIN`
+and `MAX` - the reporting queries an app otherwise bolts a second ORM onto:
+
+```ts
+const byTeam = await $db.scores.aggregate({
+  groupBy: ['team'],
+  _count: true,
+  _sum: ['score'],
+  _avg: ['score'],
+});
+// [{ team: 'a', count: 3, sum_score: 42, avg_score: 14 }, ...]
+
+const total = await $db.scores.aggregate({
+  where: { published: { eq: true } },
+  _count: true,
+});
+```
+
+Columns are validated against the table definition before they reach SQL, and
+numeric results are returned as numbers by both drivers.
+
 ## Relations and `include`
 
 `$db` loads related rows without an N+1 query loop. A column's

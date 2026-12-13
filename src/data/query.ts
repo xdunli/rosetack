@@ -20,6 +20,17 @@ export interface FindOptions<T extends TableDefinition<any>> {
   include?: IncludeMap;
 }
 
+/** One aggregate in `aggregate()`: `true` for `_count`, a column for the rest. */
+export interface AggregateSpec<T extends TableDefinition<any>> {
+  where?: Where<T>;
+  groupBy?: readonly (keyof T['columns'] & string)[];
+  _count?: boolean | keyof T['columns'] & string;
+  _sum?: readonly (keyof T['columns'] & string)[];
+  _avg?: readonly (keyof T['columns'] & string)[];
+  _min?: readonly (keyof T['columns'] & string)[];
+  _max?: readonly (keyof T['columns'] & string)[];
+}
+
 export interface TableClient<T extends TableDefinition<any>> {
   readonly name: string;
   find(options?: FindOptions<T>): Promise<RowOf<T>[]>;
@@ -29,6 +40,7 @@ export interface TableClient<T extends TableDefinition<any>> {
   update(where: Where<T>, values: InsertOf<T>): Promise<number>;
   delete(where: Where<T>): Promise<number>;
   count(where?: Where<T>): Promise<number>;
+  aggregate(spec?: AggregateSpec<T>): Promise<Record<string, unknown>[]>;
 }
 
 /**
@@ -202,8 +214,47 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
     return Number(rows[0]?.count ?? 0);
   };
 
+  const aggregate = async (spec: AggregateSpec<T> = {}): Promise<Record<string, unknown>[]> => {
+    const def = definition();
+    const selected: string[] = [];
+    const alias = (key: string): string => quoteIdent(key);
+    if (spec.groupBy?.length) {
+      checkColumns(def, name, spec.groupBy as string[]);
+      for (const column of spec.groupBy) selected.push(`${quoteIdent(column)} AS ${alias(column)}`);
+    }
+    if (spec._count) {
+      if (spec._count === true) selected.push('COUNT(*) AS "count"');
+      else {
+        checkColumns(def, name, [spec._count]);
+        selected.push(`COUNT(${quoteIdent(spec._count)}) AS ${alias('count_' + spec._count)}`);
+      }
+    }
+    for (const op of ['_sum', '_avg', '_min', '_max'] as const) {
+      const cols = spec[op];
+      if (!cols?.length) continue;
+      checkColumns(def, name, cols as string[]);
+      for (const column of cols) selected.push(`${op.slice(1).toUpperCase()}(${quoteIdent(column)}) AS ${alias(op.slice(1) + '_' + column)}`);
+    }
+    if (!selected.length) throw new Error(`data.aggregate('${name}'): select at least one aggregate or groupBy column`);
+    const filter = compileWhere(spec.where, columns());
+    const sql = `SELECT ${selected.join(', ')} FROM ${quoteIdent(name)}${filter.sql}`
+      + (spec.groupBy?.length ? ` GROUP BY ${spec.groupBy.map((c) => quoteIdent(c)).join(', ')}` : '');
+    const driver = await getDriver();
+    const rows = await driver.query<Record<string, unknown>>(sql, filter.params);
+    // Both drivers already return numbers for the arithmetic functions; a
+    // driver that returns a string is normalized here so a caller can sum.
+    return rows.map((row) => {
+      const out: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(row)) {
+        out[key] = typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value) ? Number(value) : value;
+      }
+      return out;
+    });
+  };
+
   return {
     name,
+    aggregate,
     find,
     findOne,
     insert: insert as TableClient<T>['insert'],
