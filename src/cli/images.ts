@@ -289,10 +289,13 @@ export function resizeRgba(src: RgbaImage, width: number, height: number): RgbaI
 }
 
 /**
- * AVIF dimensions (ISO-BMFF). A file can carry several `ispe` boxes (the
- * primary image plus thumbnails); the primary image is the largest one, so a
- * plain "first ispe" read would report a thumbnail's size. Returns null when
- * no plausible ispe box is found.
+ * AVIF dimensions (ISO-BMFF). The `ispe` boxes live in `meta`/`iprp`/`ipco`
+ * as properties, associated with items through `ipma`; only the primary
+ * item's (`pitm`) ispe describes the image the browser shows - a thumbnail
+ * property can be larger in area than a wide primary image, so "the first" or
+ * "the largest" ispe is a guess that can be wrong. When the primary item's
+ * association cannot be read, a file with several ispe boxes is skipped
+ * (null: no width/height attributes, never wrong ones) rather than guessed.
  */
 function readAvifSize(filePath: string): { width: number; height: number } | null {
   let fd: number;
@@ -302,24 +305,98 @@ function readAvifSize(filePath: string): { width: number; height: number } | nul
     const read = fs.readSync(fd, buf, 0, buf.length, 0);
     if (read < 32) return null;
     if (buf.toString("latin1", 4, 8) !== "ftyp") return null;
-    let best: { width: number; height: number; area: number } | null = null;
-    let at = buf.indexOf("ispe", 0, "latin1");
-    while (at >= 0) {
-      // ispe box: size(4) type(4) version/flags(4) width(4) height(4)
-      if (at >= 4 && at + 16 <= read) {
-        const size = buf.readUInt32BE(at - 4);
-        if (size >= 20 && at - 4 + size <= read) {
-          const width = buf.readUInt32BE(at + 8);
-          const height = buf.readUInt32BE(at + 12);
-          if (width > 0 && height > 0 && (!best || width * height > best.area)) {
-            best = { width, height, area: width * height };
-          }
-        }
-      }
-      at = buf.indexOf("ispe", at + 4, "latin1");
+    let fileSize = read;
+    try { fileSize = fs.fstatSync(fd).size; } catch { /* keep the read length */ }
+    const primary = avifPrimaryIspe(buf, read, fileSize);
+    if (primary) return primary;
+    // No primary-item association: accept exactly one plausible ispe, and
+    // skip when several compete (one of them is a thumbnail we cannot tell
+    // apart from the main image).
+    const all: Array<{ width: number; height: number }> = [];
+    for (const b of readBoxes(buf, 0, Math.min(read, fileSize))) {
+      if (b.type !== "ispe" || b.bodyStart + 12 > b.end) continue;
+      const width = buf.readUInt32BE(b.bodyStart + 4);
+      const height = buf.readUInt32BE(b.bodyStart + 8);
+      if (width > 0 && height > 0) all.push({ width, height });
     }
-    return best ? { width: best.width, height: best.height } : null;
+    return all.length === 1 ? all[0] : null;
   } catch { return null; } finally { fs.closeSync(fd); }
+}
+
+interface IsoBox {
+  type: string;
+  /** first byte of the payload */
+  bodyStart: number;
+  /** exclusive end of the box */
+  end: number;
+}
+
+/** Walk the sibling boxes in `[start, end)`; a malformed box stops the walk. */
+function* readBoxes(buf: Buffer, start: number, end: number): Generator<IsoBox> {
+  let pos = start;
+  while (pos + 8 <= end) {
+    let size = buf.readUInt32BE(pos);
+    const type = buf.toString("latin1", pos + 4, pos + 8);
+    let header = 8;
+    if (size === 1) {
+      if (pos + 16 > end) return;
+      size = buf.readUInt32BE(pos + 8) * 0x100000000 + buf.readUInt32BE(pos + 12);
+      header = 16;
+    } else if (size === 0) {
+      size = end - pos;
+    }
+    if (size < header || pos + size > end) return;
+    yield { type, bodyStart: pos + header, end: pos + size };
+    pos += size;
+  }
+}
+
+/** The ispe associated with `meta`'s primary item, or null. */
+function avifPrimaryIspe(buf: Buffer, read: number, fileSize: number): { width: number; height: number } | null {
+  let meta: IsoBox | null = null;
+  for (const b of readBoxes(buf, 0, Math.min(read, fileSize))) if (b.type === "meta") { meta = b; break; }
+  if (!meta || meta.end > read) return null;
+  let pitmId = -1;
+  let ipco: IsoBox | null = null;
+  let ipma: IsoBox | null = null;
+  // meta is a FullBox: 4 bytes of version/flags before its children.
+  for (const b of readBoxes(buf, meta.bodyStart + 4, meta.end)) {
+    if (b.type === "pitm") {
+      pitmId = buf[b.bodyStart] === 0 ? buf.readUInt16BE(b.bodyStart + 4) : buf.readUInt32BE(b.bodyStart + 4);
+    } else if (b.type === "iprp") {
+      for (const p of readBoxes(buf, b.bodyStart, b.end)) {
+        if (p.type === "ipco") ipco = p;
+        else if (p.type === "ipma") ipma = p;
+      }
+    }
+  }
+  if (pitmId < 0 || !ipco || !ipma) return null;
+  // ipco properties are numbered from 1 in file order.
+  const props: Array<{ width: number; height: number } | null> = [null];
+  for (const p of readBoxes(buf, ipco.bodyStart, ipco.end)) {
+    props.push(p.type === "ispe" && p.bodyStart + 12 <= p.end
+      ? { width: buf.readUInt32BE(p.bodyStart + 4), height: buf.readUInt32BE(p.bodyStart + 8) }
+      : null);
+  }
+  // ipma: FullBox; per entry item_ID, association_count, then each association
+  // (1 byte, or 2 when flags bit 0 is set; the top bit marks "essential").
+  const version = buf[ipma.bodyStart];
+  const wide = (buf.readUIntBE(ipma.bodyStart + 1, 3) & 1) !== 0;
+  let pos = ipma.bodyStart + 4;
+  const entries = buf.readUInt32BE(pos);
+  pos += 4;
+  for (let e = 0; e < entries && pos < ipma.end; e++) {
+    const itemId = version < 1 ? buf.readUInt16BE(pos) : buf.readUInt32BE(pos);
+    pos += version < 1 ? 2 : 4;
+    const count = buf[pos++];
+    for (let a = 0; a < count && pos < ipma.end; a++) {
+      const assoc = wide ? buf.readUInt16BE(pos) : buf[pos];
+      pos += wide ? 2 : 1;
+      const index = assoc & (wide ? 0x7fff : 0x7f);
+      if (itemId === pitmId && props[index]) return props[index];
+    }
+  }
+  return null;
 }
 
 /** Dimensions for any supported bitmap (AVIF has no header reader in image-size). */

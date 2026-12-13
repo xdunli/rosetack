@@ -165,23 +165,49 @@ function insertChunk(png: Buffer, type: string, body: Buffer, total: number): Bu
   const rgb = decodePng(rgbPng);
   assert(!!rgb && rgb.data[3] === 0 && rgb.data[7] === 255, "colorType 2 tRNS colour key decodes to alpha");
 
-  // AVIF with several `ispe` boxes (a thumbnail first): the primary image is
-  // the largest, not the first box.
-  const ispe = (w: number, h: number): Buffer => {
-    const box = Buffer.alloc(20);
-    box.writeUInt32BE(20, 0); box.write("ispe", 4, "latin1");
-    box.writeUInt32BE(w, 12); box.writeUInt32BE(h, 16);
-    return box;
+  // AVIF `ispe` boxes are properties associated with items; only the primary
+  // item's (pitm + ipma) box describes the shown image. A thumbnail can have a
+  // bigger area than a wide primary image, so neither "first" nor "largest" is
+  // a safe guess.
+  const isoBox = (type: string, body: Buffer): Buffer => {
+    const head = Buffer.alloc(8);
+    head.writeUInt32BE(8 + body.length, 0); head.write(type, 4, "latin1");
+    return Buffer.concat([head, body]);
   };
-  const avifFile = path.join(tmp, "multi-ispe.avif");
-  fs.writeFileSync(avifFile, Buffer.concat([
-    Buffer.from([0, 0, 0, 16]), Buffer.from("ftypavif", "latin1"), Buffer.from([0, 0, 0, 0]),
-    ispe(32, 32),
-    ispe(800, 600),
-  ]));
-  const avifDims = readImageDims(avifFile);
+  const ispe = (w: number, h: number): Buffer => {
+    const body = Buffer.alloc(12);
+    body.writeUInt32BE(w, 4); body.writeUInt32BE(h, 8);
+    return isoBox("ispe", body);
+  };
+  const ftyp = Buffer.concat([Buffer.from([0, 0, 0, 16]), Buffer.from("ftypavif", "latin1"), Buffer.from([0, 0, 0, 0])]);
+  const avifWith = (primary: number, props: Buffer[], assoc: number[][], extraItems: number[] = [1]): Buffer => {
+    const ipco = isoBox("ipco", Buffer.concat(props));
+    const entries = [1, ...extraItems].map((id, k) => {
+      const count = Buffer.from([assoc[k].length]);
+      const bytes = Buffer.concat(assoc[k].map((a) => Buffer.from([a])));
+      return Buffer.concat([Buffer.from([0, id]), count, bytes]);
+    });
+    const ipma = isoBox("ipma", Buffer.concat([Buffer.from([0, 0, 0, 0]), Buffer.from([0, 0, 0, entries.length]), ...entries]));
+    const pitm = isoBox("pitm", Buffer.from([0, 0, 0, 0, 0, primary]));
+    return Buffer.concat([ftyp, isoBox("meta", Buffer.concat([Buffer.from([0, 0, 0, 0]), pitm, isoBox("iprp", Buffer.concat([ipco, ipma]))]))]);
+  };
+  // item 1 is primary, associated with property 2 (800x600); item 2 has a
+  // bigger-area thumbnail (900x900) it is not shown for.
+  const primaryAvif = path.join(tmp, "primary.avif");
+  fs.writeFileSync(primaryAvif, avifWith(1, [ispe(32, 32), ispe(800, 600), ispe(900, 900)], [[2], [3]], [2]));
+  const avifDims = readImageDims(primaryAvif);
   assert(!!avifDims && avifDims.width === 800 && avifDims.height === 600,
-    "AVIF with multiple ispe boxes reports the primary (largest) image");
+    "AVIF reports the primary item's ispe, not a larger thumbnail's");
+  // No pitm/ipma at all and two ispe boxes: ambiguous, so skipped (null), never
+  // a guess.
+  const ambiguous = path.join(tmp, "ambiguous.avif");
+  fs.writeFileSync(ambiguous, Buffer.concat([ftyp, ispe(32, 32), ispe(800, 600)]));
+  assert(readImageDims(ambiguous) === null, "an AVIF with several unassociated ispe boxes is skipped");
+  // A single ispe with no meta box is still readable (a bare still image).
+  const lone = path.join(tmp, "lone.avif");
+  fs.writeFileSync(lone, Buffer.concat([ftyp, ispe(640, 480)]));
+  const loneDims = readImageDims(lone);
+  assert(!!loneDims && loneDims.width === 640 && loneDims.height === 480, "a single-ispe AVIF still reports its size");
 }
 
 // ------------------------------------------------------------ build: variants + manifest
