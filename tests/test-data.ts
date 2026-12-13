@@ -728,6 +728,22 @@ if (await sqliteAvailable()) {
   await driver.close();
 }
 
+// --- raw query escape hatch -----------------------------------------------
+{
+  const t = defineTable('raw_items', { id: integer().primaryKey(), name: text().notNull() });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(t));
+  await db.raw_items.insert([{ name: 'a' }, { name: 'b' }]);
+  const rows = await db.query<{ name: string }>('SELECT name FROM raw_items WHERE name = ?', ['b']);
+  assert(rows.length === 1 && rows[0].name === 'b', '$db.query runs parameterized raw SQL');
+  const result = await db.execute('UPDATE raw_items SET name = ? WHERE name = ?', ['z', 'a']);
+  assert(result.changes === 1, '$db.execute reports the changed rows');
+  const after = await db.raw_items.find({ where: { name: { eq: 'z' } } });
+  assert(after.length === 1, 'the raw update is visible to the typed client');
+  await driver.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }

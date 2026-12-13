@@ -196,6 +196,18 @@ instead of reopening the database (the same answer SQLite gives: "database is
 not open"). In-flight queries finish first, `closeData()` is idempotent, and an
 injected test driver is not closed by it - the test owns it.
 
+## Raw SQL
+
+`$db.query` and `$db.execute` are the escape hatch for SQL the builder cannot
+express. Values are still bound parameters:
+
+```ts
+const rows = await $db.query<{ n: number }>('SELECT COUNT(*) AS n FROM posts WHERE draft = ?', [0]);
+await $db.execute('UPDATE posts SET views = views + 1 WHERE id = ?', [id]);
+```
+
+Both run inside `$db.transaction` like any other call.
+
 ## Aggregates
 
 `$db.<table>.aggregate()` covers `groupBy` with `COUNT`, `SUM`, `AVG`, `MIN`

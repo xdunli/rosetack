@@ -62,6 +62,11 @@ export type DbClient = RegistryClient & {
   /** Run `fn` atomically: a throw rolls every write back. The callback's `db`
    *  stays inside the transaction, so its queries cannot escape it. */
   transaction<T>(fn: (db: DbClient) => T | Promise<T>): Promise<T>;
+  /** Raw SQL escape hatch, parameterized (`?` placeholders). Use it for the
+   *  query the builder cannot express; values never enter the SQL string. */
+  query<R = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<R[]>;
+  /** Raw non-SELECT statement (DDL, a hand-written UPDATE). */
+  execute(sql: string, params?: readonly unknown[]): Promise<{ changes: number; lastInsertRowid: number | bigint | null }>;
 };
 
 function definitionOf<T extends TableDefinition<any>>(name: string): T | undefined {
@@ -272,6 +277,16 @@ export function makeDbClient(getDriver: () => Promise<DataDriver>): DbClient {
     transaction: async <T>(fn: (db: DbClient) => T | Promise<T>): Promise<T> => {
       const driver = await getDriver();
       return driver.transaction(async (tx) => fn(makeDbClient(() => Promise.resolve(tx))));
+    },
+    // The raw escape hatch. Values are still bound parameters - only the SQL
+    // text is the caller's, which is the point of an escape hatch.
+    query: async <R = Record<string, unknown>>(sql: string, params?: readonly unknown[]): Promise<R[]> => {
+      const driver = await getDriver();
+      return driver.query<R>(sql, params);
+    },
+    execute: async (sql: string, params?: readonly unknown[]) => {
+      const driver = await getDriver();
+      return driver.execute(sql, params);
     },
   };
   return new Proxy(target as unknown as DbClient, {
