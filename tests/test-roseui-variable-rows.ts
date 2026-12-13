@@ -12,7 +12,7 @@
  */
 import * as assert from 'node:assert/strict';
 import { buildScene } from '../src/roseui/scene.ts';
-import { layoutScene } from '../src/roseui/layout.ts';
+import { layoutScene, hitTest } from '../src/roseui/layout.ts';
 import { paintScene } from '../src/roseui/paint.ts';
 import { roseTheme } from '../src/roseui/index.ts';
 import { roseList, roseListItem, roseScaffold, roseText } from '../src/roseui/widgets.ts';
@@ -119,6 +119,23 @@ ok('content extent reflects measured rows after one frame', () => {
   const extent = lay.contentH[1]!;
   assert.ok(extent < 60 * 500, 'the extent is below the fixed estimate times the rows: ' + extent);
   assert.ok(extent > 60 * 10, 'it still spans every row: ' + extent);
+});
+
+ok('a scrolled variable row is still hit-testable', () => {
+  const row = (i: number) => roseListItem({ key: 'r' + i, action: 'go' + i }, roseText({ text: 'Row ' + i, font: 'body' }));
+  const tree = roseScaffold({}, roseList({
+    key: 'feed', width: 400, height: 600, itemExtent: 50, overscan: 2, variableRows: true,
+  } as never, ...Array.from({ length: 200 }, (_, i) => row(i)) as never) as never);
+  const scene = buildScene(tree, theme);
+  const lay = layoutScene(scene, { ...viewport, scrollY: 400 }, measure);
+  let target = -1;
+  for (let r = scene.firstChild[1]!; r !== -1 && target < 0; r = scene.nextSibling[r]) {
+    if (lay.visible[r] && lay.box[r * 4 + 3]! > 0) target = r;
+  }
+  assert.ok(target >= 0, 'a visible row exists');
+  const cx = lay.box[target * 4]! + lay.box[target * 4 + 2]! / 2;
+  const cy = lay.box[target * 4 + 1]! + lay.box[target * 4 + 3]! / 2;
+  assert.equal(hitTest(lay, scene, cx, cy), target, 'the hit is the row painted under the pointer');
 });
 
 ok('a fixed row list stays byte-identical to the original path', () => {
