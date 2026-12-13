@@ -631,6 +631,14 @@ export function scanImageTagRanges(template: string): ImageTagRange[] {
     while (i < template.length) {
       const c = template[i];
       if (quote) {
+        // A `{expr}` inside a quoted value is still an expression: its strings
+        // may hold the quote char or `>` (`alt="{a ? ">" : "<"}"`). An
+        // unclosed brace is literal text, as it is everywhere else in a Rose
+        // template.
+        if (c === "{") {
+          const end = scanExprEnd(template, i);
+          if (end > 0) { i = end; continue; }
+        }
         if (c === quote) quote = null;
         i++;
         continue;
@@ -654,19 +662,85 @@ export function scanImageTagRanges(template: string): ImageTagRange[] {
 /** End (exclusive) of a `{...}` block, string-aware; -1 when unbalanced. */
 function scanExprEnd(text: string, start: number): number {
   let depth = 0;
-  let quote: string | null = null;
-  for (let i = start; i < text.length; i++) {
+  let i = start;
+  while (i < text.length) {
     const c = text[i];
-    if (quote) {
-      if (c === "\\") { i++; continue; }
-      if (c === quote) quote = null;
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < text.length && text[i] !== q) { if (text[i] === "\\") i++; i++; }
+      i++;
       continue;
     }
-    if (c === '"' || c === "'" || c === "`") { quote = c; continue; }
+    if (c === "`") {
+      i = skipTemplateEnd(text, i);
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "/") {
+      const nl = text.indexOf("\n", i + 2);
+      i = nl < 0 ? text.length : nl + 1;
+      continue;
+    }
+    if (c === "/" && text[i + 1] === "*") {
+      const close = text.indexOf("*/", i + 2);
+      i = close < 0 ? text.length : close + 2;
+      continue;
+    }
+    if (c === "/" && exprRegexStart(text, i)) {
+      i = skipRegexEnd(text, i);
+      continue;
+    }
     if (c === "{") depth++;
     else if (c === "}") { depth--; if (depth === 0) return i + 1; }
+    i++;
   }
   return -1;
+}
+
+/** End (exclusive) of a template literal starting at `` ` ``, including `${...}` holes. */
+function skipTemplateEnd(text: string, start: number): number {
+  let i = start + 1;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "`") return i + 1;
+    if (c === "$" && text[i + 1] === "{") {
+      const end = scanExprEnd(text, i + 1);
+      i = end < 0 ? text.length : end;
+      continue;
+    }
+    i++;
+  }
+  return text.length;
+}
+
+/** True when the `/` at `i` starts a regex literal (a `}` or quote inside it is data). */
+function exprRegexStart(text: string, i: number): boolean {
+  if (text[i + 1] === "/" || text[i + 1] === "*") return false;
+  let b = i - 1;
+  while (b >= 0 && /\s/.test(text[b])) b--;
+  if (b < 0) return true;
+  if ("(,=:[!&|?{};+-*%~^<>".includes(text[b])) return true;
+  let e = b;
+  while (e >= 0 && /[\w$]/.test(text[e])) e--;
+  return ["return", "typeof", "case", "in", "of", "new", "delete", "void", "do", "else", "instanceof", "yield", "await"].includes(text.slice(e + 1, b + 1));
+}
+
+/** End (exclusive) of a regex literal starting at `/`; the caller checked it is one. */
+function skipRegexEnd(text: string, start: number): number {
+  let i = start + 1;
+  let inClass = false;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "\\") { i += 2; continue; }
+    if (c === "\n") return i; // not a regex after all: stop at the line end
+    if (inClass) { if (c === "]") inClass = false; }
+    else if (c === "[") inClass = true;
+    else if (c === "/") { i++; break; }
+    i++;
+  }
+  while (i < text.length && /[dgimsuvy]/.test(text[i])) i++;
+  return i;
 }
 
 interface TagAttr {
@@ -674,6 +748,34 @@ interface TagAttr {
   value: string | null;
   /** source text of the whole attribute (name + `=value`) */
   raw: string;
+  /** source range of the attribute inside the tag */
+  start: number;
+  end: number;
+}
+
+/** One attribute of a parsed `<img>` tag (source range included). */
+export interface ParsedImgAttr {
+  name: string;
+  value: string | null;
+  start: number;
+  end: number;
+}
+
+/**
+ * Parse an `<img>`/`<Img>` tag into its attributes with source ranges.
+ * Returns null when the tag cannot be accounted for byte for byte (an
+ * unbalanced quote/brace); callers then leave it untouched. This is the one
+ * parser for tag rewriting and src inlining: a regex over the raw tag finds
+ * `src="..."` inside another attribute's value.
+ */
+export function parseImgTag(tag: string): { name: string; attrs: ParsedImgAttr[]; valid: boolean } | null {
+  const parsed = parseTagAttrs(tag);
+  if (!parsed.name) return null;
+  return {
+    name: parsed.name,
+    attrs: parsed.attrs.map((a) => ({ name: a.name, value: a.value, start: a.start, end: a.end })),
+    valid: parsed.valid && parsed.rebuilt === tag,
+  };
 }
 
 /**
@@ -712,8 +814,18 @@ function parseTagAttrs(tag: string): { name: string; attrs: TagAttr[]; tail: str
       while (j < tag.length && /\s/.test(tag[j])) j++;
       const q = tag[j];
       if (q === '"' || q === "'") {
-        const close = tag.indexOf(q, j + 1);
-        if (close < 0) return { name: head[1], attrs, tail, valid: false, rebuilt };
+        // The quoted value may contain `{expr}` holes whose strings hold the
+        // same quote char (`alt="{a ? ">" : "<"}"`), so the closing quote is
+        // the first one OUTSIDE a balanced brace, not the first one anywhere.
+        let close = j + 1;
+        while (close < tag.length && tag[close] !== q) {
+          if (tag[close] === "{") {
+            const end = scanExprEnd(tag, close);
+            if (end > 0) { close = end; continue; }
+          }
+          close++;
+        }
+        if (close >= tag.length) return { name: head[1], attrs, tail, valid: false, rebuilt };
         value = tag.slice(j + 1, close);
         i = close + 1;
       } else if (q === "{") {
@@ -729,7 +841,7 @@ function parseTagAttrs(tag: string): { name: string; attrs: TagAttr[]; tail: str
         i = k;
       }
     }
-    if (name) attrs.push({ name, value, raw: tag.slice(nameStart, i) });
+    if (name) attrs.push({ name, value, raw: tag.slice(nameStart, i), start: nameStart, end: i });
     rebuilt += tag.slice(nameStart, i);
   }
   return { name: head[1], attrs, tail, valid: rebuilt === tag, rebuilt };
@@ -859,7 +971,7 @@ function rewriteOne(tag: string, ctx: ImageRewriteContext, firstScreen: boolean)
   const set = (name: string, value: string): void => {
     const existing = attrOf(attrs, name);
     if (existing) existing.raw = `${existing.name}="${value}"`;
-    else attrs.push({ name, value, raw: `${name}="${value}"` });
+    else attrs.push({ name, value, raw: `${name}="${value}"`, start: -1, end: -1 });
   };
   // A CDN origin rewrites every generated URL; the file still deploys under
   // dist/ so the CDN can pull it. An empty cdn leaves the URLs untouched.

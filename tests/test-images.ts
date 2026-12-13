@@ -443,6 +443,18 @@ fs.writeFileSync(path.join(project, "rosetack.config.js"),
   assert(exprOut.startsWith(`<img src="/hero.png" on:click={() => go('}')} alt="x"`), "a '}' inside an expression string keeps the handler intact");
   assert(/srcset="/.test(exprOut), "the tag still gets its srcset");
 
+  // A `{expr}` hole inside a quoted value is an expression: its own strings may
+  // hold the quote char or `>` without ending the attribute or the tag.
+  for (const tag of [
+    `<img src="/hero.png" alt="{href("x")}">`,
+    `<img src="/hero.png" alt="{a ? ">" : "<"}">`,
+    `<img src="/hero.png" alt='{cond ? "y" : "n"}'>`,
+    `<img src="/hero.png" on:click={() => { if (x) return \`}\`; }}>`,
+  ]) {
+    const out = rewriteImgTags(tag, ctx);
+    assert(out.startsWith(tag.slice(0, tag.lastIndexOf(">"))), `a nested quote inside a {expr} keeps the tag intact: ${tag}`);
+  }
+
   // Unparseable tags are returned byte-identical (the safety net).
   const odd = `<img src="/hero.png" alt="unbalanced>`;
   assert(rewriteImgTags(odd, ctx) === odd, "a tag the parser cannot rebuild exactly is returned unchanged");
@@ -500,6 +512,40 @@ fs.writeFileSync(path.join(project, "rosetack.config.js"),
   const offVariants = fs.readdirSync(path.join(offOut, "public")).filter((f) => /^hero\.w\d+\.[0-9a-z]{12}\.png$/.test(f));
   assert(offVariants.length === 0, "images: false emits no variant files");
   assert(fs.existsSync(path.join(offOut, "public", "hero.png")), "images: false keeps the original");
+}
+
+// ------------------------------------------------------------ inline: the src attribute is parsed, not regexed
+
+{
+  const inlineProject = path.join(tmp, "app-inline");
+  const inlinePublic = path.join(inlineProject, "public");
+  fs.mkdirSync(path.join(inlineProject, "src", "pages"), { recursive: true });
+  fs.mkdirSync(inlinePublic, { recursive: true });
+  writePng(path.join(inlinePublic, "tiny.png"), 8, 8);
+  writePng(path.join(inlinePublic, "other.png"), 9, 9);
+  // The first `src="..."`-shaped text sits inside another attribute's value:
+  // only the real src attribute may be read (and inlined).
+  fs.writeFileSync(path.join(inlineProject, "src", "pages", "index.rose"), `<img alt='x src="/tiny.png" y' src="/other.png">
+<img data-x="src=/tiny.png" src="/other.png">
+<img src="/../../secret-inline.png" alt="escape">
+`);
+  // A file outside public/ that an escaping src would name.
+  writePng(path.join(tmp, "secret-inline.png"), 4, 4);
+  fs.writeFileSync(path.join(inlineProject, "rosetack.config.js"),
+    `export const images = { widths: [320] };\nexport default [];\n`);
+  const inlineOut = path.join(inlineProject, "dist");
+  await buildProject(inlineProject, inlineOut, { quiet: true, cache: false });
+  const inlineServer = await import(pathToFileURL(path.join(inlineOut, "server.js")).href);
+  const inlineHtml = (await inlineServer.renderPage("/")).html as string;
+  const inlineLines = inlineHtml.split("\n");
+  assert(inlineLines[0].includes(`alt='x src="/tiny.png" y'`) && /src="data:image\/png;base64,/.test(inlineLines[0]),
+    "a src-shaped string inside another attribute is never inlined");
+  assert(inlineLines[1].includes(`data-x="src=/tiny.png"`) && /src="data:image\/png;base64,/.test(inlineLines[1]),
+    "an attribute value is never rewritten by the inliner");
+  assert(inlineLines.filter((l) => /src="data:image\/png/.test(l)).length === 2,
+    "the real src of each tag is the one inlined");
+  assert(inlineLines[2].includes(`src="/../../secret-inline.png"`) && !/data:/.test(inlineLines[2]),
+    "an escaping src is never inlined");
 }
 
 cleanupTmp(tmp, "test-images");

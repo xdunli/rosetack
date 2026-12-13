@@ -47,7 +47,7 @@ export { resolveProjectLayers } from './layers.js';
 export type { ProjectLayers, LayerFile, LayerRoot, LayerSpec } from './layers.js';
 import type { PwaInput } from '../pwa.js';
 import type { ImagesConfig } from '../cli/images.js';
-import { resolveImagesConfig, processPublicImages, detectEncoders, lowerImgTags, type ImageVariant, rewriteImgTags, scanImageTagRanges } from '../cli/images.js';
+import { resolveImagesConfig, processPublicImages, detectEncoders, lowerImgTags, parseImgTag, resolveInside, type ImageVariant, rewriteImgTags, scanImageTagRanges } from '../cli/images.js';
 
 const COMPONENT_RE = /<script>([\s\S]*?)<\/script>/;
 // `<script lang="ts">` and friends are page code too - and used to LEAK into the rendered
@@ -6955,16 +6955,17 @@ function listImageVariants(publicDir: string, url: string): Array<{ url: string;
   return out.sort((a, b) => a.width - b.width);
 }
 
-const __imgReadCache = new Map<string, { mtime: number; buffer: Buffer; dims: { width: number; height: number } | null }>();
+const __imgReadCache = new Map<string, { mtime: number; size: number; buffer: Buffer; dims: { width: number; height: number } | null }>();
 function cachedImageRead(filePath: string): { buffer: Buffer; dims: { width: number; height: number } | null } | null {
   let st: fs.Stats;
   try { st = fs.statSync(filePath); } catch { return null; }
   const hit = __imgReadCache.get(filePath);
-  if (hit && hit.mtime === st.mtimeMs) return { buffer: hit.buffer, dims: hit.dims };
+  // size too: an atomic replace can keep the mtime's coarse resolution.
+  if (hit && hit.mtime === st.mtimeMs && hit.size === st.size) return { buffer: hit.buffer, dims: hit.dims };
   let buffer: Buffer;
   try { buffer = fs.readFileSync(filePath); } catch { return null; }
   const dims = readImageSize(filePath);
-  const entry = { mtime: st.mtimeMs, buffer, dims };
+  const entry = { mtime: st.mtimeMs, size: st.size, buffer, dims };
   __imgReadCache.set(filePath, entry);
   return { buffer, dims: entry.dims };
 }
@@ -6994,42 +6995,46 @@ function inlineImages(template: string, publicDir: string, images: Required<Imag
 
 /** Resolve a public URL to a file inside publicDir; null when it escapes it. */
 function resolvePublicFile(publicDir: string, url: string): string | null {
-  const rel = url.replace(/^\/public(?=\/)/, "").replace(/^\//, "");
-  const root = path.resolve(publicDir);
-  const full = path.resolve(root, rel);
-  const prefix = root.endsWith(path.sep) ? root : root + path.sep;
-  return full === root || full.startsWith(prefix) ? full : null;
+  return resolveInside(publicDir, url.replace(/^\/public(?=\/)/, "").replace(/^\//, ""));
 }
 
 function inlineOne(tag: string, publicDir: string, images: Required<ImagesConfig> | null): string {
-  const src = tag.match(/\bsrc="(\/[^"{}]+)"/);
-  if (!src) return tag;
+  const parsed = parseImgTag(tag);
+  if (!parsed || !parsed.valid) return tag;
+  const srcAttr = parsed.attrs.find((a) => a.name.toLowerCase() === "src");
+  // Only a static root-relative URL names a public file; `{expr}`, a relative
+  // path or a remote URL is not ours to read.
+  if (!srcAttr || !srcAttr.value || !srcAttr.value.startsWith("/") || srcAttr.value.startsWith("//") ||
+    /[{}]/.test(srcAttr.value)) return tag;
+  const srcUrl = srcAttr.value;
   // `/../../secret.png` must never resolve (and inline) a file outside public/.
-  const filePath = resolvePublicFile(publicDir, src[1]);
+  const filePath = resolvePublicFile(publicDir, srcUrl);
   if (!filePath) return tag;
-  const ext = path.extname(src[1]).toLowerCase();
+  const ext = path.extname(srcUrl).toLowerCase();
   const mime = IMG_MIME[ext];
   if (!mime) return tag;
-  const rel = src[1].replace(/^\/public(?=\/)/, "");
+  const rel = srcUrl.replace(/^\/public(?=\/)/, "");
   const read = cachedImageRead(filePath);
   if (!read) return tag;
   const file = read.buffer;
-  const authorDims = /\swidth=/.test(tag) || /\sheight=/.test(tag);
+  const authorDims = parsed.attrs.some((a) => /^(width|height)$/i.test(a.name));
   const dims = authorDims ? null : read.dims;
+  // The tag may be <Img> (lowered later), so reopen it by its parsed name.
   const withDims = (t: string): string =>
-    dims ? t.replace(/<img\b/, `<img width="${dims.width}" height="${dims.height}"`) : t;
+    dims ? t.replace(new RegExp(`^<${parsed.name}\\b`), `<${parsed.name} width="${dims.width}" height="${dims.height}"`) : t;
   const inlineMax = ext === '.svg' ? INLINE_SVG_MAX : (images?.inlineMax ?? INLINE_IMG_MAX);
   if (file.length > inlineMax) {
-    const hasSS = /\ssrcset=/.test(tag) || /\ssizes=/.test(tag);
+    const hasSS = parsed.attrs.some((a) => /^(srcset|sizes)$/i.test(a.name));
     const variants = hasSS ? [] : listImageVariants(publicDir, rel);
     if (!variants.length) return withDims(tag);
     const srcset = variants.map((v) => `${v.url} ${v.width}w`).join(', ');
-    return withDims(tag.replace(/<img\b/, `<img srcset="${srcset}"`));
+    return withDims(tag.replace(new RegExp(`^<${parsed.name}\\b`), `<${parsed.name} srcset="${srcset}"`));
   }
   const uri = ext === '.svg'
     ? `data:image/svg+xml,${file.toString('utf-8').replace(/%/g, '%25').replace(/#/g, '%23').replace(/\{/g, '%7B').replace(/\}/g, '%7D').replace(/"/g, '%22').replace(/&/g, '%26')}`
     : `data:${mime};base64,${file.toString('base64')}`;
-  return withDims(tag.replace(src[0], `src="${uri}"`));
+  const replacement = `src="${uri}"`;
+  return withDims(tag.slice(0, srcAttr.start) + replacement + tag.slice(srcAttr.end));
 }
 
 /**
