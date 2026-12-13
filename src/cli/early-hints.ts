@@ -25,15 +25,19 @@ export function earlyHintLinks(html: string): string[] {
   }
   // The LCP image: an <img> the page marked as the priority image is the one
   // the browser should fetch alongside the HTML, not after it parses the tag.
-  // Only a same-origin URL is hinted - a cross-origin hint without crossorigin
-  // is ignored by the browser anyway, and hinting one is noise.
+  // A same-origin path or an absolute http(s) URL (a CDN). An image preload
+  // without `crossorigin` is reused by a plain <img> whatever its origin, so a
+  // CDN-hosted LCP image is worth hinting; a protocol-relative or data: URL is
+  // not.
   for (const m of html.matchAll(/<img[^>]*>/g)) {
     const tag = m[0];
     // A real attribute, not `data-fetchpriority` or `x-fetchpriority`: the name
     // must start at whitespace and be followed by `=`.
     if (!/(?:^|\s)fetchpriority=["']high["']/i.test(tag)) continue;
     const src = /\ssrc=["']([^"']+)["']/.exec(tag)?.[1];
-    if (!src || !src.startsWith('/') || src.startsWith('//')) continue;
+    if (!src) continue;
+    const usable = (src.startsWith('/') && !src.startsWith('//')) || /^https?:\/\//.test(src);
+    if (!usable) continue;
     add(`<${src}>; rel=preload; as=image`);
   }
   return links;

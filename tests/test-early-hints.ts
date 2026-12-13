@@ -26,7 +26,12 @@ assert(links.includes('</client.js>; rel=preload; as=script'), 'the module scrip
 assert(links.includes('</styles.css>; rel=preload; as=style'), 'the stylesheet is hinted');
 assert(links.includes('</hero.png>; rel=preload; as=image'), 'the priority image is hinted');
 assert(!links.some((l) => l.includes('/later.png')), 'a lazy image is not hinted');
-assert(!links.some((l) => l.includes('cdn.example')), 'a cross-origin image is not hinted');
+assert(links.some((l) => l.includes('https://cdn.example/x.png') && l.includes('as=image')), 'a priority CDN image is hinted (as=image, no crossorigin)');
+// A protocol-relative URL is not a fetch the browser can start from a hint.
+{
+  const protoRel = earlyHintLinks('<img src="//cdn.example/y.png" fetchpriority="high">');
+  assert(protoRel.length === 0, 'a protocol-relative image is not hinted');
+}
 assert(new Set(links).size === links.length, 'no link is repeated');
 
 // An image in single quotes and with the attribute order reversed.
