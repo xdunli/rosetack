@@ -460,6 +460,19 @@ const scaffoldBuilt = await run(['build'], scaffoldDir);
 assert(scaffoldBuilt.code === 0, 'the scaffolded project builds from its own directory');
 const scaffoldHtml = fs.readFileSync(path.join(scaffoldDir, 'dist', 'index.html'), 'utf-8');
 assert(scaffoldHtml.includes('Increment'), 'the scaffolded document carries its page');
+// A template copy must not carry build residue: a stale compile cache in a
+// fresh project is the kind of bug that takes a day to trace.
+{
+  const tplDir = path.join(tmp, 'tpl-app');
+  const made = await run(['new', tplDir, '--template', 'admin'], REPO);
+  assert(made.code === 0, 'rosetack new --template admin exits 0');
+  const walk = (d) => fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => {
+    const full = path.join(d, e.name);
+    return e.isDirectory() ? walk(full) : [full];
+  });
+  const files = walk(tplDir);
+  assert(!files.some((f) => /[\\/]\.rosetack([\\/]|$)|[\\/]\.rosetack-build[\\/]/.test(f)), 'the template copy carries no .rosetack cache or build output');
+}
 assert((scaffoldHtml.match(/<script/g) || []).length === 2, 'the scaffolded page ships the state script and the inlined bundle (its click handler needs the client)');
 assert(fs.existsSync(path.join(scaffoldDir, 'rosetack-env.d.ts')), 'the scaffold carries the env reference');
 assert(fs.readFileSync(path.join(scaffoldDir, 'rosetack-env.d.ts'), 'utf8').includes('reference types="rosetack"'), 'the env reference points at the package');
