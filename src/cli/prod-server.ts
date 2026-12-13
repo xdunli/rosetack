@@ -901,6 +901,9 @@ function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathna
         ? 'public, max-age=31536000, immutable'
         : 'public, max-age=3600',
   );
+  // RFC 9111 Age: how long this representation has existed. A CDN that just
+  // fetched a baked document must not count its own cache window from zero.
+  if (isEntryDoc) res.setHeader('Age', String(Math.max(0, Math.floor((Date.now() - entry.mtimeMs) / 1000))));
   if (ifNoneMatch(req.headers['if-none-match'], entry.etag) || (!req.headers['if-none-match'] && ifModifiedSince(req.headers['if-modified-since'], entry.mtimeMs))) {
     res.statusCode = 304;
     res.end();
