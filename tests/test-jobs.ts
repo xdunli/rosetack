@@ -624,4 +624,31 @@ function sqliteStore(file: string): SqliteJobStore | null {
   assert(off.enabled === false, 'ROSETACK_JOBS=0 disables the worker');
 }
 
+// 10: `rosetack jobs` inspects the on-disk queue without a worker.
+{
+  const { spawnSync } = await import('node:child_process');
+  const fsx = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'rosetack-jobs-cli-'));
+  try {
+    mkdirSync(join(dir, 'src', 'pages'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'j', private: true }));
+    mkdirSync(join(dir, '.rosetack'), { recursive: true });
+    const { SqliteJobStore } = await import('../src/cli/jobs.ts');
+    const store = SqliteJobStore.open(join(dir, '.rosetack', 'jobs.db'));
+    const now = Date.now();
+    store.enqueue({ name: 'cli-demo', payload: { x: 1 }, maxAttempts: 3, timeoutMs: 1000, runAt: now }, now, 'j_cli_1');
+    store.close();
+    const cli = join(process.cwd(), 'src', 'cli', 'index.ts');
+    const tsxCli = join(process.cwd(), 'node_modules', 'tsx', 'dist', 'cli.mjs');
+    const out = spawnSync(process.execPath, [tsxCli, cli, 'jobs', dir], { encoding: 'utf8', timeout: 60_000 });
+    assert(out.status === 0 && /queued 1/.test(out.stdout), `the jobs command reports the queue (${(out.stdout || out.stderr).split('\n')[1] ?? ''})`);
+    assert(out.stdout.includes('cli-demo'), 'it lists the queued job by name');
+    const asJson = spawnSync(process.execPath, [tsxCli, cli, 'jobs', dir, '--json'], { encoding: 'utf8', timeout: 60_000 });
+    const parsed = JSON.parse(asJson.stdout.trim().split('\n').slice(asJson.stdout.trim().indexOf('{') >= 0 ? 0 : -1).join('\n'));
+    assert(parsed.stats.total === 1 && parsed.recent[0].name === 'cli-demo', 'the --json form is machine-readable');
+  } finally {
+    try { fsx.rmSync(dir, { recursive: true, force: true }); } catch { /* windows lock */ }
+  }
+}
+
 console.log(`\nAll background-job checks passed - ${checks} assertions.`);

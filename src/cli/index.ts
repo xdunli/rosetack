@@ -3843,6 +3843,58 @@ async function routesCmd(): Promise<void> {
   }
 }
 
+/** `rosetack jobs [dir] [--json]`: inspect the durable job queue on disk
+ *  without starting a worker. Reads `.rosetack/jobs.db` (or the configured
+ *  file) and prints the per-status counts, the most recent rows and the cron
+ *  leases. A missing or empty file is a plain message, not an error. */
+async function jobsCmd(): Promise<void> {
+  const dirArg = argv.slice(1).find((a) => a && !a.startsWith('-'));
+  const root = path.resolve(dirArg ?? '.');
+  const { SqliteJobStore, resolveJobsConfig } = await import('./jobs.js');
+  let config: any = {};
+  try { config = await loadConfig(root); } catch { /* no config: defaults */ }
+  const cfg = resolveJobsConfig(config.jobs as any, root, process.env);
+  if (!cfg.enabled) {
+    console.log('rosetack jobs: the queue is disabled (jobs.enabled = false or ROSETACK_JOBS=0)');
+    return;
+  }
+  if (cfg.driver === 'memory') {
+    console.log('rosetack jobs: the memory driver keeps no on-disk queue - start the server to inspect it live at /__rosetack/jobs');
+    return;
+  }
+  if (!fs.existsSync(cfg.file)) {
+    console.log(`rosetack jobs: no queue at ${cfg.file} yet (it is created on first dispatch)`);
+    return;
+  }
+  const store = SqliteJobStore.open(cfg.file);
+  try {
+    const now = Date.now();
+    const stats = store.stats(now);
+    const recent = store.recent(20);
+    const crons = store.crons();
+    if (asJson) {
+      console.log(JSON.stringify({ file: cfg.file, stats, recent, crons }, null, 2));
+      return;
+    }
+    console.log(`rosetack jobs (${cfg.file}):`);
+    console.log(`  queued ${stats.queued}  running ${stats.running}  succeeded ${stats.succeeded}  dead ${stats.dead}  total ${stats.total}` +
+      (stats.oldestQueuedMs !== null ? `  oldest queued ${Math.round(stats.oldestQueuedMs / 1000)}s` : ''));
+    if (recent.length) {
+      console.log('  recent:');
+      for (const r of recent) {
+        console.log(`    ${r.id}  ${r.status.padEnd(9)} ${r.name}${r.last_error ? '  - ' + String(r.last_error).split(/\r?\n/)[0]!.slice(0, 80) : ''}`);
+      }
+    }
+    if (crons.length) {
+      console.log('  crons:');
+      for (const c of crons) console.log(`    ${c.expression}  next ${new Date(c.next_run).toISOString()}`);
+    }
+    if (stats.dead > 0) console.log(`  ${stats.dead} dead job(s) need attention - inspect them, fix the handler, then re-run`);
+  } finally {
+    store.close();
+  }
+}
+
 async function doctorCmd(): Promise<void> {
   const rows: Array<{ name: string; ok: boolean; note: string; requiredBy: string[] }> = [];
   const probe = (name: string, cmd: string, args: string[], note: string, requiredBy: string[] = []): void => {
@@ -4480,6 +4532,7 @@ else if (cmd === 'export') void exportCmd().catch(reportFailure);
 else if (cmd === 'assets') void assetsCmd().catch(reportFailure);
 else if (cmd === 'version') void versionCmd().catch(reportFailure);
 else if (cmd === 'doctor') void doctorCmd().catch(reportFailure);
+else if (cmd === 'jobs') void jobsCmd().catch(reportFailure);
 else if (cmd === 'routes') void routesCmd().catch(reportFailure);
 else if (cmd === 'pqc') void import('../pqc/cli.js').then((m) => m.pqcCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'db') void import('../data/cli.js').then((m) => m.dbCmd(argv.slice(1))).catch(reportFailure);
