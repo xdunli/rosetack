@@ -280,6 +280,8 @@ Other state helpers:
 - `$store()` provides server-side shared state for dynamic runtimes;
 - `$shared(initial)` shares one reactive store across every island on a page (see [docs/shared-store.md](docs/shared-store.md));
 - `$job` / `$dispatch` / `$cron` register and enqueue durable background work, run by the worker in `rosetack serve`/`preview` (see [docs/jobs.md](docs/jobs.md)).
+- `$kv(compute, ttl)` memoizes one server computation for a TTL, answering the stale value while a single refresh runs (see [docs/kv.md](docs/kv.md));
+- `$seal.seal/unseal` authenticated-encrypts a token that leaves the server, and `$sealCookie`/`$unsealCookie` wrap a cookie (see [docs/seal.md](docs/seal.md)).
 
 ## Authentication
 
@@ -591,7 +593,7 @@ Server helpers include:
 <p>this document is {stamp()}</p>
 ```
 
-Inside the window the file is read from disk. After expiry, the next request immediately returns stale content while a background pass re-renders and replaces the file. A failed revalidation keeps the last good document. The response uses `Cache-Control: public, max-age=0, stale-while-revalidate=N`.
+Inside the window the file is read from disk. After expiry, the next request immediately returns stale content while a background pass re-renders and replaces the file. A failed revalidation keeps the last good document. The response uses `Cache-Control: public, max-age=0, s-maxage=N, stale-while-revalidate=N, stale-if-error=N` (the browser always revalidates; a shared CDN may cache the whole window) plus an `Age` header. The hot render cache keeps serving the last good page when its refresh fails, too.
 
 On-demand invalidation by tag or path (`revalidateTag`, `revalidatePath`, `POST /__rosetack/revalidate`) is covered in [docs/cache-invalidation.md](docs/cache-invalidation.md): pages declare `export const tags = ['posts', 'post:' + id]`, the build and the ISR/hot caches index path → tags under `dist/.rosetack/cache-index.json`, and one call drops every matching document so its next GET re-renders.
 
@@ -782,9 +784,11 @@ The Go binary provides:
 
 - an embedded static site;
 - Brotli / gzip negotiation and `304`;
-- Prometheus text metrics at `/metrics`;
+- Prometheus text metrics at `/metrics`, and `/healthz` + `/readyz` probes;
 - access logs;
 - reverse proxying for dynamic requests.
+
+The Node server (`rosetack serve`) answers the same `/metrics`, `/healthz` and `/readyz`, plus an optional `Server-Timing` header (`ROSETACK_SERVER_TIMING=1`) and a JSON access log (`ROSETACK_LOG_FORMAT=json`); see [docs/observability.md](docs/observability.md).
 
 Set `UPSTREAM` to forward requests the static half cannot answer:
 
