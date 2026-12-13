@@ -15,7 +15,7 @@ import { join } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { spawnSync } from 'child_process';
 
-import { buildShell, getHtmlShell, shellOpen, securityHeaders } from '../src/cli/shell.js';
+import { buildShell, getHtmlShell, shellOpen, securityHeaders, setExtraSecurityHeaders } from '../src/cli/shell.js';
 import { cleanupTmp, rmTree } from './cleanup.mjs';
 
 // The suite drives the BUILT bundle in dist/ - and the cli suite builds the example
@@ -1289,6 +1289,15 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const splitBlocks = [...splitDoc.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
   const splitBoot = splitBlocks.find((b) => b.includes("from '/client.js"))!;
   const splitHash = createHash('sha256').update(splitBoot, 'utf-8').digest('base64');
+  // Config-declared security headers merge over the baseline; null removes one.
+  {
+    setExtraSecurityHeaders({ 'cross-origin-opener-policy': 'same-origin', 'x-frame-options': null });
+    const extra = securityHeaders(null);
+    assert(extra['cross-origin-opener-policy'] === 'same-origin', 'an extra security header is applied');
+    assert(!('x-frame-options' in extra), 'a null security header removes the baseline one');
+    setExtraSecurityHeaders(undefined);
+    assert(securityHeaders(null)['x-frame-options'] === 'DENY', 'the baseline is restored after clearing overrides');
+  }
   const splitCsp = securityHeaders(null)['Content-Security-Policy'];
   assert(splitCsp.includes(`'sha256-${splitHash}'`) && splitCsp.includes("'self'"), "split mode's CSP hashes the inline bootstrap and admits the external modules - still no 'unsafe-inline'");
   assert(splitBoot.includes('postForm'), 'the external bootstrap imports postForm too (the form path used to ReferenceError here)');

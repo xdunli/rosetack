@@ -1506,6 +1506,14 @@ export interface rosetackConfig {
    */
   routeRules?: RouteRule[];
   /**
+   * Extra response security headers, merged over the framework baseline
+   * (HSTS, nosniff, frame DENY, referrer, permissions policy). A value of
+   * `null` removes a baseline header. Cross-Origin-Opener/Embedder-Policy are
+   * off by default because they break third-party embeds; an app that wants
+   * `SharedArrayBuffer`/high-resolution timers opts in here.
+   */
+  securityHeaders?: Record<string, string | null> | false;
+  /**
    * Transport settings for the long-running Node servers (`dev`, `preview`,
    * `serve`). Timeouts are milliseconds; 0 disables one only when explicit.
    * `https` takes PEM certificate/key strings or file paths.
@@ -1596,6 +1604,7 @@ export async function loadConfig(root: string, mode: PluginMode = 'production'):
     typecheck: merged.typecheck === 'off' ? 'off' : 'on',
     routeRules: (merged.routeRules as RouteRule[] | undefined) ?? undefined,
     server: (merged.server as rosetackConfig['server'] | undefined) ?? undefined,
+    securityHeaders: merged.securityHeaders === false ? false : (merged.securityHeaders as Record<string, string | null> | undefined) ?? undefined,
     budget: merged.budget === false ? false : (merged.budget as BudgetConfig | undefined) ?? undefined,
   };
 }

@@ -15,7 +15,7 @@ import { assertEmittedJsParseable, buildProject, resolveProjectLayers, scanRoseF
 import { runCheck, printCheckIssues, checkErrors, projectTsconfig } from './check.js';
 import { prunePrerendered } from '../compiler/rm-fast.js';
 import { CacheIndex, installRevalidateHost, isrFileFor } from './cache-index.js';
-import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, streamErrorDocument } from './shell.js';
+import { getHtmlShell, getClientSource, getStyles, shellOpen, clientScriptTag, securityHeaders, mintNonce, setBundleMode, setExtraCsp, setExtraSecurityHeaders, streamErrorDocument } from './shell.js';
 import { streamPprShell, isPprPath, readPprShell } from './ppr.js';
 import { generatePwaFiles, injectPwaHead, type PwaOptions } from '../pwa.js';
 import { beginStageBatch, endStageBatch } from '../export/desktop-shell.js';
@@ -490,6 +490,7 @@ async function build(planned?: RuntimePlan): Promise<void> {
   // A CDN origin for images must be allowed by img-src, or the browser blocks
   // every variant the pipeline rewrites to it.
   setExtraCsp(config.csp?.connectSrc ?? '', [config.csp?.imgSrc ?? '', (config.images as { cdn?: string } | false | undefined) ? ((config.images as { cdn?: string }).cdn ?? '') : ''].filter(Boolean).join(' '));
+  setExtraSecurityHeaders(config.securityHeaders);
   // Dev serves documents on demand (renderPage per request) so a save only has to
   // recompile, never re-render every route …
   // A full build bakes a fresh set of documents, so its tag index starts fresh too
@@ -3097,6 +3098,7 @@ async function serve(): Promise<void> {
     console.error('rosetack: rosetack.config.js failed to load for the serve hooks:', serveConfigError instanceof Error ? serveConfigError.message : String(serveConfigError));
   } else {
     setExtraCsp(serveConfig.csp?.connectSrc ?? '', [serveConfig.csp?.imgSrc ?? '', (serveConfig.images as { cdn?: string } | false | undefined) ? ((serveConfig.images as { cdn?: string }).cdn ?? '') : ''].filter(Boolean).join(' '));
+    setExtraSecurityHeaders(serveConfig.securityHeaders);
     servicePlugins = (serveConfig.plugins ?? []).filter((p: any) => p && p.onServe);
   }
   const serverOptions = resolveServerOptions({ https: cliTls }, serveConfig.server ?? {});

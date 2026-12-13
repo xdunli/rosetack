@@ -687,7 +687,20 @@ Routes can declare additional headers:
 </script>
 ```
 
-Framework defaults merge first and route declarations last; names are normalised to lowercase. Assets do not carry page CSP, while `304` responses keep the same headers.
+Framework defaults merge first and route declarations last; names are normalised to lowercase.
+
+The whole app can add or drop a baseline header from `rosetack.config.js`, e.g. to opt into
+cross-origin isolation (`SharedArrayBuffer`, high-resolution timers) or to relax HSTS in a
+staging deploy. A `null` value removes a baseline header:
+
+```js
+export default [];
+export const securityHeaders = {
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-embedder-policy': 'require-corp',
+  'strict-transport-security': null,       // staging over plain HTTP
+};
+``` Assets do not carry page CSP, while `304` responses keep the same headers.
 
 If a CDN or WAF rewrites documents, a hash can no longer match. Routes can opt into a nonce:
 

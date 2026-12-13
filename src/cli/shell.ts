@@ -484,8 +484,30 @@ export function mintNonce(): string {
  *   way: whatever the document's script loads is trusted. That is the trade
  *   the route opts into, per route, not a framework default.
  */
+/**
+ * Extra security headers from rosetack.config.js (`export const
+ * securityHeaders = { 'cross-origin-opener-policy': 'same-origin' }`).
+ * A `null` value removes a baseline header; anything else is set verbatim
+ * (lower-case name, so it merges with the baseline instead of duplicating it).
+ */
+let extraSecurityHeaders: Record<string, string | null> | null = null;
+export function setExtraSecurityHeaders(headers: Record<string, string | null> | false | undefined): void {
+  extraSecurityHeaders = headers === false ? {} : (headers ?? null);
+}
+
+function baselineSecurityHeaders(): Record<string, string> {
+  const out: Record<string, string> = { ...BASELINE_SECURITY_HEADERS };
+  if (!extraSecurityHeaders) return out;
+  for (const [name, value] of Object.entries(extraSecurityHeaders)) {
+    const key = name.toLowerCase();
+    if (value === null) delete out[key];
+    else out[key] = value;
+  }
+  return out;
+}
+
 export function securityHeaders(client: string | null, nonce = ''): Record<string, string> {
-  const headers: Record<string, string> = { ...BASELINE_SECURITY_HEADERS };
+  const headers: Record<string, string> = baselineSecurityHeaders();
   if (nonce) {
     headers['Content-Security-Policy'] = `script-src 'nonce-${nonce}' 'strict-dynamic'; ${cspTail()}`;
     return headers;
