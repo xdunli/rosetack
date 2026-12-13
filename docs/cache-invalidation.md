@@ -157,6 +157,14 @@ Responses:
 entries that were removed. `all: true` clears every indexed path, the hot cache
 and the render memo even when the index is empty.
 
+## A failed refresh keeps the page
+
+Both cache layers serve the last good page while a refresh runs, and keep it
+when that refresh fails: the ISR file stays until a render replaces it, and the
+hot render cache holds its entry for a short retry window instead of deleting it.
+A downstream outage therefore degrades to slightly stale pages, not to a 500 for
+every visitor of a warming route.
+
 ## Tests
 
 ```bash
