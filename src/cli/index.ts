@@ -3178,6 +3178,22 @@ async function serve(): Promise<void> {
     lines.push('# HELP rosetack_uptime_seconds Process uptime.');
     lines.push('# TYPE rosetack_uptime_seconds gauge');
     lines.push(`rosetack_uptime_seconds ${((Date.now() - metricsBoot) / 1000).toFixed(3)}`);
+    // The durable job queue's gauges, when the worker is running in this process.
+    try {
+      const snap = jobsQueue?.snapshot();
+      if (snap) {
+        const st = snap.stats;
+        const gauge = (name: string, help: string, value: number): void => {
+          lines.push(`# HELP ${name} ${help}`);
+          lines.push(`# TYPE ${name} gauge`);
+          lines.push(`${name} ${value}`);
+        };
+        gauge('rosetack_jobs_queued', 'Jobs waiting to run.', st.queued);
+        gauge('rosetack_jobs_running', 'Jobs running right now.', st.running);
+        gauge('rosetack_jobs_succeeded', 'Jobs that finished successfully.', st.succeeded);
+        gauge('rosetack_jobs_dead', 'Jobs that exhausted their retries.', st.dead);
+      }
+    } catch { /* a queue that cannot answer must not break the scrape */ }
     return lines.join('\n') + '\n';
   };
   const server = createHttpServer(async (req: any, res: any) => {

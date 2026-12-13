@@ -103,6 +103,8 @@ await withServe({}, async (get) => {
   assert(/rosetack_http_request_duration_seconds_count [1-9]\d*/.test(m.body), 'the duration count is non-zero after traffic');
   assert(/rosetack_http_requests_in_flight \d+/.test(m.body), 'the in-flight gauge is present');
   assert(/rosetack_uptime_seconds [\d.]+/.test(m.body), 'the uptime gauge is present');
+  assert(/# TYPE rosetack_jobs_queued gauge/.test(m.body), 'the durable job queue exports its gauges');
+  assert(/rosetack_jobs_dead \d+/.test(m.body), 'the dead-job gauge is present');
 
   const health = await get('/healthz');
   assert(health.status === 200 && health.body === 'ok', 'GET /healthz answers ok');
