@@ -579,6 +579,9 @@ async function tryHot(req: http.IncomingMessage, res: http.ServerResponse): Prom
   // dimensions but never the server's negotiation dimension …
   addVary(res, 'Accept-Encoding');
   res.setHeader('ETag', entry.etag);
+  // RFC 9111 Age: how old this cached representation already is, so a shared
+  // cache downstream does not restart its window from zero on every hop.
+  res.setHeader('Age', String(Math.max(0, Math.floor(age / 1000))));
   if (ifNoneMatch(req.headers['if-none-match'], entry.etag)) {
     res.statusCode = 304;
     res.end();
