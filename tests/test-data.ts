@@ -807,6 +807,32 @@ if (await sqliteAvailable()) {
   await lite.close();
 }
 
+// --- include inside a transaction sees uncommitted rows, rolled back whole --
+{
+  const t1 = defineTable('tx_users', { id: integer().primaryKey(), name: text().notNull() });
+  const t2 = defineTable('tx_posts', { id: integer().primaryKey(), user_id: integer().references('tx_users', 'id'), title: text() });
+  defineRelations('tx_users', { posts: { kind: 'hasMany', to: 'tx_posts', local: 'id', foreign: 'user_id' } });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(t1));
+  await driver.execute(tableSql(t2));
+  let thrown = false;
+  try {
+    await db.transaction(async (tx) => {
+      const u = await tx.tx_users.insert({ name: 'Ada' });
+      await tx.tx_posts.insert({ user_id: u.id, title: 'hello' });
+      const seen = await tx.tx_users.find({ include: { posts: true } });
+      assert((seen[0] as any)?.posts?.length === 1, 'include inside a transaction sees uncommitted rows');
+      throw new Error('rollback');
+    });
+  } catch { thrown = true; }
+  assert(thrown, 'the transaction threw');
+  const users = await db.tx_users.find();
+  const posts = await db.tx_posts.find();
+  assert(users.length === 0 && posts.length === 0, 'a throw rolls back the parent AND the child rows');
+  await driver.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }
