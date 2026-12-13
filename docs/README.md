@@ -38,7 +38,7 @@ One page per feature. Start with the [README](../README.md) for the overview.
 | [shared-store.md](shared-store.md) | the shared store across islands |
 | [cache-invalidation.md](cache-invalidation.md) | tags, paths and revalidation |
 | [request-coalescing.md](request-coalescing.md) | one render for concurrent identical requests |
-| [jobs.md](jobs.md) | intervals, cron and one-shot background jobs |
+| [jobs.md](jobs.md) | the scheduler and the durable job queue (`$job`/`$dispatch`/`$cron`) |
 
 ## Security and sessions
 

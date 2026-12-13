@@ -30,6 +30,15 @@ import {
   cronMatches,
   msUntilCron,
 } from '../src/runtime/jobs.ts';
+import {
+  JobQueue,
+  MemoryJobStore,
+  SqliteJobStore,
+  handleJobsEndpoint,
+  nextCronTime,
+  resolveJobsConfig,
+} from '../src/cli/jobs.ts';
+import { $cron, $dispatch, $job } from '../src/runtime/index.ts';
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -41,6 +50,18 @@ function assert(cond: boolean, what: string): void {
   console.log(`ok - ${what}`);
 }
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function waitFor(cond: () => boolean, what: string, timeoutMs = 5000): Promise<void> {
+  const started = Date.now();
+  while (!cond()) {
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${what}`);
+    await sleep(5);
+  }
+}
+
+function sqliteStore(file: string): SqliteJobStore | null {
+  try { return SqliteJobStore.open(file); } catch { return null; }
+}
 
 // 1-5: scheduler lifecycle, overlap, error isolation, one-shot.
 {
@@ -248,6 +269,275 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
   } finally {
     cleanupTmp(dir, 'rosetack-jobs');
   }
+}
+
+// 10: the durable queue runs a dispatched job and records its payload.
+{
+  const queue = new JobQueue({ store: new MemoryJobStore(), pollMs: 5, concurrency: 2 });
+  const seen: unknown[] = [];
+  queue.register('echo', { run: (payload) => { seen.push(payload); } });
+  queue.start();
+  const id = queue.dispatch('echo', { n: 1 });
+  assert(typeof id === 'string' && id.startsWith('j_'), `dispatch returns a job id at once (${id})`);
+  await waitFor(() => seen.length === 1, 'the dispatched job to run');
+  assert(JSON.stringify(seen[0]) === JSON.stringify({ n: 1 }), 'the job receives its JSON payload');
+  await waitFor(() => queue.snapshot().stats.succeeded === 1, 'the job to be marked succeeded');
+  await queue.stop(2000);
+}
+
+// 11: concurrency is a hard cap, not a hint.
+{
+  const queue = new JobQueue({ store: new MemoryJobStore(), pollMs: 2, concurrency: 2 });
+  let running = 0, maxRunning = 0, done = 0;
+  queue.register('slow', {
+    run: async () => {
+      running++;
+      maxRunning = Math.max(maxRunning, running);
+      await sleep(25);
+      running--;
+      done++;
+    },
+  });
+  queue.start();
+  for (let i = 0; i < 6; i++) queue.dispatch('slow', i);
+  await waitFor(() => done === 6, 'six jobs through a two-slot worker');
+  assert(maxRunning === 2, `a two-slot worker never runs more than two jobs at once (max ${maxRunning})`);
+  await queue.stop(2000);
+}
+
+// 12: a failure retries with exponential backoff, then the last attempt is dead.
+{
+  const queue = new JobQueue({ store: new MemoryJobStore(), pollMs: 2, backoff: 15, log: () => {} });
+  const attemptsAt: number[] = [];
+  let attempts = 0;
+  queue.register('flaky', {
+    retries: 2,
+    backoff: 15,
+    run: () => {
+      attempts++;
+      attemptsAt.push(Date.now());
+      if (attempts < 3) throw new Error(`boom ${attempts}`);
+    },
+  });
+  queue.start();
+  queue.dispatch('flaky');
+  await waitFor(() => attempts === 3, 'three attempts of a flaky job');
+  await waitFor(() => queue.snapshot().stats.succeeded === 1, 'the recovered job to succeed');
+  assert(attemptsAt[1]! - attemptsAt[0]! >= 10, `the second attempt waited for the backoff (${attemptsAt[1]! - attemptsAt[0]!}ms)`);
+  assert(attemptsAt[2]! - attemptsAt[1]! >= 20, `the backoff doubles per attempt (${attemptsAt[2]! - attemptsAt[1]!}ms)`);
+
+  let deadAttempts = 0;
+  queue.register('always-fails', {
+    retries: 1,
+    backoff: 1,
+    run: () => { deadAttempts++; throw new Error('nope'); },
+  });
+  queue.dispatch('always-fails');
+  await waitFor(() => queue.snapshot().stats.dead === 1, 'the exhausted job to be dead');
+  assert(deadAttempts === 2, `retries:1 means exactly two attempts (${deadAttempts})`);
+  const dead = queue.snapshot().recent.find((r) => r.status === 'dead')!;
+  assert(dead.lastError === 'nope', 'the dead row keeps the last error');
+  await queue.stop(2000);
+}
+
+// 13: a hung run is aborted at its timeout and counts as a failed attempt.
+{
+  const queue = new JobQueue({ store: new MemoryJobStore(), pollMs: 2, log: () => {} });
+  let aborted = false;
+  queue.register('hang', {
+    timeout: 30,
+    retries: 0,
+    run: (_payload, ctx) => new Promise<void>((resolve) => {
+      ctx.signal.addEventListener('abort', () => { aborted = true; resolve(); });
+    }),
+  });
+  queue.start();
+  queue.dispatch('hang');
+  await waitFor(() => queue.snapshot().stats.dead === 1, 'the hung job to time out', 3000);
+  assert(aborted, 'the timeout aborts the job signal');
+  const row = queue.snapshot().recent.find((r) => r.status === 'dead')!;
+  assert(/timed out/.test(row.lastError ?? ''), `the dead row says it timed out (${row.lastError})`);
+  await queue.stop(2000);
+}
+
+// 13b: a claim that never ran is released without counting an attempt.
+{
+  const store = new MemoryJobStore();
+  const row = store.enqueue({ name: 'ghost' }, 0, 'id-ghost');
+  store.claim('w1', 0, ['ghost']);
+  store.release(row.id);
+  const again = store.claim('w1', 0, ['ghost'])!;
+  assert(again.attempts === 1, `release undoes the claim's attempt increment (attempts ${again.attempts})`);
+}
+
+// 14: cron next-time is exact across hours, days and steps.
+{
+  const base = new Date(2026, 5, 12, 3, 0, 30).getTime();
+  const daily = nextCronTime('0 3 * * *', base);
+  const dailyAt = new Date(daily);
+  assert(daily > base && dailyAt.getHours() === 3 && dailyAt.getMinutes() === 0 && dailyAt.getDate() === 13,
+    `a daily cron rolls to the next day at its minute (${dailyAt.toString()})`);
+  const step = new Date(nextCronTime('*/5 * * * *', new Date(2026, 5, 12, 10, 2, 0).getTime()));
+  assert(step.getMinutes() === 5 && step.getHours() === 10, `*/5 lands on the next multiple of five (${step.toString()})`);
+  const hourly = new Date(nextCronTime('30 * * * *', new Date(2026, 5, 12, 10, 45, 0).getTime()));
+  assert(hourly.getHours() === 11 && hourly.getMinutes() === 30, 'an hourly cron skips to the next hour');
+  assert(nextCronTime('not a cron', base) === base + 60_000, 'an invalid expression degrades to one minute');
+}
+
+// 15: two workers on one SQLite file claim each job exactly once, and a
+//     dispatched job survives a worker restart.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'rosetack-jobs-q-'));
+  try {
+    const file = join(dir, 'jobs.db');
+    const storeA = sqliteStore(file);
+    if (!storeA) {
+      console.log('skip - node:sqlite is unavailable in this runtime');
+    } else {
+      const a = new JobQueue({ store: storeA, pollMs: 2, concurrency: 4 });
+      const bStore = sqliteStore(file);
+      const b = new JobQueue({ store: bStore!, pollMs: 2, concurrency: 4 });
+      const runs = new Map<number, number>();
+      const record = (payload: unknown) => {
+        const n = Number(payload);
+        runs.set(n, (runs.get(n) ?? 0) + 1);
+      };
+      a.register('exactly-once', { run: record });
+      b.register('exactly-once', { run: record });
+      a.start();
+      b.start();
+      for (let i = 0; i < 12; i++) a.dispatch('exactly-once', i);
+      await waitFor(() => runs.size === 12, 'twelve jobs across two workers');
+      assert([...runs.values()].every((n) => n === 1), 'no job ran twice across two workers on one file');
+      await a.stop(2000);
+      await b.stop(2000);
+
+      // Durability: enqueue without a worker, reopen, then run.
+      const durableFile = join(dir, 'durable.db');
+      const producer = new JobQueue({ store: sqliteStore(durableFile)!, pollMs: 2 });
+      producer.register('persist', { run: () => {} });
+      producer.dispatch('persist', { kept: true });
+      producer.store.close();
+      let got: any = null;
+      const consumer = new JobQueue({ store: sqliteStore(durableFile)!, pollMs: 2 });
+      consumer.register('persist', { run: (payload) => { got = payload; } });
+      consumer.start();
+      await waitFor(() => got?.kept === true, 'a job enqueued before a restart to run after it');
+      await consumer.stop(2000);
+    }
+  } finally {
+    cleanupTmp(dir, 'rosetack-jobs-q');
+  }
+}
+
+// 15b: a due cron minute is leased to exactly one of two workers.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'rosetack-jobs-cron-'));
+  try {
+    const file = join(dir, 'cron.db');
+    const storeA = sqliteStore(file);
+    if (!storeA) {
+      console.log('skip - node:sqlite is unavailable in this runtime');
+    } else {
+      let clock = new Date(2026, 5, 12, 10, 0, 0).getTime();
+      const a = new JobQueue({ store: storeA, pollMs: 2, now: () => clock });
+      const b = new JobQueue({ store: sqliteStore(file)!, pollMs: 2, now: () => clock });
+      let runs = 0;
+      a.registerCron('* * * * *', () => { runs++; });
+      b.registerCron('* * * * *', () => { runs++; });
+      // Move the clock past the lease's next minute: the row is due now.
+      clock += 120_000;
+      a.start();
+      b.start();
+      await waitFor(() => runs === 1, 'the due cron minute to run');
+      await sleep(60);
+      assert(runs === 1, `two workers run a due cron minute exactly once (${runs})`);
+      const lease = a.snapshot().crons[0]!;
+      assert(lease.runs === 1 && lease.lastStatus === 'ok' && lease.nextRun > clock, 'the lease records the run and the next minute');
+      await a.stop(2000);
+      await b.stop(2000);
+    }
+  } finally {
+    cleanupTmp(dir, 'rosetack-jobs-cron');
+  }
+}
+
+// 16: the snapshot endpoint is token-guarded exactly like revalidate.
+{
+  const queue = new JobQueue({ store: new MemoryJobStore() });
+  const response = () => {
+    const res: any = {
+      statusCode: 200, headers: {} as Record<string, unknown>, body: undefined as string | undefined,
+      setHeader(k: string, v: unknown) { this.headers[k.toLowerCase()] = v; },
+      end(body?: string) { this.body = body; },
+    };
+    return res;
+  };
+  const request = (method: string, url: string, token?: string): any => ({ method, url, headers: token ? { 'x-rosetack-token': token } : {} });
+
+  assert(handleJobsEndpoint(request('GET', '/__rosetack/jobs'), response(), queue, '') === true, 'the jobs endpoint is claimed when configured');
+  const noToken = response();
+  handleJobsEndpoint(request('GET', '/__rosetack/jobs'), noToken, queue, '');
+  assert(noToken.statusCode === 404, 'without a configured token the endpoint 404s');
+  const wrong = response();
+  handleJobsEndpoint(request('GET', '/__rosetack/jobs'), wrong, queue, 'secret');
+  assert(wrong.statusCode === 403, 'a wrong token is refused');
+  const ok = response();
+  handleJobsEndpoint(request('GET', '/__rosetack/jobs', 'secret'), ok, queue, 'secret');
+  const body = JSON.parse(String(ok.body));
+  assert(ok.statusCode === 200 && body.stats && body.config.driver === 'memory', 'a valid token returns the queue snapshot');
+  assert(handleJobsEndpoint(request('GET', '/other'), response(), queue, 'secret') === false, 'other URLs fall through');
+}
+
+// 17: shutdown stops claiming, waits for the in-flight job, leaves the rest queued.
+{
+  const queue = new JobQueue({ store: new MemoryJobStore(), pollMs: 2, concurrency: 1 });
+  let finished = 0;
+  queue.register('slow', { run: async () => { await sleep(60); finished++; } });
+  queue.start();
+  queue.dispatch('slow');
+  queue.dispatch('slow');
+  await waitFor(() => queue.pending() === 1, 'the first job to start');
+  const result = await queue.stop(3000);
+  assert(result.drained === true, 'drain finishes the in-flight job inside its deadline');
+  assert(finished === 1, `drain claimed nothing new (${finished} finished)`);
+  assert(queue.snapshot().stats.queued === 1, 'the waiting job is still queued for the next boot');
+}
+
+// 18: the runtime bridge - $job/$cron register, $dispatch hands off, and
+//     without a worker $dispatch refuses instead of losing the work.
+{
+  const registrations: string[] = [];
+  const dispatched: Array<[string, unknown]> = [];
+  const crons: string[] = [];
+  (globalThis as any).__rosetackJobQueue = {
+    register: (name: string) => { registrations.push(name); return true; },
+    dispatch: (name: string, payload: unknown) => { dispatched.push([name, payload]); return 'id-1'; },
+    cron: (expression: string) => { crons.push(expression); return true; },
+  };
+  assert($job('bridge-job', { run: () => {} }) === true, '$job accepts a valid registration');
+  assert($job('', { run: () => {} }) === false, '$job rejects an empty name');
+  assert(registrations.includes('bridge-job'), '$job reaches the installed worker');
+  assert($dispatch('bridge-job', { a: 1 }) === 'id-1', '$dispatch returns the worker id');
+  assert(JSON.stringify(dispatched[0]) === JSON.stringify(['bridge-job', { a: 1 }]), '$dispatch forwards name and payload');
+  assert($cron('*/5 * * * *', () => {}) === true, '$cron accepts a five-field expression');
+  assert($cron('nope', () => {}) === false, '$cron rejects a malformed expression');
+  assert(crons.includes('*/5 * * * *'), '$cron reaches the installed worker');
+  delete (globalThis as any).__rosetackJobQueue;
+  let threw = false;
+  try { $dispatch('bridge-job'); } catch { threw = true; }
+  assert(threw, '$dispatch without a worker throws instead of silently dropping the job');
+  (globalThis as any).__rosetackJobDefs?.delete('bridge-job');
+  (globalThis as any).__rosetackCronDefs?.delete('*/5 * * * *');
+}
+
+// 19: config resolution - file, environment and defaults agree.
+{
+  const cfg = resolveJobsConfig({ driver: 'memory', concurrency: 2 }, 'C:/app', { ROSETACK_JOBS_CONCURRENCY: '7' } as any);
+  assert(cfg.driver === 'memory' && cfg.concurrency === 7, 'the environment overrides the config file');
+  assert(cfg.file.endsWith('jobs.db') && cfg.file.includes('.rosetack'), 'the default queue file lives in .rosetack');
+  const off = resolveJobsConfig(undefined, 'C:/app', { ROSETACK_JOBS: '0' } as any);
+  assert(off.enabled === false, 'ROSETACK_JOBS=0 disables the worker');
 }
 
 console.log(`\nAll background-job checks passed - ${checks} assertions.`);

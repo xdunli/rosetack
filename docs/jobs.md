@@ -1,9 +1,17 @@
 # Background jobs and cron scheduling
 
-Rosetack ships a dependency-free scheduler in every server bundle. A named job
-is registered once, runs without overlapping itself, and keeps running after a
-transient failure. There is no external queue, worker process or cron daemon to
-deploy alongside the app.
+Rosetack has two layers of background work:
+
+- **the in-process scheduler** - intervals, cron and one-shot callbacks in every
+  server bundle, no queue and no persistence;
+- **the durable job queue** - `$job` / `$dispatch` / `$cron`, backed by SQLite
+  (or memory), with retries, exponential backoff, dead letters, timeouts,
+  multi-worker claims and graceful drain.
+
+Both are dependency-free: there is no external queue, worker process or cron
+daemon to deploy alongside the app.
+
+## The in-process scheduler
 
 ```ts
 // pages/api/ops.rose (server-only script)
@@ -25,7 +33,7 @@ same job from two routes, never starts a second timer. Jobs start automatically
 when the server bundle boots. `jobs.stop()` is available for a graceful
 shutdown and waits for an in-flight callback before returning.
 
-## Triggers
+### Triggers
 
 | API | Meaning |
 |---|---|
@@ -33,7 +41,7 @@ shutdown and waits for an in-flight callback before returning.
 | `cron(name, expression, fn)` | Five fields: minute, hour, day-of-month, month, weekday. Supports `*`, lists (`1,3,5`), ranges (`5-10`) and steps (`*/15`). |
 | `once(name, delaySeconds, fn)` | Run once after a delay and remove itself. `0` means the next tick. |
 
-## Failure and overlap behaviour
+### Failure and overlap behaviour
 
 - A callback that is still running when its next tick arrives is skipped. A
   slow poll cannot stack another poll on top of itself.
@@ -43,7 +51,7 @@ shutdown and waits for an in-flight callback before returning.
 - Returning `false` from a callback stops that job after the current run.
 - `cancel(name)` and `cancelAll()` remove jobs and clear their timers.
 
-## Observability
+### Observability
 
 `jobs.status()` returns a plain snapshot - name, kind, whether it is running,
 run and error counts, and the last run time and error message. Callbacks are
@@ -59,15 +67,127 @@ export function GET() {
 
 `example/src/pages/api/demo-jobs.rose` is a working example.
 
-## Storage and scope
-
 The scheduler is process-local: one registry per server process, named jobs,
-no shared state. It is intentionally not a distributed scheduler - a cron job
-that must run once across N replicas belongs in an external coordinator. Within
-one process, the name-based idempotence and overlap guard are the guarantees.
+no shared state. Within one process, the name-based idempotence and overlap
+guard are the guarantees.
+
+## Durable jobs
+
+```rose
+<script>
+  $job('send-email', {
+    run: async (payload, ctx) => {
+      await sendEmail(payload.to, payload.subject, { signal: ctx.signal });
+    },
+    retries: 3,        // four attempts in total
+    backoff: 2_000,    // 2s, 4s, 8s (exponential); a function gets the attempt
+    timeout: 30_000,   // abort + count as a failed attempt
+  });
+
+  $cron('*/5 * * * *', async () => {
+    await sweepExpiredSessions();
+  });
+</script>
+```
+
+Enqueue from an action or API route:
+
+```ts
+export async function POST() {
+  const id = $dispatch('send-email', { to: 'a@example.com', subject: 'Hi' });
+  return Response.json({ id });
+}
+```
+
+`$dispatch` persists the job **before** it returns the id, so a crash right
+after the response cannot lose the work. The id is also the queue row id.
+
+### What the worker guarantees
+
+The worker starts with `rosetack serve`, `rosetack preview` and `rosetack dev`
+(and the standalone `dist/prod.mjs` server):
+
+| Concern | Behaviour |
+|---|---|
+| Concurrency | `jobs.concurrency` slots (default 4); a slot is freed only when the run settles. |
+| Claim | One conditional `UPDATE` per claim: two workers, or two processes on the same SQLite file, can never run the same row. |
+| Retry | A throw (or a timeout) is rescheduled with exponential backoff, capped at 5 minutes. |
+| Dead | After the last attempt the row is `dead` with its last error - never silently dropped. |
+| Timeout | The run's `AbortSignal` is aborted and the attempt counts as failed; a hung promise cannot hold a slot forever. |
+| Crash recovery | Rows still `running` after five minutes go back to `queued` on the next boot (at-least-once delivery - make handlers idempotent). |
+| Drain | Shutdown stops claiming first, then waits for in-flight runs up to the drain deadline. |
+
+Job handlers can receive anything JSON-serialisable as payload. A payload that
+cannot be serialised makes `$dispatch` throw instead of enqueueing a broken row.
+
+### Cron
+
+`$cron(expression, fn)` registers a five-field expression. Every worker
+registers the same callbacks, but the store keeps one lease row per expression:
+a due minute is claimed by exactly one worker (`UPDATE ... WHERE next_run <= now
+AND locked_until expired`), so a multi-process deployment still runs the task
+once per tick. A crashed worker's lease expires and the minute is retried.
+`next_run` is recomputed from the expression after every run; the calculation
+is exact across hours, days and steps.
+
+### Storage
+
+The queue lives in `.rosetack/jobs.db` (SQLite, WAL) by default, or in memory
+when configured. Both stores implement the same interface and the test suite
+runs the same assertions against each.
+
+```js
+// rosetack.config.js
+export default {
+  jobs: {
+    enabled: true,
+    driver: 'sqlite',       // or 'memory'
+    file: '.rosetack/jobs.db',
+    concurrency: 4,
+    pollMs: 500,
+    timeout: 30_000,        // default per-run deadline
+    retries: 0,             // default when a job does not say
+    backoff: 1_000,
+    drainTimeout: 10_000,
+  },
+};
+```
+
+Environment overrides (winning over the config file): `ROSETACK_JOBS=0`
+(disable the worker), `ROSETACK_JOBS_DRIVER`, `ROSETACK_JOBS_DB`,
+`ROSETACK_JOBS_CONCURRENCY`, `ROSETACK_JOBS_POLL_MS`, `ROSETACK_JOBS_TIMEOUT`,
+`ROSETACK_JOBS_RETRIES`, `ROSETACK_JOBS_BACKOFF`, `ROSETACK_JOBS_DRAIN_MS`.
+
+If `node:sqlite` is unavailable, the worker falls back to the memory store with
+one warning instead of failing the server boot.
+
+### Observability
+
+`GET /__rosetack/jobs` returns the queue snapshot (worker id, stats, 20 recent
+jobs, cron leases, config). It uses the same guard as the revalidate endpoint:
+
+- no `rosetack_REVALIDATE_TOKEN` configured: the route is 404;
+- wrong or missing `x-rosetack-token`: 403;
+- a matching token: `200 application/json`.
+
+The DevTools panel (`rosetack dev`, loopback only) has a Jobs section with the
+same snapshot, pushed live over the dev SSE channel.
+
+### Scope
+
+A dispatch made in a request runs in the same process that served it; a
+multi-process deployment shares the SQLite file, so any worker may pick it up.
+Serverless/edge deploys have no background worker - `$dispatch` throws there
+instead of pretending the job was queued. Run the Node server (or a separate
+worker process pointed at the same database) when you need durable background
+work.
 
 ## Tests
 
-`tests/test-jobs.ts` verifies registration idempotence, start/stop, overlap
-protection, error isolation, one-shot cleanup, cron field parsing and matching,
-and that a generated server bundle installs and starts the scheduler.
+`tests/test-jobs.ts` (`npm run test:jobs`) verifies the scheduler's
+registration idempotence, start/stop, overlap protection, error isolation,
+one-shot cleanup and cron field parsing; and the durable queue's dispatch and
+execution, concurrency cap, retry/backoff/dead transitions, timeout abort, cron
+next-time calculation, exactly-once claims across two workers on one SQLite
+file, restart durability, endpoint authentication, drain-on-shutdown and the
+`$job`/`$dispatch`/`$cron` runtime bridge.

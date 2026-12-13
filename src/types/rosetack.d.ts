@@ -216,6 +216,36 @@ declare function $sse(
   init?: { heartbeat?: number; retry?: number; lastEventId?: string; headers?: HeadersInit; status?: number },
 ): Response;
 
+/** What one durable job run receives. */
+interface JobContext {
+  id: string;
+  name: string;
+  /** 1-based attempt number of this run. */
+  attempt: number;
+  maxAttempts: number;
+  /** Aborted when the run exceeds its timeout or the worker drains. */
+  signal: AbortSignal;
+}
+
+interface JobOptions {
+  run: (payload: any, ctx: JobContext) => unknown;
+  /** Extra attempts after the first one (default 0). */
+  retries?: number;
+  /** Base delay in ms (doubled per attempt) or a function of the attempt. */
+  backoff?: number | ((attempt: number) => number);
+  /** Per-run deadline in ms. */
+  timeout?: number;
+}
+
+/** Register a durable background job; the worker starts with `rosetack serve` / `preview` / `dev`. */
+declare function $job(name: string, options: JobOptions): boolean;
+
+/** Enqueue a job instance and return its id immediately (server only). */
+declare function $dispatch(name: string, payload?: unknown): string;
+
+/** Register a five-field cron task; one worker in a cluster claims each due minute. */
+declare function $cron(expression: string, fn: () => unknown, options?: { timeout?: number }): boolean;
+
 /** Run once after the client has adopted the server's DOM. */
 declare function onMount(fn: () => void): void;
 

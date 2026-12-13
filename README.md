@@ -278,7 +278,8 @@ Other state helpers:
 - `let theme = $persist('light')` persists one state key in browser storage;
 - `$setState('key', value)` updates a named signal across component boundaries;
 - `$store()` provides server-side shared state for dynamic runtimes;
-- `$shared(initial)` shares one reactive store across every island on a page (see [docs/shared-store.md](docs/shared-store.md)).
+- `$shared(initial)` shares one reactive store across every island on a page (see [docs/shared-store.md](docs/shared-store.md));
+- `$job` / `$dispatch` / `$cron` register and enqueue durable background work, run by the worker in `rosetack serve`/`preview` (see [docs/jobs.md](docs/jobs.md)).
 
 ## Authentication
 

@@ -22,6 +22,7 @@ import { pickContentEncoding, shouldCompressResponse } from './compression.js';
 import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
 import { CacheIndex, installRevalidateHost } from './cache-index.js';
+import { handleJobsEndpoint, openJobQueue } from './jobs.ts';
 import { KeyedInflight, coalesceTimeout, isCoalesceTimeout, type CoalesceScope } from './coalesce.js';
 
 // Brotli quality for ON-THE-FLY compression. Baked .br siblings keep quality 11 (see the build) - those are the headline number.
@@ -714,6 +715,12 @@ const timeouts = serverOptions.timeouts;
 const REVALIDATE_TOKEN = process.env.rosetack_REVALIDATE_TOKEN || '';
 /** The same 1 MB byte budget the dev server and `serve` apply to bodies. */
 const MAX_BODY = Number(process.env.rosetack_MAX_BODY) || 1024 * 1024;
+// The durable job worker for a deployed dist. The project root is dist/.. (the
+// queue file is .rosetack/jobs.db there unless ROSETACK_JOBS_DB says otherwise);
+// an unwritable deploy falls back to the memory store with a warning.
+const jobQueue = openJobQueue({ root: path.resolve(dist, '..') });
+jobQueue?.installShutdownHook();
+jobQueue?.start();
 function handleRevalidate(req: http.IncomingMessage, res: http.ServerResponse): boolean {
   if (req.method !== 'POST' || !req.url!.startsWith('/__rosetack/revalidate')) return false;
   if (!REVALIDATE_TOKEN) { res.statusCode = 404; res.end(); return true; }
@@ -957,6 +964,7 @@ const server = createHttpServer(async (req, res) => {
   try {
     await ready;
     if (handleRevalidate(req, res)) return;
+    if (handleJobsEndpoint(req, res, jobQueue, REVALIDATE_TOKEN)) return;
     const target = (req.url || '/').split('?')[0]!;
     const ruleRedirect = (mod as any)?.redirectFor?.(target);
     if (ruleRedirect && req.method !== 'POST') {

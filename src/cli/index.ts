@@ -35,6 +35,7 @@ import { ifRangeAllows, parseByteRanges } from './range.js';
 import { isEventStream, pipeWebResponse } from './stream.js';
 import { createPluginContext } from './plugin-caps.js';
 import { Devtools, extractSerializedState, isLoopbackHost, redactUrl } from './devtools.js';
+import { handleJobsEndpoint, openJobQueue, type JobQueue } from './jobs.ts';
 import {
   RUNTIME_CAPABILITIES,
   denoServerSource,
@@ -1572,6 +1573,10 @@ let devMode = false;
 // command, and null in dev unless the server bound a loopback address.
 let devtools: Devtools | null = null;
 
+// The durable job worker (`$job`/`$dispatch`/`$cron`). Started by dev, preview
+// and serve; null in short-lived commands (build, export, ...).
+let jobsQueue: JobQueue | null = null;
+
 /** Push a NAMED SSE event on the dev channel. The HMR bridge only handles
  *  plain `data:` messages, so a named `devtools` event is invisible to it -
  *  and to any EventSource that does not subscribe to the name. */
@@ -1771,6 +1776,8 @@ function devWrap(inner: (req: any, res: any) => void): (req: any, res: any) => v
   devMode = true;
   return (req, res) => {
     const url = req.url || '/';
+    // The queue snapshot endpoint, guarded exactly like the revalidate one.
+    if (handleJobsEndpoint(req, res, jobsQueue, process.env.rosetack_REVALIDATE_TOKEN || '')) return;
     // The DevTools panel and its script. Answered before the app router so a
     // page route can never shadow them, and only while devtools exists (dev +
     // loopback): every other server 404s the path like any unknown URL.
@@ -2790,8 +2797,20 @@ async function dev(): Promise<void> {
       routesFile: path.join(SRC_DIR, '.rosetack-build', 'routes.json'),
       getServer: () => serverModule,
       send: (event) => devEmit('devtools', event),
+      getJobs: () => jobsQueue?.snapshot() ?? null,
     })
     : null;
+  // The durable job worker: registrations arrive as the build loads pages, and
+  // the panel listens to every queue change through the dev SSE channel.
+  jobsQueue = openJobQueue({
+    config: config.jobs,
+    root: process.cwd(),
+    onChange: () => {
+      if (devtools) devEmit('devtools', { type: 'jobs', data: jobsQueue?.snapshot() ?? null });
+    },
+  });
+  jobsQueue?.installShutdownHook();
+  jobsQueue?.start();
   devtools?.startBuild([]);
   try {
     await buildWithDevtoolsWarnings(() => build(plan));
@@ -2910,7 +2929,16 @@ async function preview(): Promise<void> {
   const timeouts = serverOptions.timeouts;
   serverWriteTimeout = timeouts.writeTimeout;
   serverReadBodyTimeout = timeouts.readBodyTimeout;
-  const handler = serveStatic(OUT_DIR, true);
+  // The build above loaded every page module, so cron/job registrations are in
+  // place before the worker starts claiming.
+  jobsQueue = openJobQueue({ config: config.jobs, root: process.cwd() });
+  jobsQueue?.installShutdownHook();
+  jobsQueue?.start();
+  const staticHandler = serveStatic(OUT_DIR, true);
+  const handler = (req: any, res: any): void => {
+    if (handleJobsEndpoint(req, res, jobsQueue, process.env.rosetack_REVALIDATE_TOKEN || '')) return;
+    staticHandler(req, res);
+  };
   const server = createHttpServer((req, res) => {
     (res as any).__rosetackStartedAt = Date.now();
     trackResponseWrites(res, timeouts.writeTimeout);
@@ -3075,6 +3103,11 @@ async function serve(): Promise<void> {
   } catch (err) {
     console.error('rosetack: dist/server.js failed to load for the serve hooks:', err instanceof Error ? err.message : String(err));
   }
+  // The durable job worker. Every cluster worker runs one; the store's atomic
+  // claim is what keeps a job or a cron minute from running twice.
+  jobsQueue = openJobQueue({ config: serveConfig.jobs, root: process.cwd() });
+  jobsQueue?.installShutdownHook();
+  jobsQueue?.start();
   // T9: dynamic GET/HEAD rides the edge handler - the same compiled code the adapters run.
   const edgeReady = createEdgeHandler(OUT_DIR);
   // Warm every fixed dynamic route once per worker: the render memo is per-worker.
@@ -3162,6 +3195,8 @@ async function serve(): Promise<void> {
     };
     res.once('finish', settle);
     res.once('close', settle);
+    // The queue snapshot, guarded exactly like the revalidate endpoint.
+    if (handleJobsEndpoint(req, res, jobsQueue, process.env.rosetack_REVALIDATE_TOKEN || '')) return;
     // /metrics is the server's own endpoint, answered before routing - the same
     // contract the Go server keeps. A scrape is itself counted like any request.
     if (req.method === 'GET' && pathnameOf(req.url || '/') === '/metrics' && metricsEnabled()) {

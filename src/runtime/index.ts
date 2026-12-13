@@ -4862,6 +4862,119 @@ export function $sse(run: (sse: SSEWriter) => void | Promise<void>, init: SSEIni
   return new Response(stream, { status: init.status ?? 200, headers });
 }
 
+/* ------------------------------------------------------- background jobs */
+
+export type JobBackoff = number | ((attempt: number) => number);
+
+/** What a job run receives: its row id, attempt count and a cancellation signal. */
+export interface JobContext {
+  id: string;
+  name: string;
+  /** 1-based attempt number of this run. */
+  attempt: number;
+  maxAttempts: number;
+  /** Aborted when the run exceeds its timeout or the queue drains. */
+  signal: AbortSignal;
+}
+
+export interface JobOptions {
+  /** The work. A returned promise is awaited; a throw counts as a failed attempt. */
+  run: (payload: any, ctx: JobContext) => unknown;
+  /** Extra attempts after the first one (default 0). */
+  retries?: number;
+  /** Base delay in ms (doubled per attempt) or a function of the attempt. */
+  backoff?: JobBackoff;
+  /** Per-run deadline in ms. */
+  timeout?: number;
+}
+
+export interface CronOptions {
+  /** Deadline for one cron callback. */
+  timeout?: number;
+}
+
+export interface CronRegistration {
+  fn: () => unknown;
+  timeout?: number;
+}
+
+/** The worker installed by the CLI (`rosetack serve/preview/dev`) on globalThis. */
+export interface JobQueueBridge {
+  register(name: string, def: JobOptions): boolean;
+  dispatch(name: string, payload?: unknown): string;
+  cron(expression: string, fn: () => unknown, options?: CronOptions): boolean;
+  snapshot?(): unknown;
+}
+
+type JobGlobal = typeof globalThis & {
+  __rosetackJobDefs?: Map<string, JobOptions>;
+  __rosetackCronDefs?: Map<string, CronRegistration[]>;
+  __rosetackJobQueue?: JobQueueBridge;
+};
+
+// Shared through globalThis: the app bundle and the worker are separate module
+// graphs in a deployment, and a registration made before the worker starts
+// must still be visible to it afterwards.
+const jobGlobal = globalThis as JobGlobal;
+const jobDefs = jobGlobal.__rosetackJobDefs ?? (jobGlobal.__rosetackJobDefs = new Map<string, JobOptions>());
+const cronDefs = jobGlobal.__rosetackCronDefs ?? (jobGlobal.__rosetackCronDefs = new Map<string, CronRegistration[]>());
+
+function jobQueueBridge(): JobQueueBridge | undefined {
+  return jobGlobal.__rosetackJobQueue;
+}
+
+/**
+ * Register a durable background job. `$dispatch(name, payload)` persists an
+ * instance and returns its id immediately; the worker (started by
+ * `rosetack serve` / `preview` / `dev`) runs it, retries failures with
+ * exponential backoff and marks it `dead` after the last attempt.
+ *
+ * ```rose
+ * $job('send-email', {
+ *   run: async (payload) => await sendEmail(payload.to, payload.subject),
+ *   retries: 3,
+ *   backoff: 2_000,
+ *   timeout: 30_000,
+ * });
+ * ```
+ */
+export function $job(name: string, options: JobOptions): boolean {
+  if (typeof name !== 'string' || !name || !options || typeof options.run !== 'function') return false;
+  jobDefs.set(name, options);
+  try { jobQueueBridge()?.register(name, options); } catch { /* the worker reads the shared registry */ }
+  return true;
+}
+
+/**
+ * Enqueue one instance of a registered job and return its id at once. Server
+ * only: without a running worker there is nowhere to persist the work, so the
+ * call throws instead of pretending it succeeded.
+ */
+export function $dispatch(name: string, payload?: unknown): string {
+  const bridge = jobQueueBridge();
+  if (!bridge) throw new Error('$dispatch is only available on the server while the job worker is running (rosetack serve, preview or dev)');
+  return bridge.dispatch(name, payload);
+}
+
+/**
+ * Register a five-field cron task. Every worker registers the same callbacks,
+ * but the store hands each due minute to exactly ONE worker (an atomic lease),
+ * so a multi-process deployment still runs the task once per tick.
+ *
+ * ```rose
+ * $cron('0 3 * * *', async () => await sendDailyDigest());
+ * ```
+ */
+export function $cron(expression: string, fn: () => unknown, options: CronOptions = {}): boolean {
+  const expr = String(expression ?? '').trim();
+  if (!/^[\d*,\-/]+(?:\s+[\d*,\-/]+){4}$/.test(expr) || typeof fn !== 'function') return false;
+  const list = cronDefs.get(expr) ?? [];
+  list.push({ fn, timeout: options.timeout });
+  cronDefs.set(expr, list);
+  try { jobQueueBridge()?.cron(expr, fn, options); } catch { /* the worker reads the shared registry */ }
+  return true;
+}
+
 export function reportVitals(): void {
   if (typeof window === 'undefined' || typeof performance === 'undefined') return;
   const live: Record<string, number> = {};

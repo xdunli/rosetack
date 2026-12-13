@@ -58,15 +58,56 @@ export interface DevtoolsRoute {
   mode: string;
 }
 
+export interface DevtoolsJobRecord {
+  id: string;
+  name: string;
+  status: 'queued' | 'running' | 'succeeded' | 'dead';
+  attempts: number;
+  maxAttempts: number;
+  createdAt: number;
+  runAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  lastError?: string;
+}
+
+export interface DevtoolsCronRecord {
+  expression: string;
+  nextRun: number;
+  lastRun?: number;
+  lastStatus?: string;
+  lastError?: string;
+  runs: number;
+  errors: number;
+}
+
+/** The queue's read-only view for the panel (the same shape `/__rosetack/jobs` serves). */
+export interface DevtoolsJobsSnapshot {
+  worker: string;
+  draining: boolean;
+  config: { driver: 'sqlite' | 'memory'; concurrency: number; pollMs: number; timeout: number };
+  stats: {
+    queued: number;
+    running: number;
+    succeeded: number;
+    dead: number;
+    total: number;
+    oldestQueuedMs: number | null;
+  };
+  recent: DevtoolsJobRecord[];
+  crons: DevtoolsCronRecord[];
+}
+
 export interface DevtoolsSnapshot {
   routes: DevtoolsRoute[];
   requests: DevtoolsRequestRecord[];
   builds: DevtoolsBuildRecord[];
   hmr: DevtoolsHmrRecord[];
+  jobs: DevtoolsJobsSnapshot | null;
 }
 
 export interface DevtoolsEvent {
-  type: 'snapshot' | 'request' | 'build' | 'routes' | 'hmr';
+  type: 'snapshot' | 'request' | 'build' | 'routes' | 'hmr' | 'jobs';
   data: unknown;
 }
 
@@ -77,6 +118,8 @@ export interface DevtoolsOptions {
   getServer: () => any;
   /** Push one named devtools event to every open SSE client. */
   send: (event: DevtoolsEvent) => void;
+  /** The running job queue's snapshot, or null when jobs are disabled. */
+  getJobs?: () => DevtoolsJobsSnapshot | null;
 }
 
 const MAX_REQUESTS = 40;
@@ -196,11 +239,14 @@ export class Devtools {
   }
 
   snapshot(): DevtoolsSnapshot {
+    let jobs: DevtoolsJobsSnapshot | null = null;
+    try { jobs = this.opts.getJobs?.() ?? null; } catch { jobs = null; }
     return {
       routes: this.routes(),
       requests: this.requests.slice(),
       builds: this.builds.slice(),
       hmr: this.hmr.slice(),
+      jobs,
     };
   }
 
@@ -373,6 +419,7 @@ const PANEL_JS = `(function () {
         '<details class="rt-sec" open><summary>State graph</summary><div id="rt-state"></div></details>' +
         '<details class="rt-sec"><summary>RoseUI</summary><div id="rt-roseui"></div></details>' +
         '<details class="rt-sec" open><summary>Build</summary><div id="rt-build"></div></details>' +
+        '<details class="rt-sec" open><summary>Jobs <span class="rt-dim" id="rt-jobs-n"></span></summary><div id="rt-jobs"></div></details>' +
         '<details class="rt-sec"><summary>HMR</summary><div id="rt-hmr"></div></details>' +
       '</div>' +
     '</div>';
@@ -396,7 +443,7 @@ const PANEL_JS = `(function () {
   }
 
   var state = {
-    routes: [], requests: [], builds: [], hmr: [],
+    routes: [], requests: [], builds: [], hmr: [], jobs: null,
     connected: false, open: true, roseui: null, roseuiAt: 0,
   };
   var MAX_REQUESTS = 40;
@@ -525,6 +572,54 @@ const PANEL_JS = `(function () {
     el.innerHTML = html;
   }
 
+  function renderJobs() {
+    var count = $('rt-jobs-n');
+    var el = $('rt-jobs');
+    if (!el) return;
+    var j = state.jobs;
+    if (!j) {
+      if (count) count.textContent = '';
+      el.innerHTML = '<div class="rt-empty">No job worker (disabled or not started).</div>';
+      return;
+    }
+    var s = j.stats || {};
+    if (count) count.textContent = '[' + esc((s.queued || 0) + (s.running || 0)) + ' pending]';
+    var html = '<div class="rt-row"><span class="rt-tag">' + esc(j.config ? j.config.driver : '') + '</span>' +
+      '<span class="rt-dim">queued</span> ' + esc(s.queued) +
+      ' <span class="rt-dim">running</span> ' + esc(s.running) +
+      ' <span class="rt-dim">done</span> ' + esc(s.succeeded) +
+      ' <span class="rt-dim">dead</span> ' + (s.dead ? '<span class="rt-err">' + esc(s.dead) + '</span>' : '0') +
+      (s.oldestQueuedMs !== null && s.oldestQueuedMs !== undefined ? ' <span class="rt-dim">oldest</span> ' + esc(Math.round(s.oldestQueuedMs / 100) / 10) + 's' : '') +
+      (j.draining ? ' <span class="rt-tag">draining</span>' : '') + '</div>';
+    var rows = j.recent || [];
+    if (rows.length) {
+      html += '<table class="rt-table"><thead><tr><th>job</th><th>status</th><th>attempt</th><th>at</th><th>error</th></tr></thead><tbody>';
+      for (var i = 0; i < rows.length && i < 20; i++) {
+        var r = rows[i];
+        var cls = r.status === 'succeeded' ? 'ok' : r.status === 'dead' ? 'err' : r.status === 'running' ? 'mid' : '';
+        html += '<tr><td>' + esc(r.name) + '</td>' +
+          '<td><span class="rt-st ' + cls + '">' + esc(r.status) + '</span></td>' +
+          '<td>' + esc(r.attempts) + '/' + esc(r.maxAttempts) + '</td>' +
+          '<td class="rt-dim">' + esc(time(r.finishedAt || r.startedAt || r.createdAt)) + '</td>' +
+          '<td class="rt-err">' + esc(r.lastError || '') + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    } else {
+      html += '<div class="rt-empty">No jobs yet.</div>';
+    }
+    var crons = j.crons || [];
+    if (crons.length) {
+      html += '<div class="rt-label">cron</div><table class="rt-table"><tbody>';
+      for (var c = 0; c < crons.length; c++) {
+        var k = crons[c];
+        html += '<tr><td>' + esc(k.expression) + '</td><td class="rt-dim">next ' + esc(time(k.nextRun)) + '</td>' +
+          '<td>' + esc(k.runs) + ' runs' + (k.errors ? ' / <span class="rt-err">' + esc(k.errors) + ' errors</span>' : '') + '</td></tr>';
+      }
+      html += '</tbody></table>';
+    }
+    el.innerHTML = html;
+  }
+
   function renderHmr() {
     var el = $('rt-hmr');
     if (!el) return;
@@ -547,6 +642,7 @@ const PANEL_JS = `(function () {
     renderState();
     renderRoseui();
     renderBuild();
+    renderJobs();
     renderHmr();
   }
 
@@ -558,6 +654,7 @@ const PANEL_JS = `(function () {
       state.requests = (data && data.requests) || [];
       state.builds = (data && data.builds) || [];
       state.hmr = (data && data.hmr) || [];
+      state.jobs = (data && data.jobs) || null;
       renderAll();
     } else if (msg.type === 'request') {
       state.requests.unshift(data);
@@ -575,6 +672,9 @@ const PANEL_JS = `(function () {
       state.hmr.unshift(data);
       if (state.hmr.length > MAX_HMR) state.hmr.length = MAX_HMR;
       renderHmr();
+    } else if (msg.type === 'jobs') {
+      state.jobs = data || null;
+      renderJobs();
     }
   }
 
