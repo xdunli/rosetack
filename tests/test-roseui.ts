@@ -3344,6 +3344,79 @@ ok('windowed long lists emit one screen of ops and keep index semantics', () => 
   const smallDl = paintScene(smallScene, smallLayout, theme);
   assert.ok(smallDl.count > 10, 'small list lost its ops');
 
+  // Variable-height rows use the same window, but the row pitch is a cached
+  // measurement instead of a constant. A 10k feed must not measure all rows.
+  ok('windowed variable-height lists measure a window and cache stable heights', () => {
+    const variableRowsOf = (n: number) => Array.from({ length: n }, (_, i) => roseListItem(
+      { key: `v${i}`, action: `v${i}`, ...(i % 7 === 0 ? { height: 90 } : {}) },
+      roseText({ text: i % 5 === 0 ? `Variable row ${i} with a much longer wrapping label` : `Variable ${i}`, font: 'body' }),
+    ));
+    const scene = buildScene(roseScaffold({}, roseList(
+      { key: 'variable', width: 400, height: 800, itemExtent: 50, overscan: 2, variableRows: true } as never,
+      ...variableRowsOf(10000),
+    ) as never), theme);
+    const listIdx = 1;
+    const listVp: RoseViewport = { width: 400, height: 800, density: 1 };
+    const measureCount = (lay: typeof top): number => {
+      let laid = 0;
+      for (let i = scene.firstChild[listIdx]!; i !== -1; i = scene.nextSibling[i]) {
+        if (lay.box[i * 4 + 3]! > 0) laid++;
+      }
+      return laid;
+    };
+
+    const first = layoutScene(scene, listVp, measureText);
+    const firstLaid = measureCount(first);
+    // One screen is 800/50 = 16 rows; two overscan sides add at most 4 rows.
+    assert.ok(firstLaid <= 20, `first frame measured ${firstLaid} of 10000 rows`);
+    assert.ok(first.contentH[listIdx]! > 10000 * 20, 'content height still spans all rows');
+    const cache = scene.rowHeights!;
+    const heights = cache.lists.get(listIdx)!;
+    const measured = cache.measured.get(listIdx)!;
+    let measuredCount = 0;
+    for (let i = 0; i < heights.length; i++) if (measured[i]) measuredCount++;
+    assert.ok(measuredCount <= 20 && measuredCount < heights.length, `only a window is measured (${measuredCount})`);
+
+    // Every row measured in the first frame keeps exactly the same box height
+    // on later frames, including a scrolled frame.
+    const before = Uint8Array.from(measured);
+    const beforeHeights = Float64Array.from(heights);
+    const firstRow = scene.firstChild[listIdx]!;
+    // Record by node index, without rebuilding the row list twice.
+    const beforeBoxes = new Map<number, number>();
+    let row = firstRow;
+    let ordinal = 0;
+    while (row !== -1 && ordinal < heights.length) {
+      if (before[ordinal]) beforeBoxes.set(row, first.box[row * 4 + 3]!);
+      ordinal++;
+      row = scene.nextSibling[row];
+    }
+    // The engine applies document scroll at the root; the variable-list
+    // window itself is selected in list-local coordinates, so a root scroll
+    // reuses the same rows while testing that their cached heights survive.
+    const scrolled = layoutScene(scene, { ...listVp, scrollY: 400 }, measureText);
+    let added = 0;
+    for (let i = 0; i < heights.length; i++) if (measured[i] && !before[i]) added++;
+    assert.ok(added <= 20, `scroll added ${added} measured rows`);
+    row = firstRow;
+    ordinal = 0;
+    while (row !== -1 && ordinal < heights.length) {
+      if (beforeBoxes.has(row)) {
+        assert.equal(
+          scrolled.box[row * 4 + 3], beforeBoxes.get(row),
+          `measured row ${ordinal} changed height after scroll`,
+        );
+        assert.equal(heights[ordinal], beforeHeights[ordinal], `measured row ${ordinal} cache changed`);
+      }
+      ordinal++;
+      row = scene.nextSibling[row];
+    }
+    assert.ok(measureCount(scrolled) <= 20, 'the scrolled frame still lays out only a window');
+    assert.ok(scrolled.contentH[listIdx]! > 10000 * 20, 'scrolled content height still spans all rows');
+    const scrolledOps = paintScene(scene, scrolled, theme);
+    assert.ok(scrolledOps.count < 120, `variable scroll frame emitted ${scrolledOps.count} ops`);
+  });
+
   // Malicious or truncated frames are still refused by the decoder.
   const bad = encodeDisplayList(paintedMid).slice();
   new DataView(bad.buffer, bad.byteOffset, bad.byteLength).setUint32(16, 0xffffffff, true);

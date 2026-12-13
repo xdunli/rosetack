@@ -957,7 +957,7 @@ npm run roseui -- --scene showcase --target all --out .roseui --json
 | `--scene showcase\|gallery` | Select the preview scene |
 | `--build` | Continue to native builds when SDKs are available |
 
-RoseUI does not replace the web page core. It solves a separate problem: one widget definition rendered consistently across many self-painted targets.
+RoseUI does not replace the web page core. It solves a separate problem: one widget definition rendered consistently across many self-painted targets. Long lists can be windowed with fixed rows or variable heights measured once and cached across frames; see [docs/roseui-windowing.md](docs/roseui-windowing.md).
 
 ## Quick start
 
