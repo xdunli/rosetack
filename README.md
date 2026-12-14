@@ -283,6 +283,8 @@ Other state helpers:
 - `$kv(compute, ttl)` memoizes one server computation for a TTL, answering the stale value while a single refresh runs (see [docs/kv.md](docs/kv.md));
 - `$seal.seal/unseal` authenticated-encrypts a token that leaves the server, and `$sealCookie`/`$unsealCookie` wrap a cookie (see [docs/seal.md](docs/seal.md)).
 
+The server data layer (`$db`) is a full SQL toolkit over SQLite with no native module: typed tables, transactions, eager-loaded relations (`include`, no N+1), aggregates, `upsert`, literal `contains` search, and a raw `query`/`execute` escape hatch. The `rosetack db` command migrates, inspects (`tables`, `schema`, ad-hoc `query`) and backs up (`dump`/`restore`) a database. See [docs/data-layer.md](docs/data-layer.md).
+
 ## Authentication
 
 `$auth` signs sessions with HMAC-SHA256 and writes/reads them through an
