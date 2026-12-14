@@ -3716,6 +3716,8 @@ ${bufHead.replace('buffered nonce', 'plain head')}
   await fail('an {#each} with no item name', `<p>{#each rows}</p>\n`, 'missing its item name');
   await fail('an unclosed {#if}', `<p>{#if ok}<span>yes</span></p>\n`, 'unclosed {#if}');
   await fail('an unclosed {#each}', `<p>{#each rows as r}<span>{r}</span></p>\n`, 'unclosed {#each}');
+  await fail('a tag that repeats an attribute', `<div id="a" id="b">x</div>
+`, 'repeats the attribute id');
   {
     fs.writeFileSync(path.join(udDir, 'src', 'pages', 'index.rose'), `<script>\n  let ok = $state(true);\n</script>\n\n<!-- a note: {#if never} this is prose {/if} -->\n{#if ok}<p>shown</p>{/if}\n`);
     const noteBuilt = await run(['build'], udDir);

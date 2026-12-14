@@ -2550,6 +2550,66 @@ function parseLimit(rawScript: string, filePath: string): { window: number; max:
   return { window: win, max: cap };
 }
 
+/**
+ * A tag may not repeat a plain attribute: `<div class="a" class="b">` used to
+ * compile to two class attributes and the browser silently kept the first.
+ * Directives that legitimately repeat (on:, class:, style:, use:, let:,
+ * transition:, animate:, in:, out:) and spreads are left alone.
+ */
+function assertUniqueAttributes(template: string, filePath: string): void {
+  // Comments are not markup: blank them out, keeping offsets for lineAt.
+  const clean = template.replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
+  let i = 0;
+  while (i < clean.length) {
+    const lt = clean.indexOf('<', i);
+    if (lt < 0) break;
+    const t = scanRoseTag(clean, lt);
+    if (!t) { i = lt + 1; continue; }
+    i = t.end;
+    const attrs = t.attrs;
+    if (!attrs.trim()) continue;
+    const seen = new Set<string>();
+    let j = 0;
+    while (j < attrs.length) {
+      while (j < attrs.length && /\s/.test(attrs[j]!)) j++;
+      if (j >= attrs.length) break;
+      const at = j;
+      if (attrs[j] === '{') { j = skipAttrBraces(attrs, j); continue; }
+      while (j < attrs.length && !/[\s=]/.test(attrs[j]!)) j++;
+      const name = attrs.slice(at, j);
+      while (j < attrs.length && /\s/.test(attrs[j]!)) j++;
+      if (attrs[j] === '=') {
+        j++;
+        while (j < attrs.length && /\s/.test(attrs[j]!)) j++;
+        if (attrs[j] === '"' || attrs[j] === "'") j = skipQuoted(attrs, j);
+        else if (attrs[j] === '{') j = skipAttrBraces(attrs, j);
+      }
+      if (name === 'class' || name === 'style' || /^(?:on|use|let|transition|animate|in|out):/.test(name)) continue;
+      if (seen.has(name)) {
+        throw new RoseError('E-TEMPLATE', `${filePath}: <${t.tag}> repeats the attribute ${name}`, {
+          file: filePath, line: lineOf(clean, t.start + 1 + t.tag.length + at),
+          hint: `remove one of the two ${name} attributes - only the first would reach the DOM`,
+        });
+      }
+      seen.add(name);
+    }
+  }
+}
+
+/** Skip a {...} attr value or spread, quote-aware; returns the index after its closing brace. */
+function skipAttrBraces(src: string, i: number): number {
+  let depth = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === '"' || ch === "'") { i = skipQuoted(src, i); continue; }
+    if (ch === '`') { i = skipTemplate(src, i); continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return i + 1; }
+    i++;
+  }
+  return i;
+}
+
 export async function compileComponent(filePath: string, publicDir: string, scopeKey: string, isApi = false, plugins: Plugin[] = [], registry: RoseRegistry = new Map(), resolveFrom = filePath, imageCtx: { config: Required<ImagesConfig>; manifest?: ImageVariant[] } | null = null, ruleTagsExpr: string[] = [], pprRule = false): Promise<CompileResult> {
   let source = await fs.promises.readFile(filePath, 'utf-8');
   for (const p of plugins) {
@@ -2646,6 +2706,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   const styleCss = styleBlocks.join('\n');
   const scopedStyle = styleCss.trim() ? (isLayoutScope ? layoutCss(styleCss) : scopeCss(styleCss, scopeKey)) : '';
   const sourceNoBlocks = stripStyleBlocks(sourceNoHead);
+  assertUniqueAttributes(sourceNoBlocks, filePath);
 
   // A second `<script lang="ts">` block is page code, not template text: the blocks merge
   // in document order …
