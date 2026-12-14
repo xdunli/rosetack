@@ -93,7 +93,7 @@ async function nameOf(fn: () => Promise<unknown>): Promise<string> {
   check(await ws.read('/ws/a.md') === '# hello', 'read returns the shell text verbatim');
   check(calls[0].capability === 'fs-read' && calls[0].options.path === '/ws/a.md', 'read sends { path }');
   const entries = await ws.list('/ws');
-  check(calls[1].capability === 'fs-list' && calls[1].options.path === '/ws', 'list sends { path }');
+  check(calls[1].capability === 'fs-list' && calls[1].options.dir === '/ws', 'list sends { dir } - the name both desktop shells read');
   check(entries.length === 3, 'list keeps every entry');
   check(entries[0].isDir === false && entries[0].size === 7, 'list keeps isDir/size');
   check(entries[1].isDir === true, 'list keeps a directory entry');
@@ -136,6 +136,30 @@ async function nameOf(fn: () => Promise<unknown>): Promise<string> {
   const ws = workspaceFS({ native });
   check(await nameOf(() => ws.read('/x')) === 'UnknownError', 'read answering a number is an UnknownError');
   check(await nameOf(() => ws.list('/x')) === 'UnknownError', 'list carrying an io code is an UnknownError');
+}
+
+// 6b. stat/exists: metadata without the bytes, and "false" only for notfound -
+//     a refused stat must never read as an absent file.
+{
+  const { calls, native } = fakeNative({
+    'fs-stat': { name: 'a.md', path: '/ws/a.md', isDir: false, size: 7, mtime: 1700000000000 },
+  });
+  const ws = workspaceFS({ native });
+  const entry = await ws.stat('/ws/a.md');
+  check(calls[0].capability === 'fs-stat' && calls[0].options.path === '/ws/a.md', 'stat sends { path }');
+  check(entry.isDir === false && entry.size === 7 && entry.mtime === 1700000000000, 'stat returns the entry metadata');
+  check(await ws.exists('/ws/a.md') === true, 'exists is true when stat answers');
+}
+{
+  const missing = fakeNative({ 'fs-stat': { error: 'notfound' } });
+  const ws = workspaceFS({ native: missing.native });
+  check(await ws.exists('/ws/gone.md') === false, 'exists is false for notfound');
+  const denied = fakeNative({ 'fs-stat': { error: 'permission' } });
+  check(await nameOf(() => workspaceFS({ native: denied.native }).exists('/ws/x')) === 'NotAllowedError', 'a refused stat throws instead of answering false');
+  const old = fakeNative({ 'fs-stat': null });
+  check(await nameOf(() => workspaceFS({ native: old.native }).stat('/ws/x')) === 'NotSupportedError', 'a shell without fs-stat is NotSupportedError');
+  const junk = fakeNative({ 'fs-stat': 'nope' });
+  check(await nameOf(() => workspaceFS({ native: junk.native }).stat('/ws/x')) === 'UnknownError', 'a stat that is not an entry is an UnknownError');
 }
 
 // 7. Pickers: null is the documented "the user cancelled" answer and never

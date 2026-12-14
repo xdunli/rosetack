@@ -816,8 +816,42 @@ fn native_call(body: &str, shared: &Shared, proxy: &EventLoopProxy<NativeEvent>)
                 _ => Value::Null,
             }
         }
+        "fs-stat" => {
+            // Metadata without reading the file: an editor that asks "is this
+            // note still there, and did it change" must not pull a 30k-line
+            // document through the bridge to find out.
+            let path = options.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            match inside(shared, path) {
+                Some(path) => match std::fs::metadata(&path) {
+                    Ok(meta) => {
+                        let mtime = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
+                        json!({
+                            "name": path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                            "path": path.to_string_lossy(),
+                            "isDir": meta.is_dir(),
+                            "size": meta.len(),
+                            "mtime": mtime,
+                        })
+                    }
+                    Err(err) => fs_error(fs_error_code(&err)),
+                },
+                None => fs_error("outside-root"),
+            }
+        }
         "fs-list" => {
-            let dir = options.get("dir").and_then(|v| v.as_str()).unwrap_or("");
+            // `dir` is the contract name; `path` is what the OPFS shell and the
+            // first cut of the workspace adapter sent. Accept both rather than
+            // list the root when a caller names the directory the other way.
+            let dir = options
+                .get("dir")
+                .or_else(|| options.get("path"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             match inside(shared, dir) {
                 Some(path) => fs_list(&path),
                 None => fs_error("outside-root"),
@@ -835,7 +869,11 @@ fn native_call(body: &str, shared: &Shared, proxy: &EventLoopProxy<NativeEvent>)
         }
         "fs-write" => {
             let path = options.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let content = options.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let content = options
+                .get("content")
+                .or_else(|| options.get("text"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             match inside(shared, path) {
                 Some(path) => {
                     if let Some(parent) = path.parent() {

@@ -2290,7 +2290,7 @@ export const RUST_DESKTOP_CAPABILITIES = [
   'window-control', 'window-open', 'window-post', 'context-menu', 'modal',
   'notify', 'clipboard-read', 'clipboard-write', 'open-external',
   'fs-authorize-root', 'fs-pick-directory', 'fs-pick-file', 'fs-list',
-  'fs-read', 'fs-write', 'fs-mkdir', 'fs-rename', 'fs-remove',
+  'fs-stat', 'fs-read', 'fs-write', 'fs-mkdir', 'fs-rename', 'fs-remove',
 ];
 
 /**

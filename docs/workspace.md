@@ -30,6 +30,8 @@ try {
 |---|---|---|
 | `read(path)` | the UTF-8 text | `NotFoundError`, `NotAllowedError`, `UnknownError`, `NotSupportedError` |
 | `list(path)` | `{ name, path, isDir, size?, mtime? }[]` (empty for an empty dir) | same |
+| `stat(path)` | one entry's metadata - the file's bytes never cross the bridge | same |
+| `exists(path)` | `true` / `false`; **false only for "not there"** - a refused or failed stat throws | same |
 | `write(path, text)` | `undefined` | same |
 | `mkdir(path)` | `undefined` | same |
 | `rename(from, to)` | `undefined` | same |
@@ -64,6 +66,16 @@ cannot tell apart from "no such capability": those shells get
 `NotSupportedError` instead of the precise codes. Upgrade the shell (or the
 `rosetack` version that generated it) to get `NotFoundError` /
 `NotAllowedError`.
+
+## Option names (the shells used to disagree)
+
+The capability contract names one option per call: `fs-list` takes `dir`,
+`fs-write` takes `content`, `fs-rename` takes `from`/`to`, everything else
+`path`, and `fs-stat` is part of the same family (0.2.13+). The OPFS shells
+(the WebView family) used to read `path` for a listing and `text` for a write,
+so a caller of the documented contract listed the workspace root and wrote an
+empty file. Every shell now accepts both spellings; the adapter sends the
+contract's.
 
 ## Scope
 

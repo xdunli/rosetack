@@ -809,8 +809,9 @@ catch (err) {
 }
 ```
 
-对外只有 `read`、`list`、`write`、`mkdir`、`rename`、`remove`、`pickDirectory`、
-`pickFile`；没有文件系统的目标会答 `NotSupportedError`，绝不会把「读不了」当成空文件。
+对外只有 `read`、`list`、`stat`、`exists`、`write`、`mkdir`、`rename`、`remove`、
+`pickDirectory`、`pickFile`；没有文件系统的目标会答 `NotSupportedError`，绝不会把「读不了」
+当成空文件，`exists` 只在「确实不存在」时回 false（权限失效会抛错）。
 详见 [docs/workspace.md](docs/workspace.md)。
 
 ## RoseUI 自绘引擎

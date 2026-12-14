@@ -987,9 +987,11 @@ catch (err) {
 }
 ```
 
-`read`, `list`, `write`, `mkdir`, `rename`, `remove`, `pickDirectory` and
-`pickFile` are the whole surface; a target without a file system answers
-`NotSupportedError`, never an empty file. See [docs/workspace.md](docs/workspace.md).
+`read`, `list`, `stat`, `exists`, `write`, `mkdir`, `rename`, `remove`,
+`pickDirectory` and `pickFile` are the whole surface; a target without a file
+system answers `NotSupportedError`, never an empty file, and `exists` answers
+false only for "not there" - a refused stat throws. See
+[docs/workspace.md](docs/workspace.md).
 
 ## RoseUI display-list engine
 

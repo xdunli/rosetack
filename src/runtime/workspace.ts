@@ -69,6 +69,7 @@ export type NativeCall = (capability: string, options?: Record<string, unknown>)
 
 const FS_READ = 'fs-read';
 const FS_LIST = 'fs-list';
+const FS_STAT = 'fs-stat';
 const FS_WRITE = 'fs-write';
 const FS_MKDIR = 'fs-mkdir';
 const FS_RENAME = 'fs-rename';
@@ -112,6 +113,11 @@ export interface WorkspaceFS {
   read(path: string): Promise<string>;
   /** The entries of a directory (empty for an empty one - never an error). */
   list(path: string): Promise<WorkspaceEntry[]>;
+  /** One entry's metadata, without reading the file's bytes. */
+  stat(path: string): Promise<WorkspaceEntry>;
+  /** Whether the path exists. False only for "not there": a refused or failed
+   *  read throws, so a lost permission never reads as an absent file. */
+  exists(path: string): Promise<boolean>;
   write(path: string, text: string): Promise<void>;
   mkdir(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
@@ -156,6 +162,33 @@ export function workspaceFS(options: WorkspaceFSOptions = {}): WorkspaceFS {
     return true;
   };
 
+  const asEntry = (raw: unknown): WorkspaceEntry => {
+    const entry = (raw ?? {}) as Record<string, unknown>;
+    const full = typeof entry.path === 'string' ? entry.path : '';
+    const name = typeof entry.name === 'string' ? entry.name : full.split(/[\\/]/).pop() || '';
+    return {
+      name,
+      path: full,
+      isDir: entry.isDir === true,
+      size: typeof entry.size === 'number' ? entry.size : undefined,
+      mtime: typeof entry.mtime === 'number' ? entry.mtime : undefined,
+    };
+  };
+
+  const statOf = async (path: string): Promise<WorkspaceEntry> => {
+    const answer = await invoke(FS_STAT, { path }, path);
+    const code = failureCode(answer);
+    if (code) {
+      throw new WorkspaceError(code, FS_STAT, path,
+        code === 'unsupported' ? 'the shell answered null - it predates fs-stat, or has no fs support' : undefined);
+    }
+    if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
+      throw new WorkspaceError('io', FS_STAT, path, 'the shell answered something that is not an entry');
+    }
+    const entry = asEntry(answer);
+    return { ...entry, path: entry.path || path };
+  };
+
   return {
     async read(path) {
       const answer = await invoke(FS_READ, { path }, path);
@@ -171,25 +204,34 @@ export function workspaceFS(options: WorkspaceFSOptions = {}): WorkspaceFS {
     },
 
     async list(path) {
-      const answer = await invoke(FS_LIST, { path }, path);
+      // `dir`, not `path`: fs-list names the directory it lists, and the two
+      // desktop shells read `dir`. The OPFS shell reads either.
+      const answer = await invoke(FS_LIST, { dir: path }, path);
       const code = failureCode(answer);
       if (code) {
         throw new WorkspaceError(code, FS_LIST, path,
           code === 'unsupported' ? 'the shell answered null - it predates the fs error codes, or has no fs support' : undefined);
       }
       if (!Array.isArray(answer)) throw new WorkspaceError('io', FS_LIST, path, 'the shell answered something that is not a list');
+      const base = path.replace(/[\\/]+$/, '');
       return answer.map((raw) => {
-        const entry = (raw ?? {}) as Record<string, unknown>;
-        const full = typeof entry.path === 'string' ? entry.path : '';
-        const name = typeof entry.name === 'string' ? entry.name : full.split(/[\\/]/).pop() || '';
-        return {
-          name,
-          path: full || `${path.replace(/[\\/]+$/, '')}/${name}`,
-          isDir: entry.isDir === true,
-          size: typeof entry.size === 'number' ? entry.size : undefined,
-          mtime: typeof entry.mtime === 'number' ? entry.mtime : undefined,
-        };
+        const entry = asEntry(raw);
+        return { ...entry, path: entry.path || `${base}/${entry.name}` };
       });
+    },
+
+    stat: statOf,
+
+    async exists(path) {
+      try {
+        await statOf(path);
+        return true;
+      } catch (err) {
+        // Only "not there" is false: a refused or failed stat must not read as
+        // an absent file (that is the bug this whole module exists to close).
+        if (err instanceof WorkspaceError && err.code === 'notfound') return false;
+        throw err;
+      }
     },
 
     async write(path, text) {

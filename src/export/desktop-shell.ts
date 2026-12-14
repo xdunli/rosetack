@@ -665,10 +665,10 @@ function renderCapabilities(native: NativeCapability[], appInfo: { id: string; n
     }
 `);
   }
-  if (native.includes('fs-list') || native.includes('fs-read') || native.includes('fs-write') || native.includes('fs-mkdir') || native.includes('fs-remove')) {
+  if (native.includes('fs-list') || native.includes('fs-read') || native.includes('fs-stat') || native.includes('fs-write') || native.includes('fs-mkdir') || native.includes('fs-remove')) {
     // The WebView shells have no OS workspace root: their sandbox IS the Origin Private
     // File System - private to this app's origin, persistent across launches …
-    branches.push(`    if (capability === 'fs-list' || capability === 'fs-read' || capability === 'fs-write' || capability === 'fs-mkdir' || capability === 'fs-remove') {
+    branches.push(`    if (capability === 'fs-list' || capability === 'fs-read' || capability === 'fs-stat' || capability === 'fs-write' || capability === 'fs-mkdir' || capability === 'fs-remove') {
       if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') return null;
       // A DOMException from the OPFS carries the FSA name already; anything
       // else (a TypeError for a file where a directory should be) is a
@@ -697,7 +697,10 @@ function renderCapabilities(native: NativeCapability[], appInfo: { id: string; n
         var handle = await w.dir.getFileHandle(w.name, { create: true });
         if (typeof handle.createWritable !== 'function') return false;
         var stream = await handle.createWritable();
-        await stream.write(String(options.text == null ? '' : options.text));
+        // 'content' is the contract name; 'text' is what this shell shipped
+        // with. Accept both - a write that names the argument the other way
+        // used to succeed with an empty file.
+        await stream.write(String(options.content != null ? options.content : (options.text == null ? '' : options.text)));
         await stream.close();
         return true;
       }
@@ -709,6 +712,27 @@ function renderCapabilities(native: NativeCapability[], appInfo: { id: string; n
           return String(await f.text());
         } catch (missing) { return { error: missingName(missing) }; }
       }
+      if (capability === 'fs-stat') {
+        // A stat that reads nothing: the entry's own metadata, or notfound.
+        var sd = await resolveDir(options.path, false);
+        if (!sd) return { error: 'notfound' };
+        if (!sd.name) return { name: '', path: '', isDir: true, size: 0, mtime: 0 };
+        try {
+          var sf = await (await sd.dir.getFileHandle(sd.name)).getFile();
+          return {
+            name: sf.name,
+            path: String(options.path),
+            isDir: false,
+            size: sf.size,
+            mtime: sf.lastModified
+          };
+        } catch (notAFile) {
+          try {
+            await sd.dir.getDirectoryHandle(sd.name);
+            return { name: sd.name, path: String(options.path), isDir: true, size: 0, mtime: 0 };
+          } catch (missing) { return { error: missingName(missing) }; }
+        }
+      }
       if (capability === 'fs-mkdir') {
         var md = await resolveDir(options.path, true);
         if (!md) return false;
@@ -716,7 +740,8 @@ function renderCapabilities(native: NativeCapability[], appInfo: { id: string; n
         return true;
       }
       if (capability === 'fs-list') {
-        var ld = await resolveDir(options.path, false);
+        var lp = options.dir != null ? options.dir : options.path; // 'dir' is the contract name
+        var ld = await resolveDir(lp, false);
         if (!ld) return { error: 'notfound' };
         var target;
         try { target = ld.name ? await ld.dir.getDirectoryHandle(ld.name) : ld.dir; } catch (missing) { return { error: missingName(missing) }; }

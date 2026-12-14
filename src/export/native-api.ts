@@ -42,11 +42,17 @@ export type NativeCapability = 'window' | 'camera' | 'geolocation' | 'clipboard-
   //   fs-pick-directory -> string[] (the picked folder becomes the workspace root) | null
   //   fs-pick-file      -> string[] (each picked file is readable) | null
   //   fs-list           -> [{ name, path, isDir, size, mtime }] | { error }
+  //   fs-stat           -> { name, path, isDir, size, mtime } | { error }
+  //                        (metadata only - the bytes never cross the bridge)
   //   fs-read           -> utf8 string | { error }
   //   fs-write          -> true
   //   fs-mkdir          -> true
   //   fs-rename         -> true
   //   fs-remove         -> true (all fs-* scoped to the workspace root)
+  // The option names are part of the contract: fs-list takes `dir`, fs-write
+  // takes `content`, fs-rename takes `from`/`to`, everything else `path`. The
+  // shells also accept the other spelling a caller might have used (`path` for
+  // list, `text` for write) instead of answering success with an empty file.
   // A refused READ answers { error: 'notfound' | 'permission' | 'io' |
   // 'outside-root' } - never null, which used to mean both "no such file" and
   // "could not read it", so an adapter could not tell an empty workspace from
@@ -81,7 +87,7 @@ export type NativeCapability = 'window' | 'camera' | 'geolocation' | 'clipboard-
   // from a WebView - the contract names this honestly in the answer.
   //   screen-brightness  -> { level 0..1, system: false } | null
   | 'screen-brightness'
-  | 'fs-pick-directory' | 'fs-pick-file' | 'fs-list' | 'fs-read' | 'fs-write' | 'fs-mkdir' | 'fs-rename' | 'fs-remove'
+  | 'fs-pick-directory' | 'fs-pick-file' | 'fs-list' | 'fs-stat' | 'fs-read' | 'fs-write' | 'fs-mkdir' | 'fs-rename' | 'fs-remove'
   // set-theme-source: the page's manual light/dark also drives nativeTheme, so
   // the window material (vibrancy / Mica) follows the app's own theme switch.
   | 'set-theme-source'
@@ -97,7 +103,7 @@ export type NativeCapability = 'window' | 'camera' | 'geolocation' | 'clipboard-
 
 export const NATIVE_CAPABILITIES: NativeCapability[] = ['window', 'camera', 'geolocation', 'clipboard-read', 'clipboard-write', 'share', 'scan-code', 'make-phone-call', 'vibrate', 'toast', 'modal', 'get-battery', 'get-network-type', 'get-system-info', 'save-image', 'keep-awake', 'check-permission', 'app-info', 'request-permission',
   'window-control', 'window-open', 'window-post', 'window-glass-toggle', 'context-menu', 'notify', 'global-shortcut', 'biometric-auth', 'screen-brightness', 'secure-store', 'push-subscribe', 'push-token', 'qr-scan', 'hot-update',
-  'fs-pick-directory', 'fs-pick-file', 'fs-list', 'fs-read', 'fs-write', 'fs-mkdir', 'fs-rename', 'fs-remove', 'set-theme-source', 'window-traffic-lights', 'fs-authorize-root'];
+  'fs-pick-directory', 'fs-pick-file', 'fs-list', 'fs-stat', 'fs-read', 'fs-write', 'fs-mkdir', 'fs-rename', 'fs-remove', 'set-theme-source', 'window-traffic-lights', 'fs-authorize-root'];
 
 /** The export registry's target names. Duplicated as a plain union so this
  *  module does not import the registry, which imports every emitter. */
@@ -351,7 +357,7 @@ export const NATIVE_TARGETS: Record<NativeTarget, NativeTargetSupport> = {
     helper: 'useNative',
     capabilities: ['camera', 'geolocation', 'clipboard-read', 'clipboard-write', 'share', 'vibrate', 'scan-code', 'make-phone-call', 'toast', 'modal', 'get-network-type', 'get-system-info', 'get-battery', 'save-image', 'keep-awake', 'check-permission', 'app-info', 'request-permission',
       'window-control', 'window-open', 'window-post', 'window-glass-toggle', 'context-menu', 'notify', 'global-shortcut', 'biometric-auth', 'screen-brightness', 'secure-store', 'push-subscribe', 'push-token', 'qr-scan', 'hot-update', 'set-theme-source', 'window-traffic-lights',
-      'fs-pick-directory', 'fs-pick-file', 'fs-list', 'fs-read', 'fs-write', 'fs-mkdir', 'fs-rename', 'fs-remove', 'fs-authorize-root'],
+      'fs-pick-directory', 'fs-pick-file', 'fs-list', 'fs-stat', 'fs-read', 'fs-write', 'fs-mkdir', 'fs-rename', 'fs-remove', 'fs-authorize-root'],
     platform: {
       camera: 'navigator.mediaDevices.getUserMedia',
       geolocation: 'navigator.geolocation',
@@ -380,6 +386,7 @@ export const NATIVE_TARGETS: Record<NativeTarget, NativeTargetSupport> = {
       'fs-pick-directory': 'dialog.showOpenDialog(openDirectory) - sets the workspace root',
       'fs-pick-file': 'dialog.showOpenDialog(openFile, multiSelections)',
       'fs-list': 'fs.readdir + stat under the workspace root',
+      'fs-stat': 'fs.statSync under the workspace root (no file bytes)',
       'fs-read': 'fs.readFileSync (utf8) under the workspace root',
       'fs-write': 'fs.writeFileSync under the workspace root',
       'fs-mkdir': 'fs.mkdirSync(recursive) under the workspace root',

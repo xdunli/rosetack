@@ -33,6 +33,8 @@ export interface WorkspaceFSOptions {
 export interface WorkspaceFS {
   read(path: string): Promise<string>;
   list(path: string): Promise<WorkspaceEntry[]>;
+  stat(path: string): Promise<WorkspaceEntry>;
+  exists(path: string): Promise<boolean>;
   write(path: string, text: string): Promise<void>;
   mkdir(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;

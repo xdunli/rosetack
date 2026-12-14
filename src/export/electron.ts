@@ -371,6 +371,9 @@ ${native.includes('camera') ? `    if (capability === 'camera') {
     if (capability === 'fs-list') {
       return await ipcRenderer.invoke('rosetack:fs', 'list', opts);
     }
+    if (capability === 'fs-stat') {
+      return await ipcRenderer.invoke('rosetack:fs', 'stat', opts);
+    }
     if (capability === 'fs-read') {
       return await ipcRenderer.invoke('rosetack:fs', 'read', opts);
     }
@@ -905,7 +908,10 @@ ipcMain.handle('rosetack:fs', async (e, op, opts) => {
       return res.filePaths.slice();
     }
     if (op === 'list') {
-      const dir = insideWorkspace(o.dir);
+      // 'dir' is the contract name; 'path' is what the OPFS shell and the first
+      // cut of the workspace adapter sent. Accept both instead of listing the
+      // root when a caller names the directory the other way.
+      const dir = insideWorkspace(o.dir != null ? o.dir : o.path);
       if (!dir) return { error: 'outside-root' };
       let entries;
       try {
@@ -938,11 +944,29 @@ ipcMain.handle('rosetack:fs', async (e, op, opts) => {
         return { error: errCode(err) };
       }
     }
+    if (op === 'stat') {
+      // Metadata without the file's bytes: "is it still there, did it change"
+      // must not pull a whole document across the IPC boundary.
+      const target = insideWorkspace(o.path);
+      if (!target) return { error: 'outside-root' };
+      try {
+        const st = fs.statSync(target);
+        return {
+          name: path.basename(target),
+          path: target,
+          isDir: st.isDirectory(),
+          size: st.size,
+          mtime: Math.round(st.mtimeMs),
+        };
+      } catch (err) {
+        return { error: errCode(err) };
+      }
+    }
     if (op === 'write') {
       const file = insideWorkspace(o.path);
       if (!file) return false;
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(file, String(o.content == null ? '' : o.content), 'utf8');
+      fs.writeFileSync(file, String(o.content != null ? o.content : (o.text == null ? '' : o.text)), 'utf8');
       return true;
     }
     if (op === 'mkdir') {

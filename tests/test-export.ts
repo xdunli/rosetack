@@ -1074,6 +1074,26 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     const elMain = readFileSync(join(elFs.outDir, 'main.cjs'), 'utf8');
     assert(elMain.includes("return { error: 'outside-root' }") && elMain.includes("return { error: errCode(err) }"), 'electron: fs-read/fs-list answer an error code instead of null');
     assert(elMain.includes("if (code === 'ENOENT' || code === 'ENOTDIR') return 'notfound'") && elMain.includes("if (code === 'EACCES' || code === 'EPERM') return 'permission'"), 'electron: the io error code is mapped, not flattened');
+    // The option names are the contract: fs-list reads `dir`, fs-write `content`,
+    // and the other spelling a caller may have used is accepted rather than
+    // silently listing the root or writing an empty file.
+    assert(elMain.includes('o.dir != null ? o.dir : o.path'), 'electron: fs-list accepts path as well as dir');
+    assert(elMain.includes("o.content != null ? o.content : (o.text == null ? '' : o.text)"), 'electron: fs-write accepts text as well as content');
+    const elPreload = readFileSync(join(elFs.outDir, 'preload.cjs'), 'utf8');
+    assert(elMain.includes("if (op === 'stat')") && elPreload.includes("if (capability === 'fs-stat')"), 'electron: fs-stat ships in both halves of the bridge');
+    assert(/if \(op === 'stat'\)[\s\S]{0,400}isDir: st\.isDirectory\(\)/.test(elMain), 'electron: fs-stat answers an entry, not the file bytes');
+    // The OPFS shells (the WebView family) had the other spelling: fs-list read
+    // `path`, fs-write read `text`. A caller of the contract got the root listed
+    // and an empty file written, so both spellings are accepted now.
+    const fsProjOpfs = join(scratch, 'fs-err-opfs');
+    mkdirSync(join(fsProjOpfs, 'src/pages'), { recursive: true });
+    writeFileSync(join(fsProjOpfs, 'src/pages/index.rose'),
+      `<script>\nlet t = useNative('fs-read');\nasync function w() { await useNative('fs-write', { path: '/a', content: 'x' }); }\n</script>\n<p>{t}</p>\n`);
+    const opfs = await exportProject('wails', fsProjOpfs, { apiBase: 'x', outRoot: join(scratch, 'fs-err-opfs-out') });
+    const opfsBridge = readFileSync(join(opfs.outDir, 'frontend', 'dist', 'rosetack-shell.js'), 'utf8');
+    assert(opfsBridge.includes('options.content != null ? options.content'), 'opfs: fs-write reads content, the contract name');
+    assert(opfsBridge.includes('options.dir != null ? options.dir : options.path'), 'opfs: fs-list reads dir as well as path');
+    assert(opfsBridge.includes("capability === 'fs-stat'"), 'opfs: fs-stat is answered by the same branch');
     // No icon in the project: the placeholder keeps the build green, and the
     // warning says which file to draw.
     const bare = join(scratch, 'icon-bare');
@@ -11794,6 +11814,10 @@ export function total(items: LineItem[]): number {
     // from "I could not read it" (the report's fs-shim could not).
     assert(rdMain.includes('fn fs_error(') && rdMain.includes('"outside-root"'), 'a refused fs read answers { error: outside-root }, not null');
     assert(rdMain.includes('std::io::ErrorKind::NotFound => "notfound"') && rdMain.includes('std::io::ErrorKind::PermissionDenied => "permission"'), 'the io error kind becomes an error code');
+    // The option names are the contract, and the other spelling is accepted.
+    assert(rdMain.includes('.or_else(|| options.get("path"))'), 'rust-desktop: fs-list accepts path as well as dir');
+    assert(rdMain.includes('.or_else(|| options.get("text"))'), 'rust-desktop: fs-write accepts text as well as content');
+    assert(rdMain.includes('"fs-stat" => {') && rdMain.includes('.get("path").and_then(|v| v.as_str())'), 'rust-desktop: fs-stat answers metadata without the file bytes');
     const rdKernel = readFileSync(join(rdEx.outDir, 'kernel', 'src', 'lib.rs'), 'utf8');
     assert(rdKernel.includes('pub mod pricing;'), 'the transpiled business module rides the desktop kernel');
     const rdCargo = readFileSync(join(rdEx.outDir, 'Cargo.toml'), 'utf8');
