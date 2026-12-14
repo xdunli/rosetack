@@ -2626,8 +2626,27 @@ function rewriteInspectCalls(script: string): string {
     }
     if (j >= masked.length) break;
     const args = script.slice(i + NEEDLE.length, j);
-    out += script.slice(pos, i) + `__inspect(() => ([${args}]))`;
-    pos = j + 1;
+    let end = j + 1;
+    let log = '';
+    // $inspect(...).with(fn) swaps the logger.
+    const withM = /^\s*\.with\s*\(/.exec(masked.slice(end));
+    if (withM) {
+      const open = end + withM[0].length - 1;
+      let depthW = 0;
+      let k = open;
+      while (k < masked.length) {
+        const ch = masked[k];
+        if (ch === '(' || ch === '[' || ch === '{') depthW++;
+        else if (ch === ')' || ch === ']' || ch === '}') { depthW--; if (depthW === 0) break; }
+        k++;
+      }
+      if (k < masked.length) {
+        log = ', ' + script.slice(open + 1, k);
+        end = k + 1;
+      }
+    }
+    out += script.slice(pos, i) + `__inspect(() => ([${args}])${log})`;
+    pos = end;
     i = masked.indexOf(NEEDLE, pos);
   }
   return out + script.slice(pos);

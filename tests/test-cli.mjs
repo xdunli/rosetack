@@ -1069,6 +1069,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
   let boxInd = $state(false);
   let note = $state('n');
   $inspect(q());
+  $inspect(q()).with((...a) => void a);
   let hits = $data(async () => {
     const rows = [{ title: 'alpha', body: 'one <strong>bold</strong> word' }, { title: 'beta', body: 'two <em>tilted</em> words' }];
     const t = q().toLowerCase();

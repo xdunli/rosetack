@@ -448,7 +448,7 @@ export function $throttle<A extends unknown[]>(fn: (...args: A) => void, ms: num
  * the signal reads inside it subscribe, and log once per distinct value.
  * Nothing runs on the server (there is no document and no updates).
  */
-export function __inspect(fn: () => unknown): void {
+export function __inspect(fn: () => unknown, log: (...a: unknown[]) => void = console.log): void {
   let last: string | undefined;
   $effect(() => {
     const value = fn();
@@ -456,7 +456,7 @@ export function __inspect(fn: () => unknown): void {
     try { text = JSON.stringify(value); } catch { text = String(value); }
     if (text !== last) {
       last = text;
-      console.log('[inspect]', value);
+      log('[inspect]', value);
     }
   });
 }
