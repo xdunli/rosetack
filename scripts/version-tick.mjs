@@ -94,15 +94,23 @@ function main() {
   const count = Number(git(['rev-list', '--count', range]));
   const target = targetForTag(tag || 'root');
   const current = readVersion();
+  // A version stamped before the tag was made (the files updated while the
+  // commits piled up) is the release this range is due. Bumping again would
+  // skip it and tag a version whose source never existed.
+  const tagVersion = tag ? tag.replace(/^v/, '').trim() : '';
+  const expected = tagVersion ? nextPatch(tagVersion) : nextPatch(current);
+  const next = tagVersion && current === expected ? current : nextPatch(current);
+  const alreadyStamped = next === current;
 
   if (count < target) {
     console.log(`version-tick: ${count}/${target} commits since ${tag || 'the root commit'} - not due yet (${current}).`);
     return;
   }
 
-  const next = nextPatch(current);
   const nextTag = `v${next}`;
-  console.log(`version-tick: ${count}/${target} commits since ${tag || 'the root commit'} - release due: ${current} -> ${next} (${nextTag})`);
+  console.log(alreadyStamped
+    ? `version-tick: ${count}/${target} commits since ${tag || 'the root commit'} - release due: ${current} is already stamped, tag ${nextTag}`
+    : `version-tick: ${count}/${target} commits since ${tag || 'the root commit'} - release due: ${current} -> ${next} (${nextTag})`);
 
   if (check) {
     console.log('version-tick: --check, nothing written.');
@@ -110,13 +118,17 @@ function main() {
   }
 
   // The bump rides in the last commit, so the history stays one commit per change.
-  setVersion(next);
-  git(['add', 'package.json', 'package-lock.json', 'src/FRAMEWORK_VERSION']);
-  git(['commit', '--amend', '--no-edit', '--no-verify']);
+  if (!alreadyStamped) {
+    setVersion(next);
+    git(['add', 'package.json', 'package-lock.json', 'src/FRAMEWORK_VERSION']);
+    git(['commit', '--amend', '--no-edit', '--no-verify']);
+  }
   git(['tag', '-a', nextTag, '-m', next]);
 
   const head = git(['rev-parse', '--short', 'HEAD']);
-  console.log(`version-tick: ${current} -> ${next}, tagged ${nextTag} at ${head} (${count}/${target} commits). Not pushed.`);
+  console.log(alreadyStamped
+    ? `version-tick: tagged ${nextTag} at ${head} (${count}/${target} commits). Not pushed.`
+    : `version-tick: ${current} -> ${next}, tagged ${nextTag} at ${head} (${count}/${target} commits). Not pushed.`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(SELF)) {

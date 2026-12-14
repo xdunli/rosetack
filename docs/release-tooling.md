@@ -15,6 +15,10 @@ updates `package.json`, the two root entries of `package-lock.json` and
 `git commit --amend --no-edit`, and makes an annotated `vX.Y.Z` tag. It never
 pushes.
 
+A version already stamped ahead of the last tag (the files were updated while
+the commits piled up) is released as-is: the script tags that stamped version
+and leaves the commit alone instead of bumping again and skipping it.
+
 ```sh
 node scripts/version-tick.mjs           # check, and release when due
 node scripts/version-tick.mjs --check   # only report; writes nothing

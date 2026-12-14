@@ -251,4 +251,25 @@ function unzipAll(file, target) {
   assert(!tagNames(dir).includes('v0.3.0'), 'no 0.3.0 tag is made');
 }
 
+// 6: a version stamped ahead of its tag is released, not skipped.
+{
+  const tagVersion = '0.2.7';
+  const stamped = '0.2.8';
+  const target = targetForTag(`v${tagVersion}`);
+  const dir = makeRepo({ version: stamped, tag: `v${tagVersion}`, commits: target });
+  made.push(dir);
+  const before = git(dir, 'rev-parse', 'HEAD');
+  const commits = commitCount(dir);
+  const check = node(dir, 'scripts/version-tick.mjs', '--check');
+  assert(check.includes(`tag v${stamped}`), 'the plan tags the stamped version instead of bumping it again');
+  node(dir, 'scripts/version-tick.mjs');
+  assert(readVersion(dir) === stamped, 'the stamped version is not bumped past');
+  assert(readStamp(dir) === stamped, 'the stamp is still the released version');
+  assert(tagNames(dir).includes(`v${stamped}`), 'the tag names the stamped version');
+  assert(!tagNames(dir).includes('v0.2.9'), 'the next patch is not skipped into');
+  assert(git(dir, 'rev-parse', 'HEAD') === before, 'an already-stamped release leaves HEAD alone');
+  assert(commitCount(dir) === commits, 'an already-stamped release adds no commit');
+  assert(git(dir, 'status', '--porcelain') === '', 'the worktree stays clean');
+}
+
 console.log(`\n${assertions} assertions passed.`);
