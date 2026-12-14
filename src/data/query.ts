@@ -40,6 +40,8 @@ export interface TableClient<T extends TableDefinition<any>> {
   update(where: Where<T>, values: InsertOf<T>): Promise<number>;
   delete(where: Where<T>): Promise<number>;
   count(where?: Where<T>): Promise<number>;
+  /** True when at least one row matches - LIMIT 1, not a full count. */
+  exists(where?: Where<T>): Promise<boolean>;
   aggregate(spec?: AggregateSpec<T>): Promise<Record<string, unknown>[]>;
   /** Insert, or update the row that conflicts on `conflict` (default: the
    *  primary key), atomically in one transaction. */
@@ -314,10 +316,19 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
     });
   };
 
+  const exists = async (where?: Where<T>): Promise<boolean> => {
+    const filter = compileWhere(where, columns());
+    const driver = await getDriver();
+    // SELECT * (not a literal) so the memory driver's parser handles it too.
+    const rows = await driver.query<Record<string, unknown>>(`SELECT * FROM ${quoteIdent(name)}${filter.sql} LIMIT 1`, filter.params);
+    return rows.length > 0;
+  };
+
   return {
     name,
     aggregate,
     upsert,
+    exists,
     find,
     findOne,
     insert: insert as TableClient<T>['insert'],

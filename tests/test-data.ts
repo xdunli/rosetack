@@ -868,6 +868,19 @@ if (await sqliteAvailable()) {
   assert(!notFile.ok && Object.values(notFile.errors)[0].includes('must be a file'), 'file: a non-file value is rejected');
 }
 
+// --- exists: a cheap presence check ---------------------------------------
+{
+  const t = defineTable('exists_items', { id: integer().primaryKey(), name: text().notNull() });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(t));
+  assert((await db.exists_items.exists()) === false, 'exists is false on an empty table');
+  await db.exists_items.insert({ name: 'x' });
+  assert((await db.exists_items.exists()) === true, 'exists is true once a row matches');
+  assert((await db.exists_items.exists({ name: { eq: 'nope' } })) === false, 'exists respects the where clause');
+  await driver.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }
