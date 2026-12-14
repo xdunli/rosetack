@@ -3250,7 +3250,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // object the state holds.
   let bindUsesPath = false;
   const bindExpanded = wired.template.replace(
-    /\sbind:(value|checked|this|open)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
+    /\sbind:(value|checked|this|open|files)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
     (whole, kind: string, root: string, tail: string, offset: number, str: string) => {
       const tagStart = str.lastIndexOf('<', offset);
       const tagText = tagStart >= 0 ? str.slice(tagStart, offset) : '';
@@ -3307,6 +3307,24 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
           return ` checked={${rowRead}} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
         }
         return ` value={${rowRead}} data-on-input={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
+      }
+      if (kind === 'files') {
+        // A file input cannot be written back: the DOM owns its FileList. The
+        // binding is one-way out - change sets the state, nothing sets the input.
+        if (!/^<input[\s>]/i.test(tagText)) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:files is only for <input type="file">`, {
+            file: filePath, line: lineOf(str, offset), hint: 'the browser owns the FileList of a file input - bind it there, or read the files from a change handler',
+          });
+        }
+        const setterF = setterNames.get(name);
+        if (!setterF) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:files={${name}} must name a $state declaration`, {
+            file: filePath, line: lineOf(str, offset), hint: 'declare it first: let files = $state(null)',
+          });
+        }
+        const hnameF = `__rvbind_${scopeKey.replace(/\W/g, '_')}_${bindCounter++}`;
+        bindBindings.push({ event: 'change', fn: `${hnameF}: (e) => ${setterF}(e.target.files)` });
+        return ` data-on-change="${hnameF}"`;
       }
       if (kind === 'this') {
         // the ref registry entry is the state key, so a component must write the SAME key
