@@ -40,7 +40,8 @@ function printRows(rows: Array<Record<string, unknown>>): void {
 
 export async function dbCmd(args: string[]): Promise<void> {
   const json = args.includes('--json');
-  const positional = args.filter((arg) => !arg.startsWith('-'));
+  // A lone '-' is stdin (db query -), not a flag, so it stays positional.
+  const positional = args.filter((arg) => arg === '-' || !arg.startsWith('-'));
   const sub = positional[0] ?? 'status';
 
   let name = '';
@@ -93,7 +94,8 @@ export async function dbCmd(args: string[]): Promise<void> {
     return;
   } else if (sub === 'query') {
     // The SQL is the second positional; the project dir the third.
-    const sql = positional[1] ?? '';
+    // `-` reads the SQL from stdin, so a file or a heredoc pipes straight in.
+    const sql = (positional[1] ?? '') === '-' ? fs.readFileSync(0, 'utf8') : positional[1] ?? '';
     dir = positional[2] ?? '.';
     if (!sql) throw new Error(`${USAGE}
   db query needs SQL, e.g. rosetack db query "SELECT * FROM posts LIMIT 5"`);
