@@ -89,6 +89,27 @@ try {
     assert.equal(dup[0]!.line, 6);
   });
 
+  const baseline = path.join(tmp, 'baseline.json');
+  const all = JSON.parse(result.out) as Array<{ code: string; file: string; message: string }>;
+  fs.writeFileSync(baseline, JSON.stringify(all.filter((f) => f.code === 'W-A11Y-IMG-ALT')));
+  check('--baseline suppresses a recorded finding and keeps the rest', () => {
+    const r = run(['a11y', bad, '--baseline', baseline, '--json']);
+    assert.equal(r.code, 0);
+    const fresh = JSON.parse(r.out) as Array<{ code: string }>;
+    assert.equal(fresh.length, all.length - 1);
+    assert.ok(!fresh.some((f) => f.code === 'W-A11Y-IMG-ALT'));
+  });
+  check('--baseline with a missing or malformed file fails loudly', () => {
+    const missing = run(['a11y', bad, '--baseline', path.join(tmp, 'nope.json')]);
+    assert.equal(missing.code, 1);
+    assert.match(missing.err, /cannot use baseline/);
+    const badFile = path.join(tmp, 'bad-baseline.json');
+    fs.writeFileSync(badFile, '{"not":"an array"}');
+    const malformed = run(['a11y', bad, '--baseline', badFile]);
+    assert.equal(malformed.code, 1);
+    assert.match(malformed.err, /does not hold the array/);
+  });
+
   const good = project('good', `<html lang="en">
 <body>
   <img alt="A cat" src="/cat.png">

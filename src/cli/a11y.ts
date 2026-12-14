@@ -278,18 +278,31 @@ function builtFiles(root: string): string[] {
 }
 
 /**
- * `rosetack a11y [dir] [--built] [--json] [--strict]`: audit every .rose
- * template (or, with --built, every rendered page under dist/) and print a
- * warning per finding. Warnings never fail a build; `--strict` makes them a
- * failing exit code for CI.
+ * `rosetack a11y [dir] [--built] [--json] [--strict] [--baseline <file>]`:
+ * audit every .rose template (or, with --built, every rendered page under
+ * dist/) and print a warning per finding. Warnings never fail a build;
+ * `--strict` makes them a failing exit code for CI. `--baseline` suppresses the
+ * findings a previous `--json` run recorded, so an existing project can ratchet
+ * down without failing on day one.
  */
 export async function a11yCmd(args: string[]): Promise<void> {
   const cwd = process.cwd();
-  const dirArg = args.find((a) => !a.startsWith('-'));
+  const baselineAt = args.indexOf('--baseline');
+  const dirArg = args.find((a, i) => !a.startsWith('-') && (baselineAt < 0 || i !== baselineAt + 1));
   const root = path.resolve(cwd, dirArg ?? '.');
   const asJson = args.includes('--json');
   const strict = args.includes('--strict');
   const built = args.includes('--built');
+  let baselinePath = '';
+  if (baselineAt >= 0) {
+    const value = args[baselineAt + 1];
+    if (!value || value.startsWith('-')) {
+      console.error('rosetack a11y: --baseline needs a file (write one with `rosetack a11y --json > a11y-baseline.json`)');
+      process.exitCode = 1;
+      return;
+    }
+    baselinePath = path.resolve(cwd, value);
+  }
 
   const files = built ? builtFiles(root) : roseFiles(root);
   const where = built ? path.join(root, 'dist') : path.join(root, 'src');
@@ -307,14 +320,45 @@ export async function a11yCmd(args: string[]): Promise<void> {
     all.push(...auditA11y(source, path.relative(relRoot, file).split(path.sep).join('/')));
   }
 
-  if (asJson) {
-    console.log(JSON.stringify(all, null, 2));
-  } else if (all.length === 0) {
-    console.log(`rosetack a11y: ${files.length} ${built ? 'built page(s)' : 'template(s)'}, no findings`);
-  } else {
-    console.log(`rosetack a11y: ${all.length} finding(s) in ${new Set(all.map((f) => f.file)).size} of ${files.length} ${built ? 'built page(s)' : 'template(s)'}`);
-    for (const f of all) console.log(`  ${f.code}  ${f.file}:${f.line}:${f.column}  ${f.message}`);
-    console.log('warnings only - pass --strict to make them fail CI');
+  // The baseline is a multiset, not a set: a file with the same warning twice
+  // keeps one suppressed and one reported until the second is fixed too.
+  let known: A11yFinding[] = [];
+  let fresh = all;
+  if (baselinePath) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(baselinePath, 'utf8')) as unknown;
+      if (!Array.isArray(parsed)) throw new Error('the file does not hold the array `rosetack a11y --json` prints');
+      known = parsed.filter((f): f is A11yFinding =>
+        !!f && typeof f === 'object'
+        && typeof (f as A11yFinding).code === 'string'
+        && typeof (f as A11yFinding).file === 'string'
+        && typeof (f as A11yFinding).message === 'string');
+    } catch (err) {
+      console.error(`rosetack a11y: cannot use baseline ${baselinePath} - ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+      return;
+    }
+    const budget = new Map<string, number>();
+    const keyOf = (f: A11yFinding): string => `${f.code}\u0000${f.file}\u0000${f.message}`;
+    for (const f of known) budget.set(keyOf(f), (budget.get(keyOf(f)) ?? 0) + 1);
+    fresh = all.filter((f) => {
+      const left = budget.get(keyOf(f)) ?? 0;
+      if (left === 0) return true;
+      budget.set(keyOf(f), left - 1);
+      return false;
+    });
   }
-  if (strict && all.length > 0) process.exitCode = 1;
+
+  if (asJson) {
+    console.log(JSON.stringify(fresh, null, 2));
+  } else if (fresh.length === 0) {
+    console.log(`rosetack a11y: ${files.length} ${built ? 'built page(s)' : 'template(s)'}, no ${baselinePath ? 'new ' : ''}findings${baselinePath && all.length ? ` (${all.length} known suppressed)` : ''}`);
+  } else {
+    console.log(`rosetack a11y: ${fresh.length} finding(s) in ${new Set(fresh.map((f) => f.file)).size} of ${files.length} ${built ? 'built page(s)' : 'template(s)'}${baselinePath ? ` (${all.length - fresh.length} known suppressed)` : ''}`);
+    for (const f of fresh) console.log(`  ${f.code}  ${f.file}:${f.line}:${f.column}  ${f.message}`);
+    console.log(baselinePath
+      ? 'new findings only - fix them or refresh the baseline with `rosetack a11y --json > <file>`'
+      : 'warnings only - pass --strict to make them fail CI');
+  }
+  if (strict && fresh.length > 0) process.exitCode = 1;
 }
