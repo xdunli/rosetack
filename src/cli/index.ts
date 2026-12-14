@@ -3592,21 +3592,29 @@ runs before every request, \`src/pages/api/*.rose\` answers JSON.
  * cannot run must never pass silently. The build hook (below) skips instead.
  */
 async function checkCmd(): Promise<void> {
+  // `--strict` is for a project that has turned the warning tier down to zero
+  // on purpose: a W-TMPL is a name the check could not prove, and a green run
+  // would let it rot until it becomes an error nobody added.
+  const strict = argv.includes('--strict');
   const result = await runCheck(SRC_DIR, { full: !argv.includes('--no-check') });
   const errors = checkErrors(result);
+  const warnings = result.issues.filter((err) => err.code.startsWith('W-'));
+  const strictFail = strict && warnings.length > 0;
   if (asJson) {
     process.stdout.write(`${JSON.stringify({
-      ok: errors.length === 0,
+      ok: errors.length === 0 && !strictFail,
       checked: result.scripts,
       templates: result.templates,
       tsconfig: result.tsconfig ?? null,
       typescript: !result.tsSkipped,
       // Warnings never fail the run (`ok` follows the errors); the count lets a
-      // caller surface them without parsing stderr.
-      warnings: result.issues.filter((err) => err.code.startsWith('W-')).length,
+      // caller surface them without parsing stderr. `--strict` opts into the
+      // opposite, and says so in the payload so a caller can tell the two apart.
+      warnings: warnings.length,
+      ...(strict ? { strict: true } : {}),
       errors: errors.map((err) => err.info()),
     })}\n`);
-    if (errors.length > 0) process.exitCode = 1;
+    if (errors.length > 0 || strictFail) process.exitCode = 1;
     return;
   }
   printCheckIssues(result.issues, SRC_DIR);
@@ -3633,9 +3641,13 @@ async function checkCmd(): Promise<void> {
     : ' against the built-in strict config';
   // A warning is printed above but does not fail the run - the summary says so
   // instead of claiming a clean sheet over an unproven name.
-  const warningCount = result.issues.filter((i) => i.code.startsWith('W-')).length;
+  const warningCount = warnings.length;
   const warnNote = warningCount > 0 ? `, ${warningCount} warning${warningCount === 1 ? '' : 's'}` : '';
   console.log(`rosetack: ${result.scripts} script${result.scripts === 1 ? '' : 's'} type-checked${configNote}, ${result.templates} template${result.templates === 1 ? '' : 's'} checked, no errors${warnNote}`);
+  if (strictFail) {
+    console.error(`rosetack: ${warningCount} warning${warningCount === 1 ? '' : 's'} fail the run - --strict is set, and a warning is a name the check could not prove`);
+    process.exitCode = 1;
+  }
 }
 
 /**

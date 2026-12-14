@@ -17,7 +17,7 @@ rosetack build --no-check   # skip the build hook for one run
 | Page and component scripts | The exact `<script>` blocks the compiler embeds are extracted **at their true source position**, so a diagnostic names the `.rose` file, line and column — not a synthetic line of a concatenated buffer. |
 | The project's TypeScript | `check` resolves the project's own `typescript` (a project without one fails loudly: a check that cannot run must never pass silently). The project's `tsconfig.json` supplies the options when present; without one a conservative strict program is used. |
 | Generated declarations | `src/.rosetack` declarations are included, so a template that calls a generated helper is type-checked against the real signature. |
-| Templates | Identifiers a template reads (`{name}`, `on:click={handler}`) that nothing declares are reported. The pass is conservative: only names the compiler can prove are undeclared are flagged, and `$state`/`$derived`/runtime APIs are known. |
+| Templates | Identifiers a template reads (`{name}`, `on:click={handler}`) that nothing declares are reported. The pass is conservative: only names the compiler can prove are undeclared are flagged, and `$state`/`$derived`/runtime APIs are known. A component's props are read from its call sites (an attribute is a declaration), and a layout's `slot` props from the layout above it. |
 
 ## Diagnostics
 
@@ -31,6 +31,24 @@ src/pages/about.rose:14:9 E-TMPL  `titel` is not declared in this page or compon
 
 That means `file:line:column`, the code, a code frame from the real source, and
 an optional hint.
+
+## Errors and warnings
+
+A name the pass can *prove* is wrong is an `E-TMPL` and fails the run: a
+misspelling one edit away from a declared name (`titel` for `title`), or an
+`on:click={handler}` whose handler nothing binds. A name it merely *cannot
+prove* - a component that reads a variable from a context this pass does not
+model, a layout injected by a host the page is embedded in - is a `W-TMPL` and
+does not fail the run, because a check that invents errors gets turned off and
+stops catching the real ones.
+
+```sh
+rosetack check --strict    # a warning fails the run too
+```
+
+`--strict` is for a project that has driven the unproven names to zero and
+wants to keep them there; the summary line names the flag, and `--json` adds
+`"strict": true` while `ok` flips to false.
 
 ## Machine-readable output
 
@@ -59,8 +77,8 @@ unchanged.
 
 | code | meaning |
 |---|---|
-| 0 | no diagnostics |
-| 1 | at least one diagnostic, or no TypeScript / no pages to check |
+| 0 | no errors (warnings alone still exit 0, unless `--strict`) |
+| 1 | at least one error, a warning under `--strict`, or no TypeScript / no pages to check |
 
 ## What it does not do
 

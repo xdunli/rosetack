@@ -72,34 +72,58 @@ const CODE_SCRIPT_RE = /<script\b(?![^>]*\b(?:type|src)=)[^>]*>([\s\S]*?)<\/scri
 const RAW_ELEMENT_RE = /<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi;
 
 /**
+ * The same text with [from, to) blanked - newlines and carriage returns kept,
+ * every other character a space. Ranges are spliced, never copied character by
+ * character: a 30k-line page costs one pass over the blanked stretches instead
+ * of three `[...source]` arrays (and the splice keeps UTF-16 offsets exact -
+ * a spread of `[...source]` walks code points, so one emoji above a script
+ * block used to shift every offset below it by one).
+ */
+function blankRange(source: string, from: number, to: number): string {
+  return source.slice(from, to).replace(/[^\n\r]/g, ' ');
+}
+
+/**
  * The script blocks at their true source positions: every non-script byte
  * becomes a space (newlines kept), so a TypeScript line/column IS the .rose
  * line/column - including a second `<script lang="ts">` block below the first.
  */
 function virtualScript(source: string): { text: string; blocks: number } {
-  // Start all-space (newlines kept), then copy the code blocks back at their
-  // exact offsets: the template never reaches TypeScript.
-  const chars: string[] = [...source].map((ch) => (ch === '\n' || ch === '\r' ? ch : ' '));
+  // Walk the code blocks in order, blanking the gap before each and copying
+  // the block itself verbatim: the template never reaches TypeScript.
+  let text = '';
+  let at = 0;
   let blocks = 0;
   for (const m of source.matchAll(CODE_SCRIPT_RE)) {
     const codeStart = m.index! + m[0].indexOf('>') + 1;
-    for (let i = 0; i < m[1].length; i++) chars[codeStart + i] = source[codeStart + i];
+    const codeEnd = codeStart + m[1].length;
+    text += blankRange(source, at, codeStart) + source.slice(codeStart, codeEnd);
+    at = codeEnd;
     blocks++;
   }
-  return { text: chars.join('') + '\nexport {};', blocks };
+  text += blankRange(source, at, source.length);
+  return { text: text + '\nexport {};', blocks };
 }
 
 /** The markup with scripts, styles, noscript interiors and HTML comments
  *  blanked (same length, newlines kept): CSS braces and JS code are not
  *  template expressions. */
 function maskedTemplate(source: string): string {
-  const chars = [...source];
-  const blank = (from: number, to: number): void => {
-    for (let i = from; i < to && i < chars.length; i++) if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
-  };
-  for (const m of source.matchAll(RAW_ELEMENT_RE)) blank(m.index!, m.index! + m[0].length);
-  for (const m of source.matchAll(/<!--[\s\S]*?-->/g)) blank(m.index!, m.index! + m[0].length);
-  return chars.join('');
+  const ranges: Array<[number, number]> = [];
+  for (const m of source.matchAll(RAW_ELEMENT_RE)) ranges.push([m.index!, m.index! + m[0].length]);
+  for (const m of source.matchAll(/<!--[\s\S]*?-->/g)) ranges.push([m.index!, m.index! + m[0].length]);
+  if (ranges.length === 0) return source;
+  // Sorted, overlaps clipped: a comment inside <style> is blanked once.
+  ranges.sort((a, b) => a[0] - b[0]);
+  let text = '';
+  let at = 0;
+  for (const [from, to] of ranges) {
+    if (to <= at) continue;
+    const start = from > at ? from : at;
+    text += source.slice(at, start) + blankRange(source, start, to);
+    at = to;
+  }
+  return text + source.slice(at);
 }
 
 function lineStarts(src: string): number[] {

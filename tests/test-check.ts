@@ -304,6 +304,35 @@ try {
   assert.equal(unknownJson.ok, true, 'a warning-only run still passes');
   assert.equal(unknownJson.warnings, 1, 'the envelope carries the warning count');
 
+  // ---- 7b. `--strict`: a warning is a failure ----
+  // The tier exists so a check never invents an error; a project that wants the
+  // unproven names gone opts into failing on them, or they rot silently.
+  const strictRun = run(['check', '--no-check', '--strict'], unknownOnly);
+  assert.equal(strictRun.code, 1, `--strict fails on a warning (stderr: ${strictRun.err.slice(0, 300)})`);
+  assert.match(strictRun.err, /fail the run - --strict/, 'the failure names the flag');
+  assert.match(strictRun.out, /no errors, 1 warning/, 'the summary still reports what it found');
+  const strictJson = JSON.parse(run(['check', '--no-check', '--json', '--strict'], unknownOnly).out.trim());
+  assert.equal(strictJson.ok, false, '--strict flips ok in the JSON envelope');
+  assert.equal(strictJson.strict, true, 'the envelope says the run was strict');
+  const strictClean = project('strict-clean', {
+    'package.json': '{ "name": "strictclean", "type": "module" }\n',
+    'src/pages/index.rose': '<script>\n  let n = $state(1);\n</script>\n<p>{n()}</p>\n',
+  });
+  assert.equal(run(['check', '--no-check', '--strict'], strictClean).code, 0, 'a clean project still passes --strict');
+
+  // ---- 7c. An astral character does not shift the mask ----
+  // The blanking pass used to spread the source into code points, so one emoji
+  // above a script block moved every offset below it by one character and the
+  // columns a type error reports were off by that much. The emoji and the code
+  // share a line here, which is where the shift is visible.
+  const emojiPage = project('emoji-page', {
+    'package.json': '{ "name": "emoji", "type": "module" }\n',
+    'src/pages/index.rose': '<p>😀</p><script>let x: number = "s";</script>\n<p>{x()}</p>\n',
+  });
+  const emojiRun = run(['check'], emojiPage);
+  assert.equal(emojiRun.code, 1, 'the fixture has the type error it was built for');
+  assert.match(emojiRun.err, /index\.rose\(1,22\)/, `the column is the source's own (stderr: ${emojiRun.err.slice(0, 400)})`);
+
   // ---- 8. A 30k-line page: the template scan must stay linear ----
   // 0.2.7-0.2.9 read the `/` in `{/if}` as a regex start, swallowed the tag's
   // own `}`, never balanced and rescanned to EOF per tag: one `{/if}` per line
