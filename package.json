@@ -62,6 +62,7 @@
     "test:ppr": "tsx tests/test-ppr.ts",
     "test:images": "tsx tests/test-images.ts",
     "test:data": "tsx tests/test-data.ts && tsc -p tsconfig.data-types.json",
+    "test:db-cli": "tsx tests/test-db-cli.ts",
     "roseui": "tsx src/cli/index.ts ui",
     "build:go": "node -e \"const fs=require('fs');if(!fs.existsSync('dist')){console.error('build:go: dist/ missing - run npm run build first');process.exit(1)}\" && go build -o rosetack-server ."
   },
