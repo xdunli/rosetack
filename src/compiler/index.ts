@@ -2859,6 +2859,22 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   if (source.includes('{#await')) heuristicReasons.push('{#await} async block');
 
   const templateMatch = sourceNoBlocks.match(TEMPLATE_RE);
+  // <svelte:...> special elements are Svelte syntax, not rosetack's: without
+  // this they render as a literal <svelte:element> custom tag, which is silently
+  // broken markup. Point at the rosetack spelling instead.
+  const svelteSpecial = /<svelte:([a-z]+)/.exec(sourceNoScript);
+  if (svelteSpecial) {
+    const which = svelteSpecial[1];
+    const hint = which === 'head' ? 'put a <head>...</head> block in the page or layout'
+      : which === 'window' || which === 'document' || which === 'body'
+        ? `bind the event globally: on:EVENT|${which === 'window' ? 'window' : 'document'}={handler}`
+        : which === 'element'
+          ? 'write the tag directly, or branch with {#if}, or use a component'
+          : 'use the rosetack equivalent';
+    throw new RoseError('E-TEMPLATE', `${filePath}: <svelte:${which}> is Svelte syntax, not rosetack`, {
+      file: filePath, hint,
+    });
+  }
   const headContent = sourceNoScript.match(HEAD_RE)?.[1] ?? '';
   const rawTemplate = templateMatch
     ? templateMatch[1]

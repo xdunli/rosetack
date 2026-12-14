@@ -1116,6 +1116,10 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const slotFallback = await compiledThorn('<slot>fallback text</slot>\n');
   assert(slotFallback.ssr.includes('const __slotDefault') && slotFallback.ssr.includes('__slotDefault('),
     'a default slot fallback defines and uses __slotDefault');
+  let svelteErr: unknown;
+  try { await compiledThorn('<script>\nlet t = $state("section");\n</script>\n<svelte:element this={t}>d</svelte:element>\n'); } catch (err) { svelteErr = err; }
+  assert(svelteErr instanceof RoseError && /Svelte syntax/.test((svelteErr as Error).message),
+    'a <svelte:...> element is a clear error, not broken markup');
   // {@debug a, b} logs an ARRAY: an object literal would turn a callified read
   // into a method shorthand `{ a() }`, which does not parse.
   const dbg = await compiledThorn('<script>\nlet a = $state(1);\nlet b = $state(2);\n</script>\n{@debug a, b}\n<p>{a}</p>\n');
