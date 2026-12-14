@@ -2576,6 +2576,7 @@ for (const rule of ['There is NO {:else}', 'export const csr', '$data() is banne
 }
 const usageOut = await run([], REPO);
 assert(usageOut.out.includes('prompt') && usageOut.out.includes('--json'), 'the usage line documents the new command and the flag');
+assert(['fmt', 'doc', 'jobs', 'doctor', 'ui', 'version'].every((c) => usageOut.out.includes(c)), 'the usage line lists every command');
 
 const pubDir = path.join(tmp, 'publicdir');
 fs.mkdirSync(path.join(pubDir, 'src', 'pages'), { recursive: true });
