@@ -991,6 +991,17 @@ export function templateExprSpans(src: string): Array<{ start: number; end: numb
   let i = 0;
   while (i < src.length) {
     if (src[i] === '{') {
+      // `{/if}`, `{/each}` … is a BLOCK TAG, not an expression. Without this
+      // branch scanExprEnd reads the `/` as the start of a regex literal
+      // (the `{` before it is a legal regex position), runs to the end of the
+      // line and swallows the tag's own `}` - so it never balances, walks to
+      // EOF and answers -1. One `{/if}` per line then costs a full-file rescan
+      // per tag: quadratic, and a 30k-line page never finishes.
+      const close = blockCloseEnd(src, i);
+      if (close > 0) {
+        i = close;
+        continue;
+      }
       const end = scanExprEnd(src, i);
       if (end > i + 1) {
         spans.push({ start: i, end, expr: src.slice(i + 1, end) });
@@ -1001,6 +1012,24 @@ export function templateExprSpans(src: string): Array<{ start: number; end: numb
     i++;
   }
   return spans;
+}
+
+/**
+ * The index just past the `}` of a block CLOSE tag starting at `open`
+ * ("{/if}", "{/ each }", "{/snippet}"), or -1 when `open` does not start one.
+ *
+ * Sticky, not `slice`-then-match: the tag is a dozen chars, and copying the
+ * remaining template at every brace is the quadratic the callers just lost.
+ * The name list is the block set `{#…}` can open; an unknown `/foo` stays an
+ * expression (a division or a regex) and is left to scanExprEnd.
+ */
+const BLOCK_CLOSE = /\{\/\s*(?:if|each|await|key|snippet|boundary|island|defer|ppr)\s*\}/y;
+
+function blockCloseEnd(src: string, open: number): number {
+  if (src[open] !== '{' || src[open + 1] !== '/') return -1;
+  BLOCK_CLOSE.lastIndex = open;
+  const m = BLOCK_CLOSE.exec(src);
+  return m ? m.index + m[0].length : -1;
 }
 
 /**
@@ -1015,6 +1044,13 @@ function firstExprSpanFrom(src: string, from: number): { index: number; end: num
   let i = from;
   while (i < src.length) {
     if (src[i] === '{') {
+      // Same rule as templateExprSpans: a block close tag is structure, and
+      // reading its `/` as a regex send this loop to EOF once per tag.
+      const close = blockCloseEnd(src, i);
+      if (close > 0) {
+        i = close;
+        continue;
+      }
       const end = scanExprEnd(src, i);
       if (end > i + 1) return { index: i, end, expr: src.slice(i + 1, end) };
     }
@@ -1024,6 +1060,10 @@ function firstExprSpanFrom(src: string, from: number): { index: number; end: num
 }
 
 function scanExprEnd(src: string, open: number): number {
+  // A block close tag is not an expression at any call site: answering -1 in
+  // O(tag) is the difference between a 3.6s check and a check that never ends
+  // on a page with one `{/if}` per line.
+  if (blockCloseEnd(src, open) > 0) return -1;
   let depth = 0;
   let i = open;
   while (i < src.length) {
