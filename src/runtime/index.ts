@@ -1923,25 +1923,36 @@ function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHe
     created.push(() => setState(key, null));
   });
 
-  const sizeBound = scan<HTMLElement>('[data-bind-size]')
-    .filter((el) => !(islandSkip && el.closest('[data-rv-island]')));
+  const SIZE_KINDS = ['clientWidth', 'clientHeight', 'offsetWidth', 'offsetHeight'] as const;
+  type SizeKind = (typeof SIZE_KINDS)[number];
+  const sizeBound: Array<{ el: HTMLElement; kind: SizeKind; key: string }> = [];
+  for (const el of scan<HTMLElement>(SIZE_KINDS.map((k) => `[data-bind-size-${k}]`).join(','))) {
+    if (islandSkip && el.closest('[data-rv-island]')) continue;
+    for (const kind of SIZE_KINDS) {
+      const key = el.getAttribute(`data-bind-size-${kind}`);
+      if (key) sizeBound.push({ el, kind, key });
+    }
+  }
   if (sizeBound.length > 0) {
-    // bind:clientWidth / bind:clientHeight: the DOM is the source, the state
-    // mirrors it. ResizeObserver where it exists, a window resize listener
-    // otherwise - either way the observer is torn down with this range.
-    const applySize = (el: HTMLElement): void => {
-      const spec = el.getAttribute('data-bind-size') ?? '';
-      const sep = spec.indexOf('|');
-      if (sep < 0) return;
-      const kind = spec.slice(0, sep);
-      const key = spec.slice(sep + 1);
-      setState(key, kind === 'clientWidth' ? el.clientWidth : el.clientHeight);
+    // bind:clientWidth / bind:clientHeight (and the offset pair): the DOM is
+    // the source, the state mirrors it. ResizeObserver where it exists, a
+    // window resize listener otherwise - either way torn down with this range.
+    const applySize = ({ el, kind, key }: { el: HTMLElement; kind: SizeKind; key: string }): void => {
+      const size = kind === 'clientWidth' ? el.clientWidth
+        : kind === 'clientHeight' ? el.clientHeight
+          : kind === 'offsetWidth' ? el.offsetWidth
+            : el.offsetHeight;
+      setState(key, size);
     };
     sizeBound.forEach(applySize);
     const RO = (globalThis as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver;
     if (RO) {
-      const ro = new RO((entries) => { for (const entry of entries) applySize(entry.target as HTMLElement); });
-      sizeBound.forEach((el) => ro.observe(el));
+      const ro = new RO((entries) => {
+        for (const entry of entries) {
+          for (const bound of sizeBound) if (bound.el === entry.target) applySize(bound);
+        }
+      });
+      for (const { el } of sizeBound) ro.observe(el);
       created.push(() => ro.disconnect());
     } else if (typeof window !== 'undefined') {
       const onWinResize = () => sizeBound.forEach(applySize);

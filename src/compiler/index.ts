@@ -1861,7 +1861,7 @@ function clientEvidence(input: {
     add('a two-way binding (bind:)', usageLoc(filePath, source, /\sbind:(?:value|checked|group|open)\s*=/));
   }
   if (/\sdata-bind-this=/.test(template)) add('a template ref (bind:this)', usageLoc(filePath, source, /\sbind:this\s*=/));
-  if (/\sdata-bind-size=/.test(template)) add('a size binding (bind:clientWidth)', usageLoc(filePath, source, /\sbind:(?:clientWidth|clientHeight)\s*=/));
+  if (/\sdata-bind-size-/.test(template)) add('a size binding (bind:clientWidth)', usageLoc(filePath, source, /\sbind:(?:clientWidth|clientHeight|offsetWidth|offsetHeight)\s*=/));
   if (/\sdata-use=/.test(template)) add('a directive (use:)', usageLoc(filePath, source, /\suse:[\w-]+/));
   if (/\sdata-transition=/.test(template)) add('a transition', usageLoc(filePath, source, /\s(?:transition|in|out):[\w-]+/));
   if (/\sdata-animate=/.test(template)) add('an animation', usageLoc(filePath, source, /\sanimate:[\w-]+/));
@@ -3251,7 +3251,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // object the state holds.
   let bindUsesPath = false;
   const bindExpanded = wired.template.replace(
-    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
+    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight|offsetWidth|offsetHeight)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
     (whole, kind: string, root: string, tail: string, offset: number, str: string) => {
       const tagStart = str.lastIndexOf('<', offset);
       const tagText = tagStart >= 0 ? str.slice(tagStart, offset) : '';
@@ -3312,7 +3312,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
         }
         return ` value={${rowRead}} data-on-input={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
       }
-      if (kind === 'clientWidth' || kind === 'clientHeight') {
+      if (kind === 'clientWidth' || kind === 'clientHeight' || kind === 'offsetWidth' || kind === 'offsetHeight') {
         // Element size is measured, never written back: the runtime observes
         // the element and sets the state when it changes.
         const setterS = setterNames.get(name);
@@ -3321,9 +3321,10 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
             file: filePath, line: lineOf(str, offset), hint: 'declare it first: let width = $state(0)',
           });
         }
+        // One attribute per kind, so an element can bind width AND height.
         return isComponent
-          ? ` data-bind-size={__ik(${JSON.stringify(`${scopeKey}:${name}`)}) + ${JSON.stringify('|' + kind)}}`
-          : ` data-bind-size="${name}|${kind}"`;
+          ? ` data-bind-size-${kind}={__ik(${JSON.stringify(`${scopeKey}:${name}`)})}`
+          : ` data-bind-size-${kind}="${name}"`;
       }
       if (kind === 'files') {
         // A file input cannot be written back: the DOM owns its FileList. The

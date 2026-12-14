@@ -1064,6 +1064,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
   let snap = $state.snapshot({ a: 42 });
   let picked = $state(null);
   let boxW = $state(0);
+  let boxH = $state(0);
   let hits = $data(async () => {
     const rows = [{ title: 'alpha', body: 'one <strong>bold</strong> word' }, { title: 'beta', body: 'two <em>tilted</em> words' }];
     const t = q().toLowerCase();
@@ -1085,7 +1086,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
 <p class="raw">{rawCount()}+{byDouble()}</p>
 <p class="snap">{snap.a}</p>
 <input type="file" bind:files={picked}>
-<div bind:clientWidth={boxW}>box</div>
+<div bind:clientWidth={boxW} bind:offsetHeight={boxH}>box</div>
 <p>{@html hits()[0]?.body ?? ''}</p>
 <ul>{#each hits() as h}<li>{@html h.body}</li>{/each}</ul>
 <form method="GET" action="/">
@@ -1137,7 +1138,7 @@ assert(text(q1.html).includes('<li>one <strong>bold</strong> word</li>'), '{@htm
 assert(text(q1.html).includes('2+4'), '$state.raw and $derived.by compile to a signal and a thunk');
 assert(text(q1.html).includes('42'), '$state.snapshot compiles to its plain argument');
 assert(/<input type="file"[^>]*data-on-change/.test(q1.html), 'bind:files wires a change handler and writes no value back');
-assert(q1.html.includes('data-bind-size="boxW|clientWidth"'), 'bind:clientWidth renders the observation hook');
+assert(q1.html.includes('data-bind-size-clientWidth="boxW"') && q1.html.includes('data-bind-size-offsetHeight="boxH"'), 'size bindings render one hook per kind, both on one element');
 assert((q1.head ?? []).join('').includes('<title>term: alpha - RoseTack</title>'), 'a template literal inside a template expression compiles (it used to emit `term: $alpha`)');
 assert((q1.head ?? []).join('').includes('<style>.hit { color: #2e7d32; }</style>'), 'a head-level <style> reaches the rendered document (the merge used to drop it)');
 assert((q1.head ?? []).join('').includes('application/ld+json'), 'a JSON-LD data block reaches the rendered document');
