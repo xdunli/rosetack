@@ -2,6 +2,7 @@
 // drivers and migration runner the app runtime uses.
 
 import * as path from 'node:path';
+import * as fs from 'node:fs';
 import { loadDataConfig, openConfiguredDriver, type ResolvedDataConfig } from './config.js';
 import { migrate, migrationStatus } from './migrate.js';
 import { generateMigration } from './generate.js';
@@ -40,6 +41,28 @@ export async function dbCmd(args: string[]): Promise<void> {
     if (!name) throw new Error(`${USAGE}\n  db generate needs a name, e.g. rosetack db generate add-posts`);
   } else if (sub === 'migrate' || sub === 'status' || sub === 'tables') {
     dir = positional[1] ?? '.';
+  } else if (sub === 'schema') {
+    // `db schema [table] [dir]`: the CREATE statements, or one table's columns.
+    // Disambiguate: a lone argument that is an existing directory is the
+    // project dir, anything else is a table name (an optional second arg is
+    // always the dir).
+    let which = '';
+    let d = '.';
+    const arg1 = positional[1];
+    if (arg1) { if (fs.existsSync(arg1) && fs.statSync(arg1).isDirectory()) d = arg1; else which = arg1; }
+    if (positional[2]) d = positional[2];
+    const root2 = path.resolve(d);
+    const config2 = await loadDataConfig(root2);
+    const driver2 = await openConfiguredDriver(config2);
+    try {
+      const q = which;
+      const rows = await driver2.query<{ name: string; sql: string | null }>(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND (? = '' OR name = ?) ORDER BY name", [q, q]);
+      if (json) { console.log(JSON.stringify(rows, null, 2)); return; }
+      if (!rows.length) { console.log(q ? `  no table '${q}'` : '  no tables'); return; }
+      for (const row of rows) console.log((row.sql ?? row.name) + ';');
+    } finally { await driver2.close(); }
+    return;
   } else if (sub === 'query') {
     // The SQL is the second positional; the project dir the third.
     const sql = positional[1] ?? '';
