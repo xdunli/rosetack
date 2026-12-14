@@ -261,6 +261,10 @@ declare function onMount(fn: () => void): void;
 declare function onCleanup(fn: () => void): void;
 
 /** Debounce a burst of calls to one (cancel/flush on the result). */
+/** setInterval cleared on unmount; the result stops it early. */
+declare function $interval(fn: () => void, ms: number): () => void;
+/** setTimeout cleared on unmount; the result cancels it. */
+declare function $timeout(fn: () => void, ms: number): () => void;
 declare function $debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number): ((...args: A) => void) & { cancel(): void; flush(): void };
 /** Throttle calls to at most one per window (cancel on the result). */
 declare function $throttle<A extends unknown[]>(fn: (...args: A) => void, ms: number): ((...args: A) => void) & { cancel(): void };

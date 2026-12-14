@@ -218,6 +218,8 @@ _middleware.rose or an action, never in template markup:
   conjunction.
 - $debounce(fn, ms) and $throttle(fn, ms) pace a burst of calls (the result
   has cancel(), debounce also flush()) - use them for input and scroll.
+- $interval(fn, ms) and $timeout(fn, ms) are cleared on unmount (the result
+  stops them early) - use them instead of a bare timer in a script.
 
 ## i18n
 

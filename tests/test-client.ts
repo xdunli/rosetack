@@ -792,6 +792,19 @@ assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifec
   await sleep(60);
   assert(tCalls.length === 2 && tCalls[1] === 3, 'throttle runs the trailing call once');
   console.log('ok - $debounce and $throttle pace calls');
+  // $interval/$timeout are cleared by their returned stop function.
+  let ticks = 0;
+  const stop = rt.$interval(() => ticks++, 15);
+  await sleep(50);
+  stop();
+  const seen = ticks;
+  await sleep(40);
+  assert(seen >= 1 && ticks === seen, '$interval ticks then stops when cleared');
+  let fired = false;
+  const cancel = rt.$timeout(() => { fired = true; }, 20);
+  cancel();
+  await sleep(40);
+  assert(!fired, '$timeout does not fire after cancel');
 }
 
 const rt = await import('../src/runtime/index.js');

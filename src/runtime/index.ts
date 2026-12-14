@@ -333,6 +333,27 @@ export function effect(fn: () => void): Cleanup {
   return cleanup;
 }
 
+/**
+ * setInterval tied to the component's lifetime: the timer is cleared on unmount,
+ * so a poll cannot outlive its page and leak. Returns a function that stops it
+ * early. Use it instead of a bare setInterval in a script.
+ */
+export function $interval(fn: () => void, ms: number): () => void {
+  const id = setInterval(fn, Math.max(0, ms));
+  const clear = (): void => clearInterval(id);
+  onCleanup(clear);
+  return clear;
+}
+
+/** setTimeout tied to the component's lifetime (cleared on unmount). Returns a
+ *  function that cancels it. */
+export function $timeout(fn: () => void, ms: number): () => void {
+  const id = setTimeout(fn, Math.max(0, ms));
+  const clear = (): void => clearTimeout(id);
+  onCleanup(clear);
+  return clear;
+}
+
 /** A debounced function: it runs `fn` once, `ms` after the last call. The
  *  returned function has `cancel()` (drop a pending run) and `flush()` (run it
  *  now). Arguments of the last call are the ones passed through. */
