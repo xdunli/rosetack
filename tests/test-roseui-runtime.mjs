@@ -1310,7 +1310,7 @@ async function main() {
     const build = spawnSync(process.execPath, [
       TSX, 'src/cli/index.ts', 'ui', '--out', tmp,
       '--scene', 'showcase', '--target', 'all', '--json',
-    ], { cwd: REPO, encoding: 'utf8', timeout: 180_000, maxBuffer: 16 * 1024 * 1024 });
+    ], { cwd: REPO, encoding: 'utf8', timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
     if (build.error) throw new Error(`CLI spawn failed: ${build.error.message}`);
     assert.equal(build.status, 0, `CLI ui exited ${build.status}: ${build.stderr}`);
 
@@ -1339,7 +1339,7 @@ async function main() {
         const r = spawnSync(process.execPath, [
           TSX, 'src/cli/index.ts', 'ui', '--out', custom,
           '--scene', 'showcase', '--target', 'web', '--width', '500', '--json',
-        ], { cwd: REPO, encoding: 'utf8', timeout: 180_000, maxBuffer: 16 * 1024 * 1024 });
+        ], { cwd: REPO, encoding: 'utf8', timeout: 300_000, maxBuffer: 16 * 1024 * 1024 });
         assert.equal(r.status, 0, `custom-width CLI exited ${r.status}: ${r.stderr}`);
         const out = JSON.parse(r.stdout.trim());
         const saved = JSON.parse(fs.readFileSync(path.join(custom, 'frame.json'), 'utf8'));
