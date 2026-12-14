@@ -3600,9 +3600,67 @@ async function checkCmd(): Promise<void> {
   // on purpose: a W-TMPL is a name the check could not prove, and a green run
   // would let it rot until it becomes an error nobody added.
   const strict = argv.includes('--strict');
+  // `--baseline <file>` holds the findings a previous run recorded (the array
+  // `--json` prints, or the whole document - both are read). A finding already
+  // in the file is suppressed, so a project with a known backlog can gate CI on
+  // NEW problems instead of switching the check off. The key ignores line and
+  // column on purpose: a 30k-line page moves every finding below an edit, and a
+  // baseline that only matches exact positions is a baseline nobody refreshes.
+  const baselineAt = argv.indexOf('--baseline');
+  const baselineArg = baselineAt >= 0 ? (argv[baselineAt + 1] ?? '') : '';
+  if (baselineAt >= 0 && (!baselineArg || baselineArg.startsWith('-'))) {
+    console.error('rosetack check: --baseline needs a file (write one with `rosetack check --json > .check-baseline.json`)');
+    process.exitCode = 1;
+    return;
+  }
   const result = await runCheck(SRC_DIR, { full: !argv.includes('--no-check') });
-  const errors = checkErrors(result);
-  const warnings = result.issues.filter((err) => err.code.startsWith('W-'));
+  let issues = result.issues;
+  let suppressed = 0;
+  if (baselineArg) {
+    const baselinePath = path.resolve(baselineArg);
+    let known: Array<{ code?: unknown; file?: unknown; message?: unknown }> = [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(baselinePath, 'utf8')) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { issues?: unknown }).issues)
+          ? (parsed as { issues: unknown[] }).issues
+          : null);
+      if (!list) throw new Error('the file holds neither a findings array nor a check --json document with issues');
+      known = list.filter((f): f is { code: string; file: string; message: string } =>
+        !!f && typeof f === 'object'
+        && typeof (f as { code?: unknown }).code === 'string'
+        && typeof (f as { message?: unknown }).message === 'string'
+        // A finding with no file (E-TS-MISSING: the project has no typescript)
+        // is still a finding; `info()` omits the field rather than spelling ''.
+        && ((f as { file?: unknown }).file === undefined || typeof (f as { file?: unknown }).file === 'string'));
+    } catch (err) {
+      console.error(`rosetack check: cannot use baseline ${baselinePath} - ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+      return;
+    }
+    const keyOf = (f: { code: string; file?: string; message: string }): string => {
+      const rel = f.file ? (path.relative(SRC_DIR, path.resolve(SRC_DIR, f.file)) || f.file) : '';
+      return `${f.code}\u0000${rel}\u0000${f.message}`;
+    };
+    // A multiset: the same finding twice in the file suppresses two, so a second
+    // copy of a known problem is still new.
+    const budget = new Map<string, number>();
+    for (const f of known) {
+      const k = keyOf(f as { code: string; file: string; message: string });
+      budget.set(k, (budget.get(k) ?? 0) + 1);
+    }
+    issues = result.issues.filter((err) => {
+      const info = err.info();
+      const left = budget.get(keyOf({ code: info.code, file: info.file ?? '', message: info.message })) ?? 0;
+      if (left === 0) return true;
+      budget.set(keyOf({ code: info.code, file: info.file ?? '', message: info.message }), left - 1);
+      suppressed++;
+      return false;
+    });
+  }
+  const errors = checkErrors({ ...result, issues });
+  const warnings = issues.filter((err) => err.code.startsWith('W-'));
   const strictFail = strict && warnings.length > 0;
   if (asJson) {
     process.stdout.write(`${JSON.stringify({
@@ -3616,17 +3674,23 @@ async function checkCmd(): Promise<void> {
       // opposite, and says so in the payload so a caller can tell the two apart.
       warnings: warnings.length,
       ...(strict ? { strict: true } : {}),
+      ...(baselineArg ? { suppressed } : {}),
+      // `issues` is the whole list, warnings included, so this document can be
+      // written straight to `--baseline`: `errors` alone could not record a
+      // warning, and a baseline that forgets warnings turns --strict into a
+      // flag that fails forever.
+      issues: issues.map((err) => err.info()),
       errors: errors.map((err) => err.info()),
     })}\n`);
     if (errors.length > 0 || strictFail) process.exitCode = 1;
     return;
   }
-  printCheckIssues(result.issues, SRC_DIR);
+  printCheckIssues(issues, SRC_DIR);
   if (errors.length > 0) {
     // Keep the historical summary text: tests and log scrapers look for
     // "N type error(s) in M script(s)" and the word "no errors".
-    const typeErrors = result.issues.filter((i) => /^E-TS\d+$/.test(i.code)).length;
-    const templateErrors = result.issues.filter((i) => i.code === 'E-TMPL').length;
+    const typeErrors = issues.filter((i) => /^E-TS\d+$/.test(i.code)).length;
+    const templateErrors = issues.filter((i) => i.code === 'E-TMPL').length;
     if (typeErrors > 0) {
       console.error(`rosetack: ${typeErrors} type error${typeErrors === 1 ? '' : 's'} in ${result.scripts} script${result.scripts === 1 ? '' : 's'}`);
     }
@@ -3637,6 +3701,7 @@ async function checkCmd(): Promise<void> {
       if (others - templateErrors > 0) parts.push(`${others - templateErrors} other error${others - templateErrors === 1 ? '' : 's'}`);
       console.error(`rosetack: ${parts.join(', ')}`);
     }
+    if (suppressed > 0) console.error(`rosetack: ${suppressed} known finding${suppressed === 1 ? '' : 's'} suppressed by the baseline - fix them or refresh it with \`rosetack check --json > <file>\``);
     process.exitCode = 1;
     return;
   }
@@ -3647,10 +3712,14 @@ async function checkCmd(): Promise<void> {
   // instead of claiming a clean sheet over an unproven name.
   const warningCount = warnings.length;
   const warnNote = warningCount > 0 ? `, ${warningCount} warning${warningCount === 1 ? '' : 's'}` : '';
-  console.log(`rosetack: ${result.scripts} script${result.scripts === 1 ? '' : 's'} type-checked${configNote}, ${result.templates} template${result.templates === 1 ? '' : 's'} checked, no errors${warnNote}`);
+  const baseNote = suppressed > 0 ? ` (${suppressed} known suppressed)` : '';
+  console.log(`rosetack: ${result.scripts} script${result.scripts === 1 ? '' : 's'} type-checked${configNote}, ${result.templates} template${result.templates === 1 ? '' : 's'} checked, no ${baselineArg ? 'new ' : ''}errors${warnNote}${baseNote}`);
   if (strictFail) {
     console.error(`rosetack: ${warningCount} warning${warningCount === 1 ? '' : 's'} fail the run - --strict is set, and a warning is a name the check could not prove`);
     process.exitCode = 1;
+  }
+  if (baselineArg) {
+    console.log('new findings only - fix them, or refresh the baseline with `rosetack check --json > <file>`');
   }
 }
 
@@ -4608,4 +4677,4 @@ else if (cmd === 'pqc') void import('../pqc/cli.js').then((m) => m.pqcCmd(argv.s
 else if (cmd === 'db') void import('../data/cli.js').then((m) => m.dbCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'ui') void import('../roseui/cli.js').then((m) => m.roseuiCmd(argv.slice(1))).catch(reportFailure);
 else if (cmd === 'prompt') console.log(AI_PROMPT);
-else console.log('Usage: rosetack dev|build|preview|serve|routes|new|check|fmt|doc|export|assets|version|doctor|a11y|jobs|db|ui|pqc|prompt [dir] [--out <dir>] [--json] [--static] [--no-minify] [--strict-port] [--preset node|bun|deno] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --preset selects the runtime preset (default: auto-detect, also settable as `runtime` in rosetack.config.js); --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --no-cache (or ROSETACK_NO_COMPILE_CACHE=1) skips the persistent compile cache in .rosetack/cache/compile; --strict-port binds the asked port or exits instead of hopping; `routes [--json] [--diff <file|->]` lists the last build\'s route table, diffs it against a saved JSON snapshot (`-` is stdin) and exits 1 when the routes changed; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin; `pqc <keygen|seal|open|sign|verify|inspect|migrate|info>` manages post-quantum keys and data migration; `db <migrate|status|generate> [name] [dir]` applies, reports or diffs the built-in data layer migrations; `a11y [--built] [--json|--sarif] [--strict] [--baseline <file>]` audits .rose templates (or rendered dist pages) for missing alt/title/lang, duplicate ids, a positive tabindex, input/select/textarea fields without an accessible name and empty buttons/links (input type=image needs its alt; --baseline suppresses findings a previous --json run recorded)');
+else console.log('Usage: rosetack dev|build|preview|serve|routes|new|check|fmt|doc|export|assets|version|doctor|a11y|jobs|db|ui|pqc|prompt [dir] [--out <dir>] [--json] [--static] [--no-minify] [--strict-port] [--preset node|bun|deno] [--static-routes <paths>] [--bake-cookie <cookie>]   (dir defaults to the current directory; dist/ is written there; --json prints build failures as machine-readable JSON; --preset selects the runtime preset (default: auto-detect, also settable as `runtime` in rosetack.config.js); --static verifies the build is deployable with no server at all; --static-routes force-bakes the named routes even when a wall or per-request state skips them; --no-minify keeps server.js/prod.mjs unminified for debugging; --no-cache (or ROSETACK_NO_COMPILE_CACHE=1) skips the persistent compile cache in .rosetack/cache/compile; --strict-port binds the asked port or exits instead of hopping; `check [--strict] [--baseline <file>] [--json]` type-checks the scripts and the templates, where --strict makes an unproven name fail and --baseline suppresses the findings a previous run recorded (the array or document `--json` prints) so CI fails only on new ones; `routes [--json] [--diff <file|->]` lists the last build\'s route table, diffs it against a saved JSON snapshot (`-` is stdin) and exits 1 when the routes changed; `new <name> [--template blog|api|admin|site]` scaffolds a project; `export <target|all> [dir] [--api <base>] [--out <dir>] [--css <file|dir>] [--cloud] [--webview] [--build] [--watch] [--install] [--force] [--clean]` compiles the same pages to 5 mini programs, 4 native mobile targets, 3 store-ready WebView shells and 8 desktop/server runtimes, 5 Rust targets (a std-only static server, a native wry/tao desktop shell, a full-stack web server, a mobile FFI kernel, and a standalone rust-ts kernel crate) and a Vue 3/Vite shell - 27 targets, one source tree; `export surface [--json]` prints the public API surface a vendored gate can pin; `pqc <keygen|seal|open|sign|verify|inspect|migrate|info>` manages post-quantum keys and data migration; `db <migrate|status|generate> [name] [dir]` applies, reports or diffs the built-in data layer migrations; `a11y [--built] [--json|--sarif] [--strict] [--baseline <file>]` audits .rose templates (or rendered dist pages) for missing alt/title/lang, duplicate ids, a positive tabindex, input/select/textarea fields without an accessible name and empty buttons/links (input type=image needs its alt; --baseline suppresses findings a previous --json run recorded)');

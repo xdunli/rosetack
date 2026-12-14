@@ -50,17 +50,47 @@ rosetack check --strict    # a warning fails the run too
 wants to keep them there; the summary line names the flag, and `--json` adds
 `"strict": true` while `ok` flips to false.
 
+## A baseline for a known backlog
+
+A project that already carries findings has two bad options: turn the check off
+in CI, or fail every build until the backlog is gone. `--baseline` is the third
+one — record what is there today, and fail only on what is new:
+
+```sh
+rosetack check --json > .check-baseline.json   # once, and whenever you clear something
+rosetack check --baseline .check-baseline.json # in CI: green until something NEW appears
+```
+
+The file may be the whole `--json` document or just its `issues` array; both are
+read. Matching is by `code` + project-relative `file` + `message`, and it is a
+multiset: a second copy of a known finding is new, so a copy-pasted page cannot
+ride in on a fixed budget of suppressions. Line and column are deliberately not
+part of the key — a finding is the same finding after an edit moves it down a
+30k-line page, and a baseline that only matches exact positions is one nobody
+keeps up to date.
+
+`--baseline` composes with `--strict`: suppressed warnings do not fail the run,
+new ones do. `--json` reports `suppressed` and the full `issues` list (warnings
+included) so the same document can seed the next baseline.
+
 ## Machine-readable output
 
 `rosetack check --json` prints one document for a CI job or an editor:
 
 ```json
 { "ok": false, "checked": 57, "templates": 58, "tsconfig": "/abs/tsconfig.json",
-  "typescript": true,
+  "typescript": true, "warnings": 2,
+  "issues": [{ "code": "E-TMPL", "file": "src/pages/about.rose", "line": 14, "column": 9,
+               "message": "`titel` is not declared in this page or component",
+               "hint": "declare it in <script>, or pass it as a prop" }],
   "errors": [{ "code": "E-TMPL", "file": "src/pages/about.rose", "line": 14, "column": 9,
                "message": "`titel` is not declared in this page or component",
                "hint": "declare it in <script>, or pass it as a prop" }] }
 ```
+
+`issues` is everything the run found, warnings included; `errors` is the subset
+that fails it (`warnings` is the count). A `--baseline` run adds `suppressed` and
+filters both lists down to the findings the baseline did not already have.
 
 `ok` is the gate; the exit code is 1 whenever `ok` is false, so a pipeline can
 branch on either. `typescript: false` means the project has no `typescript`

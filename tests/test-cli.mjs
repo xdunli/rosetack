@@ -619,6 +619,37 @@ try {
   cleanupTmp(tsDir, 'rosetack-cli-ts-check');
 }
 
+// check --baseline: a project with a known backlog gates CI on NEW findings.
+// The key ignores line/column, so an edit above a known finding (the 30k-line
+// page case) does not resurrect it.
+{
+  const dir = path.join(tmp, 'baseline-check');
+  fs.mkdirSync(path.join(dir, 'src', 'pages'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'pages', 'index.rose'), '<script>\n  let s = $state(\'\');\n</script>\n<p>{titel}</p>\n<p>{s()}</p>\n');
+  const first = await run(['check', '--json'], dir);
+  const doc = JSON.parse(first.out);
+  assert(Array.isArray(doc.issues) && doc.issues.length > 0, 'check --json names the issues, warnings included, so a baseline can be written from it');
+  const known = doc.issues.find((i) => i.code === 'W-TMPL');
+  assert(!!known && known.message.includes('titel'), 'the baseline candidate is the unproven name, with its message');
+  const baseline = path.join(dir, 'baseline.json');
+  fs.writeFileSync(baseline, first.out);
+  const clean = await run(['check', '--baseline', baseline], dir);
+  assert(clean.code === 0 && clean.out.includes('no new errors'), 'a finding the baseline already has does not fail the run');
+  assert(clean.out.includes('known suppressed'), 'the summary says how many findings the baseline absorbed');
+  // The same finding shifted down a few lines is still the same finding.
+  fs.writeFileSync(path.join(dir, 'src', 'pages', 'index.rose'), '<script>\n  let s = $state(\'\');\n</script>\n<!-- a new line above -->\n<p>{titel}</p>\n<p>{s()}</p>\n');
+  const shifted = await run(['check', '--baseline', baseline], dir);
+  assert(shifted.code === 0, 'a known finding moved down the file stays suppressed (the key is code + file + message)');
+  // A NEW unproven name is not in the baseline, and --strict makes it fail.
+  fs.writeFileSync(path.join(dir, 'src', 'pages', 'other.rose'), '<p>{mssg}</p>\n');
+  const fresh = await run(['check', '--baseline', baseline, '--strict'], dir);
+  assert(fresh.code !== 0 && fresh.err.includes('mssg'), 'a finding the baseline does not have still fails a --strict run');
+  // A second copy of a known finding is new: the baseline is a multiset.
+  fs.writeFileSync(path.join(dir, 'src', 'pages', 'copy.rose'), '<p>{titel}</p>\n');
+  const dupe = await run(['check', '--baseline', baseline, '--strict'], dir);
+  assert(dupe.code !== 0 && dupe.err.includes('copy.rose'), 'a second copy of a known finding is new - the baseline is a multiset, not a set');
+}
+
 const takePort = async (fixed) => {
   const { createServer } = await import('node:net');
   return new Promise((resolve) => {
@@ -1310,9 +1341,14 @@ srv.stdout.setEncoding('utf8').on('data', (c) => { serveOut += c; });
 srv.stderr.setEncoding('utf8').on('data', (c) => { serveOut += c; });
 const serveBase = `http://localhost:${servePort}`;
 try {
-  for (let i = 0; i < 100; i++) {
-    try { await fetch(serveBase + '/'); break; } catch { await new Promise((r) => setTimeout(r, 150)); }
+  // The first boot compiles the demo, and a cold compile cache (any src change
+  // busts it) is the slowest thing this suite does - 15s was a coin flip on a
+  // loaded machine and read as ECONNREFUSED instead of "still compiling".
+  let up = false;
+  for (let i = 0; i < 400; i++) {
+    try { await fetch(serveBase + '/'); up = true; break; } catch { await new Promise((r) => setTimeout(r, 150)); }
   }
+  assert(up, `rosetack serve comes up within 60s (output: ${serveOut.slice(-400)})`);
   const served = await fetch(serveBase + '/');
   assert(served.status === 200, 'rosetack serve answers the built home page');
   assert((await served.text()).includes('Guestbook'), 'the served document is the built one (serve never rebuilds on the fly)');
