@@ -2,11 +2,12 @@
 // templates.
 //
 // It reads the markup, never the scripts: an `<img>` without `alt`, an `<iframe>`
-// without `title`, a literal `tabindex` above 0, a duplicate literal `id` and an
-// `<input>` with no accessible name are all visible in the template alone. The
-// rules are deliberately literal-only (an attribute whose value is a `{...}`
-// expression counts as present, a dynamic `id` is never compared), so the audit
-// never guesses and never reports a false positive on valid code.
+// without `title`, a literal `tabindex` above 0, a duplicate literal `id` and a
+// labelable field (input/select/textarea) with no accessible name are all visible
+// in the template alone. The rules are deliberately literal-only (an attribute
+// whose value is a `{...}` expression counts as present, a dynamic `id` is never
+// compared), so the audit never guesses and never reports a false positive on
+// valid code.
 //
 // Findings are warnings by default; `--strict` turns them into a failing exit
 // code for CI. `--json` prints one machine-readable array.
@@ -217,14 +218,24 @@ export function auditA11y(source: string, file: string): A11yFinding[] {
     if (htmlFor) labelled.add(htmlFor);
   }
   for (const tag of tags) {
-    if (tag.closing || tag.name !== 'input') continue;
-    const type = (literal(tag, 'type') ?? 'text').toLowerCase();
-    if (['hidden', 'submit', 'reset', 'button', 'image'].includes(type)) continue;
+    if (tag.closing || !['input', 'select', 'textarea'].includes(tag.name)) continue;
+    const type = tag.name === 'input' ? (literal(tag, 'type') ?? 'text').toLowerCase() : tag.name;
+    if (tag.name === 'input') {
+      if (type === 'image') {
+        if (!hasAttr(tag, 'alt')) {
+          add('W-A11Y-INPUT-IMAGE-ALT', '<input type="image"> has no alt attribute', tag.start,
+            'an image button needs alt text; it is the button label');
+        }
+        continue;
+      }
+      if (['hidden', 'submit', 'reset', 'button'].includes(type)) continue;
+    }
     if (hasAttr(tag, 'aria-label') || hasAttr(tag, 'aria-labelledby')) continue;
     if (labelSpans.some((s) => tag.start > s.start && tag.start < s.end)) continue;
     const id = literal(tag, 'id');
     if (id && labelled.has(id)) continue;
-    add('W-A11Y-INPUT-LABEL', `<input type="${type}"> has no accessible name`, tag.start,
+    const what = tag.name === 'input' ? `<input type="${type}">` : `<${tag.name}>`;
+    add('W-A11Y-INPUT-LABEL', `${what} has no accessible name`, tag.start,
       'add a <label for="..."> that matches its id, or an aria-label');
   }
 

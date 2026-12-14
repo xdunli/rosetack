@@ -70,7 +70,7 @@
     <span class="bubble-stop" on:click={bubbleSecond}>stop</span>
   </div>
   <p class="bubble-out">{bubbleLog()}</p>
-  <select class="selm" multiple bind:value={selm}>
+  <select class="selm" multiple bind:value={selm} aria-label="Multiple selection">
     <option value="x">X</option>
     <option value="y">Y</option>
   </select>

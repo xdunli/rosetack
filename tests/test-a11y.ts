@@ -47,6 +47,9 @@ try {
   <img alt="" src="/decor.png">
   <img alt={caption} src="/c.png">
   <input type="submit" value="send">
+  <select><option>Free</option></select>
+  <textarea></textarea>
+  <input type="image" src="/go.png">
 </body>
 </html>`);
 
@@ -56,7 +59,7 @@ try {
     const parsed = JSON.parse(result.out) as Array<{ code: string; file: string; line: number }>;
     assert.ok(Array.isArray(parsed));
     const codes = parsed.map((f) => f.code);
-    for (const code of ['W-A11Y-HTML-LANG', 'W-A11Y-IMG-ALT', 'W-A11Y-IFRAME-TITLE', 'W-A11Y-DUP-ID', 'W-A11Y-TABINDEX', 'W-A11Y-INPUT-LABEL']) {
+    for (const code of ['W-A11Y-HTML-LANG', 'W-A11Y-IMG-ALT', 'W-A11Y-IFRAME-TITLE', 'W-A11Y-DUP-ID', 'W-A11Y-TABINDEX', 'W-A11Y-INPUT-LABEL', 'W-A11Y-INPUT-IMAGE-ALT']) {
       assert.ok(codes.includes(code), `expected ${code}, got ${codes.join(', ')}`);
     }
   });
@@ -65,7 +68,7 @@ try {
     const imgAlt = parsed.filter((f) => f.code === 'W-A11Y-IMG-ALT');
     assert.equal(imgAlt.length, 1, 'only the alt-less img is reported');
     assert.equal(imgAlt[0]!.line, 4);
-    assert.equal(parsed.filter((f) => f.code === 'W-A11Y-INPUT-LABEL').length, 1, 'only the unlabelled input is reported');
+    assert.equal(parsed.filter((f) => f.code === 'W-A11Y-INPUT-LABEL').length, 3, 'the unlabelled input, select and textarea are reported');
   });
   check('--strict makes the same findings a failing exit code', () => {
     const strict = run(['a11y', bad, '--strict']);
@@ -87,6 +90,9 @@ try {
   <input id="name" type="text"><label for="name">Name</label>
   <input aria-label="Search" type="search">
   <span tabindex="0">focusable</span><span tabindex="-1">programmatic</span>
+  <select id="plan"><option>Free</option></select><label for="plan">Plan</label>
+  <textarea aria-label="Notes"></textarea>
+  <input type="image" alt="Go" src="/go.png">
 </body>
 </html>`);
   const clean = run(['a11y', good, '--json']);

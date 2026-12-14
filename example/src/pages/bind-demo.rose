@@ -40,7 +40,7 @@
   </fieldset>
   <p>Colors: {colors().join(', ') || 'none'}</p>
   <CheckField bind:checked={subscribed} bind:group={colors} />
-  <select bind:value={plan}>
+  <select bind:value={plan} aria-label="Plan">
     <option value="free">Free plan</option>
     <option value="pro">Pro plan</option>
   </select>
