@@ -4068,6 +4068,17 @@ function extractDecls(script: string): Decl[] {
       }
       skipSpace();
     }
+    // $state.raw(x) is plain state here (rosetack never deep-proxies) and
+    // $derived.by(fn) is $derived(fn()) - the same rune with a variant, so
+    // unwrap the variant instead of silently declaring nothing.
+    let variant = '';
+    if (script[j] === '.') {
+      const vm = /^\.(\w+)\s*\(/.exec(script.slice(j));
+      if (!vm) continue;
+      variant = vm[1];
+      if (!((m[2] === 'state' && variant === 'raw') || (m[2] === 'derived' && variant === 'by'))) continue;
+      j += vm[0].length - 1;
+    }
     if (script[j] !== '(') continue;
     const open = j + 1;
     let depth = 1;
@@ -4082,10 +4093,13 @@ function extractDecls(script: string): Decl[] {
     const cast = DECL_CAST_RE.exec(script.slice(i));
     if (cast) end = i + cast[0].length;
     if (script[end] === ';') end++;
+    let expr = script.slice(open, i - 1).trim();
+    // $derived.by(() => expr) yields expr, not the function.
+    if (variant === 'by') expr = `(${expr})()`;
     decls.push({
       name: m[1],
       kind: m[2] as 'state' | 'data' | 'persist' | 'kv' | 'derived',
-      expr: script.slice(open, i - 1).trim(),
+      expr,
       start: m.index,
       end,
     });

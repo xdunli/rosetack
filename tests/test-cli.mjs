@@ -1057,6 +1057,10 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
   // template literal INSIDE the expression - the case the old flat regex
   
   let q = $state($query().q ?? '');
+  // The rune variants: $state.raw is plain state here (no deep proxy) and
+  // $derived.by(fn) is $derived(fn()).
+  let rawCount = $state.raw(2);
+  let byDouble = $derived.by(() => rawCount() * 2);
   let hits = $data(async () => {
     const rows = [{ title: 'alpha', body: 'one <strong>bold</strong> word' }, { title: 'beta', body: 'two <em>tilted</em> words' }];
     const t = q().toLowerCase();
@@ -1075,6 +1079,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
 </head>
 
 <h1>term: {q() || 'none'}</h1>
+<p class="raw">{rawCount()}+{byDouble()}</p>
 <p>{@html hits()[0]?.body ?? ''}</p>
 <ul>{#each hits() as h}<li>{@html h.body}</li>{/each}</ul>
 <form method="GET" action="/">
@@ -1123,6 +1128,7 @@ assert(text(q1.html).includes('term: alpha'), '$query() reaches the render');
 assert(q1.html.includes('<strong>bold</strong>'), '{@html} emits trusted markup verbatim');
 assert(!q1.html.includes('&lt;strong&gt;'), '{@html} does not escape');
 assert(text(q1.html).includes('<li>one <strong>bold</strong> word</li>'), '{@html} resolves inside an {#each} against the row');
+assert(text(q1.html).includes('2+4'), '$state.raw and $derived.by compile to a signal and a thunk');
 assert((q1.head ?? []).join('').includes('<title>term: alpha - RoseTack</title>'), 'a template literal inside a template expression compiles (it used to emit `term: $alpha`)');
 assert((q1.head ?? []).join('').includes('<style>.hit { color: #2e7d32; }</style>'), 'a head-level <style> reaches the rendered document (the merge used to drop it)');
 assert((q1.head ?? []).join('').includes('application/ld+json'), 'a JSON-LD data block reaches the rendered document');
