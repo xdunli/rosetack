@@ -1,0 +1,15 @@
+{
+  "pages": ["pages/index/index"],
+  "window": {
+    "navigationBarTitleText": "RoseTack",
+    "navigationBarBackgroundColor": "#fff0f5",
+    "navigationBarTextStyle": "black",
+    "backgroundColor": "#ffffff",
+    "backgroundTextStyle": "dark",
+    "enablePullDownRefresh": false,
+    "pageOrientation": "auto"
+  },
+  "style": "v2",
+  "resizable": true,
+  "sitemapLocation": "sitemap.json"
+}

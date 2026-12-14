@@ -1,0 +1,239 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {
+    };
+    objectVersion = 56;
+    objects = {
+
+/* Begin PBXBuildFile section */
+        00000000000000000000001E /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000014 /* AppDelegate.swift */; };
+        00000000000000000000001F /* ViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000015 /* ViewController.swift */; };
+        000000000000000000000020 /* RoseTackFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000016 /* RoseTackFrame.swift */; };
+        000000000000000000000021 /* RoseTackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000017 /* RoseTackView.swift */; };
+        000000000000000000000023 /* RoseEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000001A /* RoseEngine.swift */; };
+        000000000000000000000022 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000019 /* Assets.xcassets */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+        000000000000000000000004 /* rosetackApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = rosetackApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        000000000000000000000014 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
+        000000000000000000000015 /* ViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewController.swift; sourceTree = "<group>"; };
+        000000000000000000000016 /* RoseTackFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoseTackFrame.swift; sourceTree = "<group>"; };
+        000000000000000000000017 /* RoseTackView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoseTackView.swift; sourceTree = "<group>"; };
+        00000000000000000000001A /* RoseEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoseEngine.swift; sourceTree = "<group>"; };
+        000000000000000000000018 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+        000000000000000000000019 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+        000000000000000000000008 /* Frameworks */ = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = (
+            );
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+        000000000000000000000002 = {
+            isa = PBXGroup;
+            children = (
+                000000000000000000000014 /* AppDelegate.swift */,
+                000000000000000000000015 /* ViewController.swift */,
+                000000000000000000000016 /* RoseTackFrame.swift */,
+                000000000000000000000017 /* RoseTackView.swift */,
+                00000000000000000000001A /* RoseEngine.swift */,
+                000000000000000000000018 /* Info.plist */,
+                000000000000000000000019 /* Assets.xcassets */,
+                000000000000000000000003 /* Products */,
+            );
+            sourceTree = "<group>";
+        };
+        000000000000000000000003 /* Products */ = {
+            isa = PBXGroup;
+            children = (
+                000000000000000000000004 /* rosetackApp.app */,
+            );
+            name = Products;
+            sourceTree = "<group>";
+        };
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+        000000000000000000000005 /* rosetackApp */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = 00000000000000000000000A /* Build configuration list for PBXNativeTarget "rosetackApp" */;
+            buildPhases = (
+                000000000000000000000006 /* Sources */,
+                000000000000000000000008 /* Frameworks */,
+                000000000000000000000007 /* Resources */,
+            );
+            buildRules = (
+            );
+            dependencies = (
+            );
+            name = rosetackApp;
+            productName = rosetackApp;
+            productReference = 000000000000000000000004 /* rosetackApp.app */;
+            productType = "com.apple.product-type.application";
+        };
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+        000000000000000000000001 /* Project object */ = {
+            isa = PBXProject;
+            attributes = {
+                BuildIndependentTargetsInParallel = 1;
+                LastUpgradeCheck = 1500;
+                TargetAttributes = {
+                    000000000000000000000005 = {
+                        CreatedOnToolsVersion = 15.0;
+                    };
+                };
+            };
+            buildConfigurationList = 000000000000000000000009 /* Build configuration list for PBXProject "rosetackApp" */;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = en;
+            hasScannedForEncodings = 0;
+            knownRegions = (
+                en,
+                Base,
+            );
+            mainGroup = 000000000000000000000002;
+            productRefGroup = 000000000000000000000003 /* Products */;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (
+                000000000000000000000005 /* rosetackApp */,
+            );
+        };
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+        000000000000000000000007 /* Resources */ = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (
+                000000000000000000000022 /* Assets.xcassets in Resources */,
+            );
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+        000000000000000000000006 /* Sources */ = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (
+                00000000000000000000001E /* AppDelegate.swift in Sources */,
+                00000000000000000000001F /* ViewController.swift in Sources */,
+                000000000000000000000020 /* RoseTackFrame.swift in Sources */,
+                000000000000000000000021 /* RoseTackView.swift in Sources */,
+                000000000000000000000023 /* RoseEngine.swift in Sources */,
+            );
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+        00000000000000000000000B /* Debug */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                CLANG_ENABLE_MODULES = YES;
+                CLANG_ENABLE_OBJC_ARC = YES;
+                COPY_PHASE_STRIP = NO;
+                DEBUG_INFORMATION_FORMAT = dwarf;
+                ENABLE_TESTABILITY = YES;
+                GCC_OPTIMIZATION_LEVEL = 0;
+                IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+                ONLY_ACTIVE_ARCH = YES;
+                SDKROOT = iphoneos;
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+            };
+            name = Debug;
+        };
+        00000000000000000000000C /* Release */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ALWAYS_SEARCH_USER_PATHS = NO;
+                CLANG_ENABLE_MODULES = YES;
+                CLANG_ENABLE_OBJC_ARC = YES;
+                COPY_PHASE_STRIP = YES;
+                DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+                ENABLE_NS_ASSERTIONS = NO;
+                IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+                SDKROOT = iphoneos;
+                SWIFT_OPTIMIZATION_LEVEL = "-O";
+                VALIDATE_PRODUCT = YES;
+            };
+            name = Release;
+        };
+        00000000000000000000000D /* Debug */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGNING_ALLOWED = NO;
+                CODE_SIGNING_REQUIRED = NO;
+                CODE_SIGN_IDENTITY = "";
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = NO;
+                INFOPLIST_FILE = rosetackApp/Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+                MARKETING_VERSION = "0.1.0";
+                PRODUCT_BUNDLE_IDENTIFIER = "dev.rosetack.showcase";
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SWIFT_EMIT_LOC_STRINGS = YES;
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+            name = Debug;
+        };
+        00000000000000000000000E /* Release */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+                CODE_SIGNING_ALLOWED = NO;
+                CODE_SIGNING_REQUIRED = NO;
+                CODE_SIGN_IDENTITY = "";
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = NO;
+                INFOPLIST_FILE = rosetackApp/Info.plist;
+                IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+                MARKETING_VERSION = "0.1.0";
+                PRODUCT_BUNDLE_IDENTIFIER = "dev.rosetack.showcase";
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SWIFT_EMIT_LOC_STRINGS = YES;
+                SWIFT_VERSION = 5.0;
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+            name = Release;
+        };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+        000000000000000000000009 /* Build configuration list for PBXProject "rosetackApp" */ = {
+            isa = XCConfigurationList;
+            buildConfigurations = (
+                00000000000000000000000B /* Debug */,
+                00000000000000000000000C /* Release */,
+            );
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        00000000000000000000000A /* Build configuration list for PBXNativeTarget "rosetackApp" */ = {
+            isa = XCConfigurationList;
+            buildConfigurations = (
+                00000000000000000000000D /* Debug */,
+                00000000000000000000000E /* Release */,
+            );
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+/* End XCConfigurationList section */
+    };
+    rootObject = 000000000000000000000001 /* Project object */;
+}

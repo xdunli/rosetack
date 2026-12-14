@@ -1,0 +1,21 @@
+{
+  "magic": "ROSE",
+  "version": 1,
+  "hash": "00f961ffc2bd93e749ed44483612595d1b471b0485ba5ecfe9dcb40dd108cf64",
+  "width": 1280,
+  "height": 3167,
+  "requestedWidth": 1280,
+  "requestedHeight": 2200,
+  "nodes": 371,
+  "ops": 452,
+  "bytes": 102378,
+  "theme": "light",
+  "scene": "showcase",
+  "preview": "truetype",
+  "breakpoints": [
+    390,
+    768,
+    1280,
+    1920
+  ]
+}

@@ -209,6 +209,26 @@ async function bundleBrowserEngine(): Promise<string> {
 }
 
 export async function roseuiCmd(args: string[]): Promise<void> {
+  // --help prints usage and stops: without this it fell through and ran the
+  // whole multi-target showcase build, which looks like a hang.
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log([
+      'rosetack ui [options] - build the RoseUI showcase for every target',
+      '',
+      '  --theme <name>       light | dark | harmony (default light)',
+      '  --target <name>      one target or all (default all)',
+      '  --out <dir>          output directory (default .roseui)',
+      '  --width <px>         viewport width (default 1280)',
+      '  --height <px>        viewport height (default 2200)',
+      '  --density <n>        pixel density (default 2)',
+      '  --variant <name>     showcase variant (default dashboard)',
+      '  --scene <name>       showcase | gallery (default showcase)',
+      '  --bench <n>          run n benchmark iterations',
+      '  --json               print the report as JSON',
+      '  --help               show this help',
+    ].join('\n'));
+    return;
+  }
   const opts = parseArgs(args);
   const theme = scaledType(roseTheme(opts.theme), opts.typeScale);
   const breakpoints: readonly number[] = showcaseBreakpoints();

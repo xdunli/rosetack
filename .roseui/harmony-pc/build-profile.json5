@@ -1,0 +1,25 @@
+{
+  "app": {
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "pc",
+        "signingConfig": "default",
+        "compatibleSdkVersion": "5.0.2(14)",
+        "runtimeOS": "HarmonyOS",
+        "deviceTypes": ["2in1", "pc", "tablet"],
+        "buildOption": {
+          "strictMode": { "caseSensitiveCheck": true, "useNormalizedOHMUrl": true }
+        }
+      }
+    ],
+    "buildModeSet": [{ "name": "debug" }, { "name": "release" }]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [{ "name": "pc", "applyToProducts": ["pc"] }]
+    }
+  ]
+}

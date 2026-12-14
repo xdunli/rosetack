@@ -1,0 +1,4 @@
+{
+  "desc": "ROSE FRAME v1 WeChat shell - index page is indexable",
+  "rules": [{ "action": "allow", "page": "pages/index/index" }]
+}

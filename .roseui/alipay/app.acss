@@ -1,0 +1,7 @@
+/* app.acss - global Alipay ACSS. */
+page {
+  background-color: #ffffff;
+}
+view, text, canvas {
+  box-sizing: border-box;
+}

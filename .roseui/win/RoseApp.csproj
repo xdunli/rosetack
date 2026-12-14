@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <RootNamespace>RoseApp</RootNamespace>
+    <AssemblyName>RoseApp</AssemblyName>
+    <InformationalVersion>0.1.0</InformationalVersion>
+    <EnableDefaultApplicationDefinition>true</EnableDefaultApplicationDefinition>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <!-- The shell targets Windows; this lets every host compile it too, so a
+         CI run on Linux can still prove the generated project builds. -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The live engine host. A pure managed JavaScript interpreter, so the
+         shell runs the same ROSE engine bundle as every other surface without
+         a native runtime, a second process or a second layout implementation. -->
+    <PackageReference Include="Jint" Version="4.18.0" />
+  </ItemGroup>
+</Project>

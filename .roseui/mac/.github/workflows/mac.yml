@@ -1,0 +1,28 @@
+name: macos-shell
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  build-and-bundle:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift version
+        run: swift --version
+      - name: Build release executable
+        run: swift build -c release
+      - name: Assemble .app bundle
+        run: |
+          set -euo pipefail
+          APP="Rose.app"
+          rm -rf "$APP" RoseApp-macOS.zip
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp .build/release/RoseApp "$APP/Contents/MacOS/RoseApp"
+          cp Info.plist "$APP/Contents/Info.plist"
+          printf 'APPL????' > "$APP/Contents/PkgInfo"
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" RoseApp-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RoseApp-macOS
+          path: RoseApp-macOS.zip

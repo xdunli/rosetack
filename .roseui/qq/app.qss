@@ -1,0 +1,9 @@
+/* app.qss - global QQ QSS. Sizes are rpx. */
+page {
+  width: 100%;
+  height: 100%;
+  background-color: #ffffff;
+}
+view, text, canvas {
+  box-sizing: border-box;
+}

@@ -1,0 +1,45 @@
+name: harmony-phone-shell
+on: [push, pull_request, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify project layout
+        shell: bash
+        run: |
+          test -f AppScope/app.json5
+          test -f entry/src/main/module.json5
+          test -f entry/src/main/ets/pages/Index.ets
+          test -f entry/src/main/ets/rosetack/RoseTackFrame.ets
+          test -f entry/src/main/ets/rosetack/RoseTackCanvas.ets
+      # The live engine host ships with the shell since 0.3.0; CI fails if a
+      # regeneration ever drops it.
+      - name: Verify engine host
+        shell: bash
+        run: |
+          test -f entry/src/main/ets/rosetack/RoseEngineHost.ets
+          grep -q 'roseInit()' entry/src/main/ets/rosetack/RoseEngineHost.ets
+          grep -q 'ENGINE_CHUNKS' entry/src/main/ets/rosetack/RoseEngineHost.ets
+          # Static bridge assertions: ArkTS must reach the engine only via JSON.
+          grep -q 'runJavaScript' entry/src/main/ets/rosetack/RoseEngineHost.ets
+          grep -q 'JSON.stringify' entry/src/main/ets/rosetack/RoseEngineHost.ets
+          grep -q 'roseuiSelect(tabsAction' entry/src/main/ets/pages/Index.ets
+      # DevEco Studio / hvigor build steps (shell commands):
+      #   export DEVECO_HOME=/opt/deveco-studio
+      #   export PATH=$DEVECO_HOME/tools/node/bin:$DEVECO_HOME/tools/hvigor/bin:$PATH
+      #   ohpm install --all
+      #   hvigorw --mode module -p product=default assembleHap
+      #   hvigorw --mode project -p product=default assembleApp
+      - name: Build HAP with DevEco/hvigor
+        shell: bash
+        run: |
+          if [ -x ./hvigorw ]; then
+            ohpm install --all
+            ./hvigorw --mode module -p product=default assembleHap
+          else
+            echo "DevEco CLI missing. Install DevEco Studio, then run:"
+            echo "  ohpm install --all"
+            echo "  hvigorw --mode module -p product=default assembleHap"
+          fi
