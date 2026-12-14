@@ -9,6 +9,16 @@ import { generateMigration } from './generate.js';
 
 const USAGE = 'Usage: rosetack db <migrate|status|generate|tables|query> [name|sql] [dir] [--json]';
 
+/** A JS value as a SQL literal for the dump (null, number, quoted string, blob). */
+function sqlLiteral(value: unknown): string {
+  if (value === null || value === undefined) return 'NULL';
+  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
+  if (typeof value === 'boolean') return value ? '1' : '0';
+  if (value instanceof Uint8Array) return "X'" + Buffer.from(value).toString('hex') + "'";
+  if (value instanceof Date) return String(value.getTime());
+  return "'" + String(value).replace(/'/g, "''") + "'";
+}
+
 function describe(config: ResolvedDataConfig): string {
   return config.driver === 'memory' ? 'memory driver' : `sqlite ${config.filePath}`;
 }
@@ -39,7 +49,25 @@ export async function dbCmd(args: string[]): Promise<void> {
     name = positional[1] ?? '';
     dir = positional[2] ?? '.';
     if (!name) throw new Error(`${USAGE}\n  db generate needs a name, e.g. rosetack db generate add-posts`);
-  } else if (sub === 'migrate' || sub === 'status' || sub === 'tables') {
+  } else if (sub === 'restore') {
+    // `db restore <file> [dir]`: replay a dump (or any multi-statement SQL).
+    const file = positional[1] ?? '';
+    dir = positional[2] ?? '.';
+    if (!file) throw new Error(`${USAGE}
+  db restore needs a file, e.g. rosetack db restore backup.sql`);
+    const sql = fs.readFileSync(path.resolve(file), 'utf8');
+    const root = path.resolve(dir);
+    const config = await loadDataConfig(root);
+    const driver = await openConfiguredDriver(config);
+    try {
+      const result = await driver.execute(sql);
+      if (json) { console.log(JSON.stringify(result, null, 2)); return; }
+      console.log(`  restored ${describe(config)} (${result.changes} row(s) changed)`);
+    } finally {
+      await driver.close();
+    }
+    return;
+  } else if (sub === 'migrate' || sub === 'status' || sub === 'tables' || sub === 'dump') {
     dir = positional[1] ?? '.';
   } else if (sub === 'schema') {
     // `db schema [table] [dir]`: the CREATE statements, or one table's columns.
@@ -95,11 +123,39 @@ export async function dbCmd(args: string[]): Promise<void> {
   const config = await loadDataConfig(root);
   const driver = await openConfiguredDriver(config);
   try {
-    if (!json) console.log(`rosetack db ${sub} (${describe(config)}, migrations in ${config.migrationsPath})`);
+    // dump writes SQL to stdout, so its banner must go to stderr to keep the
+    // output pipeable straight into a restore.
+    if (!json) (sub === 'dump' ? console.error : console.log)(`rosetack db ${sub} (${describe(config)}, migrations in ${config.migrationsPath})`);
     if (config.driver === 'memory' && !json) {
       console.error('  note: the memory driver starts empty and keeps nothing after this process - use it for tests, not for real migrations');
     }
 
+    if (sub === 'dump') {
+      // A portable backup: the schema and every row as SQL (sqlite3 .dump
+      // without the tool). Restore with `rosetack db query` per statement or
+      // a plain sqlite3 < dump.sql.
+      const schemaOnly = args.includes('--schema-only');
+      const dataOnly = args.includes('--data-only');
+      const objects = await driver.query<{ name: string; sql: string | null }>(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_rosetack%' ORDER BY name",
+      );
+      const out: string[] = [];
+      if (!dataOnly) out.push('PRAGMA foreign_keys=OFF;', 'BEGIN TRANSACTION;');
+      for (const obj of objects) {
+        if (!dataOnly && obj.sql) out.push(`${obj.sql};`);
+        if (schemaOnly) continue;
+        const rows = await driver.query<Record<string, unknown>>(`SELECT * FROM "${obj.name.replace(/"/g, '""')}"`);
+        for (const row of rows) {
+          const cols = Object.keys(row);
+          const vals = cols.map((c) => sqlLiteral(row[c]));
+          out.push(`INSERT INTO "${obj.name}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${vals.join(', ')});`);
+        }
+      }
+      if (!dataOnly) out.push('COMMIT;');
+      if (json) { console.log(JSON.stringify({ database: describe(config), statements: out.length })); return; }
+      console.log(out.join(String.fromCharCode(10)));
+      return;
+    }
     if (sub === 'tables') {
       const rows = await driver.query<{ name: string; sql: string | null }>(
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_rosetack%' AND name NOT LIKE '_migrations' ORDER BY name",

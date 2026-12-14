@@ -334,6 +334,11 @@ rosetack db query "SELECT * FROM posts LIMIT 5"   # ad-hoc SQL (SELECT prints ro
 write statement reports the rows changed - a `sqlite3`-free way to inspect a
 deployment's database.
 
+`db dump [dir]` writes the schema and every row as SQL (a portable backup;
+`--schema-only` / `--data-only` narrow it), and `db restore <file> [dir]`
+replays it into a database - the whole `sqlite3 .dump` / `.restore` workflow
+without the sqlite3 binary.
+
 A failing migration rolls back its own statements and aborts the run - later
 files are not applied on top of a broken schema. `db generate` reads
 `tables` from `data.config.js` (or `data.tables` in `rosetack.config.js`):
