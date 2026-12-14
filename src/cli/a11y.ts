@@ -315,6 +315,23 @@ function builtFiles(root: string): string[] {
 }
 
 /**
+ * Audit one project: `.rose` sources by default, rendered `dist/*.html` with
+ * `built`. Returns the files it read and every finding, with paths relative to
+ * the project (or to dist/ in built mode).
+ */
+export function auditProject(root: string, built = false): { files: string[]; findings: A11yFinding[] } {
+  const files = built ? builtFiles(root) : roseFiles(root);
+  const relRoot = built ? path.join(root, 'dist') : root;
+  const findings: A11yFinding[] = [];
+  for (const file of files) {
+    let source = '';
+    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    findings.push(...auditA11y(source, path.relative(relRoot, file).split(path.sep).join('/')));
+  }
+  return { files, findings };
+}
+
+/**
  * `rosetack a11y [dir] [--built] [--json] [--strict] [--baseline <file>]`:
  * audit every .rose template (or, with --built, every rendered page under
  * dist/) and print a warning per finding. Warnings never fail a build;
@@ -341,21 +358,15 @@ export async function a11yCmd(args: string[]): Promise<void> {
     baselinePath = path.resolve(cwd, value);
   }
 
-  const files = built ? builtFiles(root) : roseFiles(root);
   const where = built ? path.join(root, 'dist') : path.join(root, 'src');
-  if (files.length === 0) {
+  const report = auditProject(root, built);
+  if (report.files.length === 0) {
     console.error(`rosetack a11y: no ${built ? '.html files under ' : '.rose files under '}${where}`);
     process.exitCode = 1;
     return;
   }
-
-  const all: A11yFinding[] = [];
-  for (const file of files) {
-    let source = '';
-    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
-    const relRoot = built ? path.join(root, 'dist') : root;
-    all.push(...auditA11y(source, path.relative(relRoot, file).split(path.sep).join('/')));
-  }
+  const files = report.files;
+  const all = report.findings;
 
   // The baseline is a multiset, not a set: a file with the same warning twice
   // keeps one suppressed and one reported until the second is fixed too.

@@ -3916,7 +3916,7 @@ async function jobsCmd(): Promise<void> {
 }
 
 async function doctorCmd(): Promise<void> {
-  const rows: Array<{ name: string; ok: boolean; note: string; requiredBy: string[] }> = [];
+  const rows: Array<{ name: string; ok: boolean; note: string; requiredBy: string[]; warn?: boolean }> = [];
   const probe = (name: string, cmd: string, args: string[], note: string, requiredBy: string[] = []): void => {
     const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 15_000 });
     const version = (r.stdout || r.stderr || '').split('\n')[0].trim();
@@ -3952,7 +3952,7 @@ async function doctorCmd(): Promise<void> {
   // misses the failures that actually break a build - two pages claiming one
   // route, a config that does not load, a cached index that cannot parse.
   {
-    const projectRows: Array<{ name: string; ok: boolean; note: string; requiredBy: string[] }> = [];
+    const projectRows: Array<{ name: string; ok: boolean; note: string; requiredBy: string[]; warn?: boolean }> = [];
     const pagesDir = path.join(SRC_DIR, 'src', 'pages');
     const patterns = new Map<string, string[]>();
     const walk = (dir: string): void => {
@@ -4014,6 +4014,23 @@ async function doctorCmd(): Promise<void> {
       try { JSON.parse(fs.readFileSync(cachePath, 'utf8')); } catch (err) { cacheOk = false; cacheNote = 'corrupt - delete dist/.rosetack/cache-index.json'; }
       projectRows.push({ name: 'cache', ok: cacheOk, note: cacheNote, requiredBy: ['serve'] });
     }
+    // Accessibility is project health too: report the warning count here so the
+    // audit is discoverable, but never fail doctor for warnings - `rosetack a11y
+    // --strict` is the gate when a project decides to adopt it.
+    try {
+      const { auditProject } = await import('./a11y.js');
+      const a11y = auditProject(SRC_DIR);
+      const warned = a11y.findings.length;
+      projectRows.push({
+        name: 'a11y',
+        ok: true,
+        warn: warned > 0,
+        note: warned > 0
+          ? `${warned} warning(s) in ${new Set(a11y.findings.map((f) => f.file)).size} of ${a11y.files.length} template(s) - run rosetack a11y`
+          : `no findings in ${a11y.files.length} template(s)`,
+        requiredBy: [],
+      });
+    } catch { /* the audit is advisory: a broken import must not break doctor */ }
     rows.push(...projectRows);
   }
   const missing = rows.filter((r) => !r.ok).length;
@@ -4021,7 +4038,7 @@ async function doctorCmd(): Promise<void> {
     console.log(JSON.stringify(rows, null, 2));
   } else {
     console.log('rosetack doctor:');
-    for (const row of rows) console.log(`  ${row.ok ? '✓' : '·'} ${row.name.padEnd(9)} ${row.note}`);
+    for (const row of rows) console.log(`  ${row.warn ? '!' : row.ok ? '✓' : '·'} ${row.name.padEnd(9)} ${row.note}`);
     console.log(missing ? `${missing} tool(s) missing - only the targets that need them are affected; the rest export fine` : 'the whole toolchain is present');
   }
   // CI wants one bit: --strict turns "some optional target cannot run here"
