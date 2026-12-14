@@ -7406,7 +7406,11 @@ return null;
 function spellObjectLiterals(src: string): string {
   let out = src;
   for (let pass = 0; pass < 96; pass++) {
-    const opens = [...out].map((c, i) => c === '{' ? i : -1).filter(i => i >= 0);
+    // UTF-16 indices, not a spread: `[...out]` walks code points, so one emoji
+    // above a literal shifted every later `{` by one and the pass rewrote the
+    // wrong braces (or none). indexOf also keeps this O(n) per pass.
+    const opens: number[] = [];
+    for (let at = out.indexOf('{'); at >= 0; at = out.indexOf('{', at + 1)) opens.push(at);
     let changed = false;
     for (const open of opens) {
       const before = out.slice(0, open).trimEnd();

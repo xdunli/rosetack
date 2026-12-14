@@ -4035,9 +4035,17 @@ ${pull ? '    }' : ''}
  *  used to emit `import ...kit.RoseTack` for every page that printed the app
  *  name, and the exported Kotlin did not compile. */
 function codeOnly(src: string): string {
-  const out = [...src];
+  // Ranges, not a character array: `[...src]` walks code points, so one emoji in
+  // a literal shifted every later index by one and the wrong span got blanked.
+  // The ranges below are disjoint and come in source order; blanking is applied
+  // in one pass at the end.
+  const ranges: Array<[number, number]> = [];
   const blank = (from: number, to: number): void => {
-    for (let i = from; i < to && i < out.length; i++) if (out[i] !== '\n') out[i] = ' ';
+    if (to <= from) return;
+    const last = ranges[ranges.length - 1];
+    const start = last ? Math.max(from, last[1]) : from;
+    if (to <= start) return;
+    ranges.push([start, Math.min(to, src.length)]);
   };
   const skipString = (from: number): number => {
     const raw = src.startsWith('"""', from);
@@ -4093,7 +4101,17 @@ function codeOnly(src: string): string {
     }
     i++;
   }
-  return out.join('');
+  if (!ranges.length) return src;
+  const parts: string[] = [];
+  let at = 0;
+  for (const [from, to] of ranges) {
+    if (from > at) parts.push(src.slice(at, from));
+    // Keep the line structure: only the characters go, the newlines stay.
+    parts.push(src.slice(from, to).replace(/[^\n]/g, ' '));
+    at = to;
+  }
+  parts.push(src.slice(at));
+  return parts.join('');
 }
 
 /** Every `rose*`/`Rose*` the finished file names in CODE gets its kit import,
