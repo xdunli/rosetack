@@ -258,10 +258,27 @@ function roseFiles(root: string): string[] {
   return out.sort();
 }
 
+/** Every .html file under `<root>/dist`, sorted, as absolute paths. */
+function builtFiles(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[] = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) { walk(full); continue; }
+      if (e.name.endsWith('.html')) out.push(full);
+    }
+  };
+  walk(path.join(root, 'dist'));
+  return out.sort();
+}
+
 /**
- * `rosetack a11y [dir] [--json] [--strict]`: audit every .rose template and
- * print a warning per finding. Warnings never fail a build; `--strict` makes
- * them a failing exit code for CI.
+ * `rosetack a11y [dir] [--built] [--json] [--strict]`: audit every .rose
+ * template (or, with --built, every rendered page under dist/) and print a
+ * warning per finding. Warnings never fail a build; `--strict` makes them a
+ * failing exit code for CI.
  */
 export async function a11yCmd(args: string[]): Promise<void> {
   const cwd = process.cwd();
@@ -269,10 +286,12 @@ export async function a11yCmd(args: string[]): Promise<void> {
   const root = path.resolve(cwd, dirArg ?? '.');
   const asJson = args.includes('--json');
   const strict = args.includes('--strict');
+  const built = args.includes('--built');
 
-  const files = roseFiles(root);
+  const files = built ? builtFiles(root) : roseFiles(root);
+  const where = built ? path.join(root, 'dist') : path.join(root, 'src');
   if (files.length === 0) {
-    console.error(`rosetack a11y: no .rose files under ${path.join(root, 'src')}`);
+    console.error(`rosetack a11y: no ${built ? '.html files under ' : '.rose files under '}${where}`);
     process.exitCode = 1;
     return;
   }
@@ -281,15 +300,16 @@ export async function a11yCmd(args: string[]): Promise<void> {
   for (const file of files) {
     let source = '';
     try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
-    all.push(...auditA11y(source, path.relative(root, file).split(path.sep).join('/')));
+    const relRoot = built ? path.join(root, 'dist') : root;
+    all.push(...auditA11y(source, path.relative(relRoot, file).split(path.sep).join('/')));
   }
 
   if (asJson) {
     console.log(JSON.stringify(all, null, 2));
   } else if (all.length === 0) {
-    console.log(`rosetack a11y: ${files.length} template(s), no findings`);
+    console.log(`rosetack a11y: ${files.length} ${built ? 'built page(s)' : 'template(s)'}, no findings`);
   } else {
-    console.log(`rosetack a11y: ${all.length} finding(s) in ${new Set(all.map((f) => f.file)).size} of ${files.length} template(s)`);
+    console.log(`rosetack a11y: ${all.length} finding(s) in ${new Set(all.map((f) => f.file)).size} of ${files.length} ${built ? 'built page(s)' : 'template(s)'}`);
     for (const f of all) console.log(`  ${f.code}  ${f.file}:${f.line}:${f.column}  ${f.message}`);
     console.log('warnings only - pass --strict to make them fail CI');
   }

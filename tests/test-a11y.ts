@@ -25,6 +25,12 @@ function project(name: string, page: string): string {
   fs.writeFileSync(path.join(dir, 'src', 'pages', 'index.rose'), page);
   return dir;
 }
+function builtProject(name: string, page: string): string {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(path.join(dir, 'dist'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'dist', 'index.html'), page);
+  return dir;
+}
 let checks = 0;
 function check(what: string, fn: () => void): void {
   fn();
@@ -103,6 +109,22 @@ try {
   check('the plain output names the file, line and column', () => {
     const text = run(['a11y', bad]);
     assert.match(text.out, /src\/pages\/index\.rose:4:3/);
+  });
+
+  const builtBad = builtProject('built-bad', `<html>
+<body><div id="x"></div><div id="x"></div><input></body>
+</html>`);
+  check('--built audits rendered pages under dist/', () => {
+    const r = run(['a11y', builtBad, '--built', '--json']);
+    assert.equal(r.code, 0);
+    const parsed = JSON.parse(r.out) as Array<{ code: string; file: string }>;
+    assert.deepEqual(parsed.map((f) => f.code).sort(), ['W-A11Y-DUP-ID', 'W-A11Y-HTML-LANG', 'W-A11Y-INPUT-LABEL'].sort());
+    assert.ok(parsed.every((f) => f.file === 'index.html'));
+  });
+  check('--built without a dist/ fails loudly instead of passing silently', () => {
+    const r = run(['a11y', good, '--built']);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /no \.html files under/);
   });
 
   console.log(`\n${checks} a11y checks passed`);
