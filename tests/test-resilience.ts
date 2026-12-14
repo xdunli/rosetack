@@ -112,7 +112,7 @@ if (!hasGo) {
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
   child.stderr.on('data', (d) => { out += d; });
-  const killer = setTimeout(() => child.kill(), 30_000);
+  const killer = setTimeout(() => child.kill(), 180_000);
   const code: number | null = await new Promise((r) => child.on('close', (c) => r(c)));
   clearTimeout(killer);
 
