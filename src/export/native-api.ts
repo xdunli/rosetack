@@ -41,12 +41,16 @@ export type NativeCapability = 'window' | 'camera' | 'geolocation' | 'clipboard-
   //   global-shortcut   -> true while registered (fires rosetack:shortcut events)
   //   fs-pick-directory -> string[] (the picked folder becomes the workspace root) | null
   //   fs-pick-file      -> string[] (each picked file is readable) | null
-  //   fs-list           -> [{ name, path, isDir, size, mtime }] | null
-  //   fs-read           -> utf8 string | null
+  //   fs-list           -> [{ name, path, isDir, size, mtime }] | { error }
+  //   fs-read           -> utf8 string | { error }
   //   fs-write          -> true
   //   fs-mkdir          -> true
   //   fs-rename         -> true
   //   fs-remove         -> true (all fs-* scoped to the workspace root)
+  // A refused READ answers { error: 'notfound' | 'permission' | 'io' |
+  // 'outside-root' } - never null, which used to mean both "no such file" and
+  // "could not read it", so an adapter could not tell an empty workspace from
+  // a lost one. null stays the answer for "this shell has no such capability".
   | 'window-control' | 'window-open' | 'window-post' | 'window-glass-toggle' | 'context-menu' | 'notify' | 'global-shortcut'
   // biometric-auth: the platform authenticator (Face ID / Touch ID / Hello /
   // fingerprint) through the WebAuthn flow the WebView ships. The contract:

@@ -852,6 +852,15 @@ ipcMain.handle('rosetack:global-shortcut', (_e, opts) => {
 // the whole disk. resolve() + boundary, never a prefix test.
 let workspaceRoot = '';
 const pickedFiles = new Set();
+// The reason a read failed, as the code the page branches on: ENOENT is a
+// missing file, EACCES/EPERM a refused one, anything else IO. Folding them
+// into null made a revoked workspace indistinguishable from an empty one.
+function errCode(err) {
+  const code = String((err && err.code) || '');
+  if (code === 'ENOENT' || code === 'ENOTDIR') return 'notfound';
+  if (code === 'EACCES' || code === 'EPERM') return 'permission';
+  return 'io';
+}
 function insideWorkspace(p) {
   const resolved = path.resolve(String(p || ''));
   if (workspaceRoot) {
@@ -897,9 +906,15 @@ ipcMain.handle('rosetack:fs', async (e, op, opts) => {
     }
     if (op === 'list') {
       const dir = insideWorkspace(o.dir);
-      if (!dir) return null;
+      if (!dir) return { error: 'outside-root' };
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch (err) {
+        return { error: errCode(err) };
+      }
       const out = [];
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      for (const entry of entries) {
         const full = path.join(dir, entry.name);
         let isDir = entry.isDirectory();
         let size = 0;
@@ -916,8 +931,12 @@ ipcMain.handle('rosetack:fs', async (e, op, opts) => {
     }
     if (op === 'read') {
       const file = insideWorkspace(o.path);
-      if (!file) return null;
-      return fs.readFileSync(file, 'utf8');
+      if (!file) return { error: 'outside-root' };
+      try {
+        return fs.readFileSync(file, 'utf8');
+      } catch (err) {
+        return { error: errCode(err) };
+      }
     }
     if (op === 'write') {
       const file = insideWorkspace(o.path);

@@ -2333,6 +2333,12 @@ async function writeDesktopNativeBridge(frontendRoot: string, apiBase: string): 
 
   // The capability bridge. A denied permission, a cancelled picker, an
   // unknown capability: null - never a throw inside a tap handler.
+  //
+  // fs-read / fs-list answer { error: 'notfound' | 'permission' | 'io' |
+  // 'outside-root' } when the OS refused them: null used to fold "the file is
+  // not there" and "I could not read it" into one answer, so a page could not
+  // tell an empty workspace from a lost one. The shim throws the FSA error the
+  // code names; every other failure stays the contract's null.
   if (typeof window.useNative !== 'function') {
     window.useNative = function (capability, options) {
       options = options && typeof options === 'object' ? options : {};
@@ -2350,6 +2356,9 @@ async function writeDesktopNativeBridge(frontendRoot: string, apiBase: string): 
         .catch(function () { return null; });
     };
   }
+  window.__rosetackNativeError = function (answer) {
+    return answer && typeof answer === 'object' && typeof answer.error === 'string' ? answer.error : null;
+  };
 })();
 `;
   await fs.promises.writeFile(file, html, 'utf8');

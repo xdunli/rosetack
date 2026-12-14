@@ -820,7 +820,7 @@ fn native_call(body: &str, shared: &Shared, proxy: &EventLoopProxy<NativeEvent>)
             let dir = options.get("dir").and_then(|v| v.as_str()).unwrap_or("");
             match inside(shared, dir) {
                 Some(path) => fs_list(&path),
-                None => Value::Null,
+                None => fs_error("outside-root"),
             }
         }
         "fs-read" => {
@@ -828,9 +828,9 @@ fn native_call(body: &str, shared: &Shared, proxy: &EventLoopProxy<NativeEvent>)
             match inside(shared, path) {
                 Some(path) => match std::fs::read_to_string(&path) {
                     Ok(text) => Value::String(text),
-                    Err(_) => Value::Null,
+                    Err(err) => fs_error(fs_error_code(&err)),
                 },
-                None => Value::Null,
+                None => fs_error("outside-root"),
             }
         }
         "fs-write" => {
@@ -998,9 +998,36 @@ fn inside(shared: &Shared, path: &str) -> Option<PathBuf> {
     None
 }
 
+/// The failure shape of every `fs-*` READ. `{ "error": code }` keeps the
+/// reason the OS gave: the page's shim turns "notfound" into a
+/// NotFoundError (the File System Access contract) and anything else into an
+/// IO error, instead of both collapsing into `null`.
+fn fs_error(code: &str) -> Value {
+    json!({ "error": code })
+}
+
+/// The io::ErrorKind as the code the page can branch on. "permission" is its
+/// own code because a denied read is the case a user can act on (re-pick the
+/// workspace); everything else is "io".
+fn fs_error_code(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "notfound",
+        std::io::ErrorKind::PermissionDenied => "permission",
+        _ => "io",
+    }
+}
+
 /// One directory listing, the shape the file shim expects.
+///
+/// A failed listing answers `{ "error": code }`, never null: null meant "the
+/// page cannot tell a missing folder from a permission or IO failure", so a
+/// revoked workspace looked exactly like an empty one (the page rendered a
+/// blank tree and then decided every path was free to create).
 fn fs_list(dir: &Path) -> Value {
-    let Ok(entries) = std::fs::read_dir(dir) else { return Value::Null };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => return fs_error(fs_error_code(&err)),
+    };
     let mut out: Vec<Value> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();

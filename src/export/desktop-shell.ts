@@ -670,6 +670,16 @@ function renderCapabilities(native: NativeCapability[], appInfo: { id: string; n
     // File System - private to this app's origin, persistent across launches …
     branches.push(`    if (capability === 'fs-list' || capability === 'fs-read' || capability === 'fs-write' || capability === 'fs-mkdir' || capability === 'fs-remove') {
       if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') return null;
+      // A DOMException from the OPFS carries the FSA name already; anything
+      // else (a TypeError for a file where a directory should be) is a
+      // mismatch the page can only treat as IO. Same codes the desktop
+      // shells answer: notfound / permission / io.
+      var missingName = function (err) {
+        var n = String((err && err.name) || '');
+        if (n === 'NotFoundError') return 'notfound';
+        if (n === 'NotAllowedError' || n === 'SecurityError') return 'permission';
+        return 'io';
+      };
       // A missing parent, a file sitting where a directory should be, or a
       // lost root resolves to null - every branch answers its contract's
       // empty shape instead of throwing out of a tap handler.
@@ -693,11 +703,11 @@ function renderCapabilities(native: NativeCapability[], appInfo: { id: string; n
       }
       if (capability === 'fs-read') {
         var rd = await resolveDir(options.path, false);
-        if (!rd || !rd.name) return null;
+        if (!rd || !rd.name) return { error: 'notfound' };
         try {
           var f = await (await rd.dir.getFileHandle(rd.name)).getFile();
           return String(await f.text());
-        } catch (missing) { return null; }
+        } catch (missing) { return { error: missingName(missing) }; }
       }
       if (capability === 'fs-mkdir') {
         var md = await resolveDir(options.path, true);
@@ -707,9 +717,9 @@ function renderCapabilities(native: NativeCapability[], appInfo: { id: string; n
       }
       if (capability === 'fs-list') {
         var ld = await resolveDir(options.path, false);
-        if (!ld) return null;
+        if (!ld) return { error: 'notfound' };
         var target;
-        try { target = ld.name ? await ld.dir.getDirectoryHandle(ld.name) : ld.dir; } catch (missing) { return null; }
+        try { target = ld.name ? await ld.dir.getDirectoryHandle(ld.name) : ld.dir; } catch (missing) { return { error: missingName(missing) }; }
         var base = ld.name ? ld.parts.join('/') : ld.parts.slice(0, -1).join('/');
         var out = [];
         for await (var entry of target.values()) {

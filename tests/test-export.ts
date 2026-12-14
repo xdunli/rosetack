@@ -1065,6 +1065,15 @@ assert(xWebPlist.includes('UIFileSharingEnabled') && xWebPlist.includes('LSSuppo
     assert(existsSync(join(el.outDir, 'build/icon.png')), 'electron: the icon file ships');
     assert(elPkg.build?.win && !elPkg.build.win.icon, 'electron: a small icon is not handed to the packager');
     assert((el.warnings ?? []).some((wy: string) => /512x512/.test(wy)), 'electron: the small-icon warning names the fix');
+    // The fs READ contract: a refused read answers the CODE, not null - the
+    // renderer's shim needs to know "missing" from "could not read".
+    const fsProjEl = join(scratch, 'fs-err-electron');
+    mkdirSync(join(fsProjEl, 'src/pages'), { recursive: true });
+    writeFileSync(join(fsProjEl, 'src/pages/index.rose'), `<script>\nlet text = useNative('fs-read');\n</script>\n<p>{text}</p>\n`);
+    const elFs = await exportProject('electron', fsProjEl, { apiBase: 'x', outRoot: join(scratch, 'fs-err-electron-out') });
+    const elMain = readFileSync(join(elFs.outDir, 'main.cjs'), 'utf8');
+    assert(elMain.includes("return { error: 'outside-root' }") && elMain.includes("return { error: errCode(err) }"), 'electron: fs-read/fs-list answer an error code instead of null');
+    assert(elMain.includes("if (code === 'ENOENT' || code === 'ENOTDIR') return 'notfound'") && elMain.includes("if (code === 'EACCES' || code === 'EPERM') return 'permission'"), 'electron: the io error code is mapped, not flattened');
     // No icon in the project: the placeholder keeps the build green, and the
     // warning says which file to draw.
     const bare = join(scratch, 'icon-bare');
@@ -11727,6 +11736,30 @@ mod rosetack_verify {
     }
   }
 
+  // A union member that STARTS WITH A DIGIT ('1.5' | '2.0'): the variant may
+  // not be `1_5` - `error: expected identifier, found 1_5` failed the whole
+  // kernel crate. Declaration and every comparison must agree on `N1_5`.
+  {
+    const numProj = join(scratch, 'numeric-union-proj');
+    mkdirSync(join(numProj, 'src', 'lib'), { recursive: true });
+    mkdirSync(join(numProj, 'src', 'pages'), { recursive: true });
+    writeFileSync(join(numProj, 'package.json'), JSON.stringify({ name: 'numunion', type: 'module' }));
+    writeFileSync(join(numProj, 'src', 'lib', 'blockstyle.ts'), `export type BlockLineHeightKey = 'tight' | 'normal' | 'loose' | '1.5' | '2.0';
+export function lineHeight(key: BlockLineHeightKey): number {
+  if (key === '1.5') return 1.5;
+  if (key === '2.0') return 2;
+  if (key === 'tight') return 1.2;
+  return 1.4;
+}
+`);
+    writeFileSync(join(numProj, 'src', 'pages', 'index.rose'), '<p>hello</p>\n');
+    const numEx = await exportProject('rust', numProj, { apiBase: 'x', outRoot: join(scratch, 'num-union') });
+    const numLib = readFileSync(join(numEx.outDir, 'src', 'lib', 'blockstyle.rs'), 'utf8');
+    assert(!/^\s+1_5,/m.test(numLib), 'no enum variant starts with a digit');
+    assert(numLib.includes('pub enum BlockLineHeightKey') && numLib.includes('N1_5') && numLib.includes('N2_0'), 'a digit-leading literal gets the N prefix');
+    assert(numLib.includes('serde(rename = "1.5")') && numLib.includes('serde(rename = "2.0")'), 'the wire value stays the original literal');
+  }
+
   // the Rust DESKTOP shell - the desktop family's Rust answer, the same bet Tauri makes (a
   // native webview over the embedded site) without Tauri's IPC/bundler layers: wry draws …
   {
@@ -11757,6 +11790,10 @@ export function total(items: LineItem[]): number {
     const rdMain = readFileSync(join(rdEx.outDir, 'src/main.rs'), 'utf8');
     assert(rdMain.includes('WebViewBuilder') && rdMain.includes('TcpListener'), 'the window hosts a webview over an embedded HTTP server');
     assert(rdMain.includes('EventLoop') && rdMain.includes('.run('), 'the event loop drives the window');
+    // fs reads answer a CODE: a page must be able to tell "the file is gone"
+    // from "I could not read it" (the report's fs-shim could not).
+    assert(rdMain.includes('fn fs_error(') && rdMain.includes('"outside-root"'), 'a refused fs read answers { error: outside-root }, not null');
+    assert(rdMain.includes('std::io::ErrorKind::NotFound => "notfound"') && rdMain.includes('std::io::ErrorKind::PermissionDenied => "permission"'), 'the io error kind becomes an error code');
     const rdKernel = readFileSync(join(rdEx.outDir, 'kernel', 'src', 'lib.rs'), 'utf8');
     assert(rdKernel.includes('pub mod pricing;'), 'the transpiled business module rides the desktop kernel');
     const rdCargo = readFileSync(join(rdEx.outDir, 'Cargo.toml'), 'utf8');
@@ -17781,18 +17818,20 @@ fn console_face_runs() {
     const written = (tree as { kind: 'dir'; children: Map<string, FsNode> }).children.get('docs');
     assert(!!written && written.kind === 'dir', 'the written file landed under its real directory');
     assert(await run('fs-read', { path: 'docs/notes/a.dovs' }, tree) === '{"v":1}', 'fs-read returns the written text');
-    assert(await run('fs-read', { path: 'docs/notes/gone' }, tree) === null, 'fs-read on a missing file is null');
+    // A refused read carries the REASON: null folded "missing" and "could not
+    // read it" together, so an adapter could not pick the FSA error to throw.
+    assert(JSON.stringify(await run('fs-read', { path: 'docs/notes/gone' }, tree)) === JSON.stringify({ error: 'notfound' }), 'fs-read on a missing file answers { error: notfound }');
     assert(await run('fs-mkdir', { path: 'exports/batch' }, tree) === true, 'fs-mkdir builds nested directories');
     const list = await run('fs-list', { path: 'docs' }, tree) as Array<{ name: string; path: string; isDir: boolean }>;
     assert(Array.isArray(list) && list.length === 1 && list[0]['name'] === 'notes' && list[0]['isDir'] === true && list[0]['path'] === 'docs/notes', `fs-list shapes the contract ({ name, path, isDir }) (${JSON.stringify(list)})`);
     const fileList = await run('fs-list', { path: 'docs/notes' }, tree) as Array<{ name: string; isDir: boolean; size: number; mtime: number }>;
     assert(fileList.length === 1 && fileList[0]['name'] === 'a.dovs' && fileList[0]['isDir'] === false && fileList[0]['size'] === 7 && fileList[0]['mtime'] === 42, `fs-list reports the file's size and mtime (${JSON.stringify(fileList)})`);
-    assert(await run('fs-list', { path: 'docs/void' }, tree) === null, 'fs-list on a missing directory is null');
+    assert(JSON.stringify(await run('fs-list', { path: 'docs/void' }, tree)) === JSON.stringify({ error: 'notfound' }), 'fs-list on a missing directory answers { error: notfound }');
     assert(await run('fs-remove', { path: 'docs/notes/a.dovs' }, tree) === true, 'fs-remove deletes the entry');
-    assert(await run('fs-read', { path: 'docs/notes/a.dovs' }, tree) === null, 'the removed file reads as null');
+    assert(JSON.stringify(await run('fs-read', { path: 'docs/notes/a.dovs' }, tree)) === JSON.stringify({ error: 'notfound' }), 'the removed file reads as { error: notfound }');
     assert(await run('fs-remove', { path: '' }, tree) === false, 'the root is never removable');
     assert(await run('fs-remove', { path: 'no/such/thing' }, tree) === false, 'removing a missing entry answers false');
-    assert(await run('fs-read', { path: '../escape' }, tree) === null, 'path traversal is filtered out, never answered');
+    assert(JSON.stringify(await run('fs-read', { path: '../escape' }, tree)) === JSON.stringify({ error: 'notfound' }), 'path traversal is filtered out, never answered');
     assert(await run('fs-read', { path: 'x' }, tree, true) === null, 'an engine without the OPFS answers null');
   }
 
