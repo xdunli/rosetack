@@ -547,6 +547,19 @@ Lifecycle helpers:
 
 `onMount` runs after adoption, navigation, prefetch-cache paint, and action adoption. `onCleanup` runs when a route is disposed or a scope is replaced, preventing timer and subscription leaks.
 
+Props are `export let` declarations; the template reads them as plain identifiers:
+
+```rose
+<script>
+  export let value: number;
+  export let label = 'views';
+</script>
+
+<div class="card"><b>{value}</b><span>{label}</span></div>
+```
+
+`rosetack check` names only what it can prove. A name that the script declares, a block binds (`{#each … as item}`), a snippet or `{@const}` introduces, or the framework provides is known. So is an attribute a call site passes to a component, and a `<slot prop={…}>` an ancestor layout injects. A spelling one edit away from a known name, or an unbound `on:click={handler}`, is an error (`E-TMPL`, exit 1); an identifier it cannot place is a warning (`W-TMPL`, exit 0) that names the fix instead of failing the build. A component called with a spread (`<Card {...bag}/>`) has no enumerable scope at all, so its template is not name-checked.
+
 ## Middleware and request context
 
 <p align="center"><img src="assets/middleware-redirect.png" alt="Middleware redirect headers" width="760"><br><sub>A protected route returns 302 and Location from the production server</sub></p>

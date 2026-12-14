@@ -240,14 +240,74 @@ function slotProps(file: string, root: string): Set<string> {
     }
   } catch { /* vanished */ }
   // A layout wraps the page: its <slot ...> props are the page template's scope.
+  // A layout ITSELF receives from the layout above it - its own slot attributes
+  // are what it hands DOWN, so the walk starts at its parent's directory.
   const pagesDir = path.join(root, 'src', 'pages');
   let dir = path.dirname(file);
+  if (path.basename(file) === '_layout.rose') dir = path.dirname(dir);
   while (dir === pagesDir || dir.startsWith(pagesDir + path.sep)) {
     try { collect(fs.readFileSync(path.join(dir, '_layout.rose'), 'utf-8')); } catch { /* no layout at this level */ }
     if (dir === pagesDir) break;
     dir = path.dirname(dir);
   }
   return out;
+}
+
+/** The PascalCase component name a file answers to: `StatCard.rose` ->
+ *  `StatCard`, `stat-card.rose` -> `StatCard` (a kebab tag in the markup). */
+function componentName(file: string): string {
+  return path
+    .basename(file, '.rose')
+    .split(/[-_\s]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join('');
+}
+
+/**
+ * The props each component is HANDED by its call sites - the names its
+ * template reads as bare identifiers.
+ *
+ * `src/components/StatCard.rose` rendering `{value}` / `{label}` is correct
+ * markup: the caller writes `<StatCard value={…} label={…}/>` and the compiler
+ * puts those attributes in the component's scope. Without this scan the
+ * template pass only knew `export let`, so every props-by-call-site component
+ * was reported `E-TMPL … nothing declares it` - and a project that never
+ * declared them (0.2.6 accepted that) turned its whole check red.
+ *
+ * A tag with a spread (`<StatCard {...props}/>`) names no attributes, so that
+ * component's scope is OPEN and its template is not name-checked at all: the
+ * pass only reports what it can prove.
+ */
+interface CallSiteScope {
+  props: Set<string>;
+  open: boolean;
+}
+
+function callSiteScopes(sources: Array<{ file: string; source: string }>): Map<string, CallSiteScope> {
+  const scopes = new Map<string, CallSiteScope>();
+  for (const { source } of sources) {
+    // Comments are not markup; a commented-out example must not declare props.
+    const clean = source.replace(/<!--[\s\S]*?-->/g, '');
+    for (const tag of clean.matchAll(/<([A-Z][\w$]*|[a-z][\w$]*-[\w$-]*)((?:"[^"]*"|'[^']*'|[^>"'])*)>/g)) {
+      const name = componentName(tag[1] + '.rose');
+      const attrs = tag[2];
+      // A lower-case tag with no dash is an HTML element (div, span), not a
+      // component; only a PascalCase or a kebab tag can be one.
+      if (tag[1] === tag[1].toLowerCase() && !tag[1].includes('-')) continue;
+      const scope = scopes.get(name) ?? { props: new Set<string>(), open: false };
+      if (/\{\s*\.\.\./.test(attrs)) scope.open = true;
+      // Every attribute name, `name=value` or bare (`<Card active/>` - the
+      // compiler reads a bare attribute as `active={true}`). Stripping the
+      // values first keeps a value's own words out of the set while staying a
+      // cheap over-approximation: a wrong extra prop name is never a false
+      // report, a missing one is.
+      const stripped = attrs.replace(/=\s*("[^"]*"|'[^']*'|\{[^}]*\}|[^\s>]+)/g, '');
+      for (const attr of stripped.matchAll(/[A-Za-z_$][\w$-]*/g)) scope.props.add(attr[0]);
+      scopes.set(name, scope);
+    }
+  }
+  return scopes;
 }
 
 /** Snippet names, each/await/{@const} bindings across the whole template.
@@ -426,19 +486,53 @@ interface TemplateCheckContext {
   builtins: Set<string>;
   tsMod: typeof ts | null;
   starts: number[];
+  /** A spread call site names no attributes: the component's scope cannot be
+   *  enumerated, so the pass reports nothing rather than guessing. */
+  openScope?: boolean;
+}
+
+/** Levenshtein distance <= 1, or one adjacent transposition - a misspelling,
+ *  not an unknown. `titel` for `title` is the typo every user makes and plain
+ *  edit distance 1 would miss it. */
+function oneEditApart(a: string, b: string): boolean {
+  if (a === b) return true;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  if (long.length - short.length > 1) return false;
+  let i = 0;
+  while (i < short.length && short[i] === long[i]) i++;
+  if (long.length === short.length) {
+    if (short.slice(i + 1) === long.slice(i + 1)) return true;
+    // One swap: `titel` / `title`.
+    return short.slice(i + 2) === long.slice(i + 2) && short[i] === long[i + 1] && short[i + 1] === long[i];
+  }
+  return short.slice(i) === long.slice(i + 1);
 }
 
 function checkTemplate(masked: string, ctx: TemplateCheckContext, issues: RoseError[]): void {
   const { file, tsMod, starts, declared, bindings, builtins } = ctx;
+  if (ctx.openScope) return;
   const known = (name: string): boolean => declared.has(name) || bindings.has(name) || builtins.has(name) || COMPILER_KEYWORDS.has(name);
+  const knownNames = (): string[] => [...declared, ...bindings, ...builtins];
+  // The character just before a span says what position it is in: an event
+  // handler (`on:click={bump}`) must exist, and a near-miss of a declared name
+  // is a typo. Everything else - a name the CALL SITE supplies, a layout
+  // injection, a future framework binding - is unproven, so it warns instead of
+  // failing a build. `checkErrors` counts E- only.
+  const beforeSpan = (offset: number): string => masked.slice(Math.max(0, offset - 24), offset);
   const report = (name: string, offset: number): void => {
     if (known(name)) return;
     const at = lineColumn(starts, offset);
-    issues.push(new RoseError('E-TMPL', `template uses '${name}', but nothing declares it`, {
+    const near = beforeSpan(offset);
+    const handler = /\bon:[a-z-]+\s*=\s*\{?\s*$/.test(near);
+    const typo = knownNames().some((k) => k.length > 2 && oneEditApart(k, name));
+    const fatal = handler || typo;
+    issues.push(new RoseError(fatal ? 'E-TMPL' : 'W-TMPL', `template uses '${name}', but nothing declares it`, {
       file,
       line: at.line,
       column: at.column,
-      hint: `declare it in the <script> block (let ${name} = $state(...)), import it, or fix the spelling - template identifiers are checked against the script`,
+      hint: fatal
+        ? `declare it in the <script> block (let ${name} = $state(...)), import it, or fix the spelling - template identifiers are checked against the script`
+        : `declare it in the <script> block, or pass it as a prop from the call site - a name the checker cannot see only warns`,
     }));
   };
   const checkExpr = (expr: string, exprOffset: number): void => {
@@ -653,11 +747,16 @@ export async function runCheck(rootArg: string, opts: CheckOptions = {}): Promis
   const builtins = frameworkGlobals(tsMod, root);
 
   // ---- templates ---------------------------------------------------------
-  for (const file of files) {
-    const source = await fs.promises.readFile(file, 'utf-8');
+  const sources = await Promise.all(files.map(async (file) => ({ file, source: await fs.promises.readFile(file, 'utf-8') })));
+  const scopes = callSiteScopes(sources);
+  for (const { file, source } of sources) {
     const script = virtualScript(source);
     const declared = tsMod ? scriptNames(tsMod, script.text) : regexScriptNames(script.text);
     const bindings = templateBindings(maskedTemplate(source));
+    // A component's props arrive from its call sites; a layout's from the
+    // ancestor layout's <slot>, and a page's from the layout that wraps it.
+    const scope = scopes.get(componentName(file));
+    if (scope) for (const prop of scope.props) bindings.add(prop);
     for (const prop of slotProps(file, root)) bindings.add(prop);
     result.templates++;
     checkTemplate(maskedTemplate(source), {
@@ -667,6 +766,7 @@ export async function runCheck(rootArg: string, opts: CheckOptions = {}): Promis
       builtins,
       tsMod,
       starts: lineStarts(source),
+      openScope: scope?.open === true,
     }, result.issues);
   }
 

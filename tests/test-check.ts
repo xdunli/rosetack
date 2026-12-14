@@ -255,6 +255,73 @@ try {
   const noConfigBuilt = run(['build'], noConfigBuild);
   assert.equal(noConfigBuilt.code, 0, 'a project without a tsconfig builds without the check');
 
+  // ---- 7. Implicit scope: call-site props, layout injection, and the warn tier ----
+  // The BUG report of 2026-12-14: a component reading a prop its CALLER passes
+  // (`export let` never written) and a layout reading an injected `route()` were
+  // both `E-TMPL … nothing declares it`, which failed check on correct markup.
+  const implicit = project('implicit', {
+    'package.json': '{ "name": "implicit", "type": "module" }\n',
+    'src/components/StatCard.rose': '<div class="card"><b>{value}</b><span>{label}</span></div>\n',
+    'src/pages/_layout.rose': '<main>{route()}<slot /></main>\n',
+    'src/pages/index.rose': `<script>
+  import StatCard from '../components/StatCard.rose';
+  let views = $state(3);
+</script>
+<StatCard value={views()} label="views" />
+<p>{views()}</p>
+`,
+  });
+  const implicitCheck = run(['check', '--no-check'], implicit);
+  assert.equal(implicitCheck.code, 0, `call-site props and layout injections are not errors (stderr: ${implicitCheck.err.slice(0, 700)})`);
+  assert.doesNotMatch(implicitCheck.err, /E-TMPL/, 'no correct markup is reported as an error');
+  assert.doesNotMatch(implicitCheck.err, /'value'|'label'/, 'the call-site props are not reported at all');
+
+  // A spread call site names no attributes: the component's scope is open, and
+  // the pass reports nothing rather than guessing.
+  const spread = project('spread-props', {
+    'package.json': '{ "name": "spread", "type": "module" }\n',
+    'src/components/Card.rose': '<div>{whatever}</div>\n',
+    'src/pages/index.rose': `<script>
+  import Card from '../components/Card.rose';
+  const bag = $state({ whatever: 1 });
+</script>
+<Card {...bag()} />
+`,
+  });
+  assert.equal(run(['check', '--no-check'], spread).code, 0, 'a spread call site leaves the component scope open');
+
+  // An unknown name that is neither a typo nor a handler WARNS (exit 0); the
+  // two cases above stay errors, so check still blocks on real mistakes.
+  const unknownOnly = project('unknown-name', {
+    'package.json': '{ "name": "unknown", "type": "module" }\n',
+    'src/pages/index.rose': '<p>{mystery}</p>\n',
+  });
+  const unknownCheck = run(['check', '--no-check'], unknownOnly);
+  assert.equal(unknownCheck.code, 0, `an unprovable name only warns (stderr: ${unknownCheck.err.slice(0, 400)})`);
+  assert.match(unknownCheck.err, /W-TMPL/, 'the code is W-TMPL');
+  assert.match(unknownCheck.out, /no errors, 1 warning/, 'the summary counts the warning instead of claiming a clean sheet');
+  const unknownJson = JSON.parse(run(['check', '--no-check', '--json'], unknownOnly).out.trim());
+  assert.equal(unknownJson.ok, true, 'a warning-only run still passes');
+  assert.equal(unknownJson.warnings, 1, 'the envelope carries the warning count');
+
+  // ---- 8. A 30k-line page: the template scan must stay linear ----
+  // 0.2.7-0.2.9 read the `/` in `{/if}` as a regex start, swallowed the tag's
+  // own `}`, never balanced and rescanned to EOF per tag: one `{/if}` per line
+  // meant a check that ran for hours. 4000 blocks finish in single-digit
+  // seconds now; the bound below is loose enough for a slow CI box and still
+  // fails loudly if the quadratic ever comes back.
+  const blocks: string[] = ['<script>\n  let open = $state(true);\n</script>'];
+  for (let i = 0; i < 4000; i++) blocks.push(`{#if open()}<div class="row">row ${i}</div>{:else}<span>none</span>{/if}`);
+  const big = project('big-page', {
+    'package.json': '{ "name": "big", "type": "module" }\n',
+    'src/pages/index.rose': blocks.join('\n') + '\n',
+  });
+  const started = Date.now();
+  const bigCheck = run(['check', '--no-check'], big);
+  const elapsed = Date.now() - started;
+  assert.equal(bigCheck.code, 0, `a 4000-block page checks clean (stderr: ${bigCheck.err.slice(0, 400)})`);
+  assert.ok(elapsed < 90000, `the template scan is linear, not quadratic (${elapsed}ms for 4000 blocks)`);
+
   console.log(`test-check: ${tmp}`);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

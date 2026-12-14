@@ -3601,6 +3601,9 @@ async function checkCmd(): Promise<void> {
       templates: result.templates,
       tsconfig: result.tsconfig ?? null,
       typescript: !result.tsSkipped,
+      // Warnings never fail the run (`ok` follows the errors); the count lets a
+      // caller surface them without parsing stderr.
+      warnings: result.issues.filter((err) => err.code.startsWith('W-')).length,
       errors: errors.map((err) => err.info()),
     })}\n`);
     if (errors.length > 0) process.exitCode = 1;
@@ -3628,7 +3631,11 @@ async function checkCmd(): Promise<void> {
   const configNote = result.tsconfig
     ? ` against ${path.relative(SRC_DIR, result.tsconfig) || result.tsconfig}`
     : ' against the built-in strict config';
-  console.log(`rosetack: ${result.scripts} script${result.scripts === 1 ? '' : 's'} type-checked${configNote}, ${result.templates} template${result.templates === 1 ? '' : 's'} checked, no errors`);
+  // A warning is printed above but does not fail the run - the summary says so
+  // instead of claiming a clean sheet over an unproven name.
+  const warningCount = result.issues.filter((i) => i.code.startsWith('W-')).length;
+  const warnNote = warningCount > 0 ? `, ${warningCount} warning${warningCount === 1 ? '' : 's'}` : '';
+  console.log(`rosetack: ${result.scripts} script${result.scripts === 1 ? '' : 's'} type-checked${configNote}, ${result.templates} template${result.templates === 1 ? '' : 's'} checked, no errors${warnNote}`);
 }
 
 /**
