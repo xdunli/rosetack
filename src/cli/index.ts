@@ -3449,7 +3449,7 @@ function copyTemplate(dir: string, name: string, display: string): void {
     if (pkg.dependencies?.rosetack) pkg.dependencies.rosetack = `^${version()}`;
     // `check` plus the node types are what makes a template type-check: the api routes
     // import node:sqlite and read process.env …
-    pkg.scripts = { ...pkg.scripts, check: 'rosetack check' };
+    pkg.scripts = { ...pkg.scripts, check: 'rosetack check', 'check:strict': 'rosetack check --strict' };
     pkg.devDependencies = { ...pkg.devDependencies, '@types/node': '^22.0.0', typescript: '^5.6.0' };
     fs.writeFileSync(pkgFile, JSON.stringify(pkg, null, 2) + '\n');
   }
@@ -3507,6 +3507,10 @@ async function scaffold(): Promise<void> {
       preview: 'rosetack preview',
       serve: 'rosetack serve',
       check: 'rosetack check',
+      // The opt-in counterpart: a project that has driven its unproven names
+      // to zero can fail the build on them, without every scaffold failing
+      // out of the box on a name the check merely cannot prove.
+      'check:strict': 'rosetack check --strict',
     },
     dependencies: { rosetack: `^${version()}` },
     devDependencies: { typescript: '^5.6.0' },

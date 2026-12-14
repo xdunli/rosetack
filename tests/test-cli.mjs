@@ -488,6 +488,7 @@ assert(tsconfig.compilerOptions?.strict === true, 'the scaffold tsconfig is stri
 assert((tsconfig.include ?? []).includes('rosetack-env.d.ts'), 'the tsconfig includes the env reference (so tsc sees the globals)');
 const scaffoldPkg = JSON.parse(fs.readFileSync(path.join(scaffoldDir, 'package.json'), 'utf8'));
 assert(scaffoldPkg.scripts.check === 'rosetack check', 'the scaffold has a check script');
+assert(scaffoldPkg.scripts['check:strict'] === 'rosetack check --strict', 'the scaffold ships the strict check as an opt-in script');
 assert(scaffoldPkg.devDependencies?.typescript, 'the scaffold depends on typescript (check needs the project\'s own copy)');
 
 // An installed package keeps its templates under node_modules/, so the copy filter must
