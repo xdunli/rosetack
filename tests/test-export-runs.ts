@@ -29,13 +29,14 @@ function assert(cond: boolean, what: string, detail = ''): void {
 }
 
 function pythonOk(): boolean {
-  // The exported Tk app imports tkinter at module load. A machine can have
-  // python on PATH yet lack tkinter (minimal CI images, some Windows builds);
-  // reporting FAIL for that blames the export for a missing stdlib module.
-  // Gate on both so the Python half skips cleanly in either case, the same
-  // way test-go skips without go and test-export skips without its toolchains.
+  // The exported Tk app imports tkinter and then creates a real root. A machine
+  // can have python on PATH and an importable tkinter yet no usable Tcl/Tk
+  // runtime (`_tkinter.TclError: Can't find a usable init.tcl`) - importing
+  // alone passes and the first `Tk()` fails, which used to show up as a
+  // NameError-shaped FAIL blamed on the export. Gate on the same call the
+  // exported app makes so the Python half skips cleanly when Tk cannot start.
   try {
-    execFileSync('python', ['-c', 'import tkinter, tkinter.ttk'], { stdio: 'pipe', timeout: 15000 });
+    execFileSync('python', ['-c', 'import tkinter; r = tkinter.Tk(); r.withdraw(); r.destroy()'], { stdio: 'pipe', timeout: 20000 });
     return true;
   } catch { return false; }
 }
@@ -100,7 +101,7 @@ for (const b of bad) console.log(b);
 }
 
 if (!pythonOk()) {
-  console.log('skip - no `python` with `tkinter` on PATH, so the exported Tk app cannot be started here');
+  console.log('skip - no `python` with a usable Tk (`tkinter.Tk()` cannot open), so the exported Tk app cannot be started here');
   console.log(`\n${checks} export-run checks passed; the Python half was skipped.`);
   cleanupTmp(scratch, 'rosetack-runs');
   process.exit(0);
