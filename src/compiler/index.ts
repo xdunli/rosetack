@@ -2578,6 +2578,30 @@ function rewriteStateSnapshot(source: string): string {
   return out + source.slice(pos);
 }
 
+/**
+ * Runes rosetack does not implement used to fall through to a cryptic
+ * esbuild "is not defined" or, worse, a member access on a runtime function.
+ * Name the rosetack way to do the same thing instead.
+ */
+function assertKnownRunes(script: string, filePath: string): void {
+  const RUNES: Array<[string, string]> = [
+    ['$props(', 'rosetack components declare props with `export let name = default` - the parent passes them as attributes'],
+    ['$bindable(', 'a child cannot write its prop: declare `export let value` and call the parent callback `onValueChange(v)` - the parent writes bind:value'],
+    ['$host(', 'use `bind:this` on the component tag to capture the element'],
+    ['$inspect(', 'use `$effect(() => console.log(...))` - it re-runs when the values it reads change'],
+    ['$effect.pre(', 'use `$effect(...)` - rosetack runs effects after the DOM update'],
+    ['$effect.root(', 'create one `$effect(...)` per concern instead - it returns its own cleanup'],
+  ];
+  const masked = maskCommentsAndStrings(script);
+  for (const [needle, hint] of RUNES) {
+    const at = masked.indexOf(needle);
+    if (at < 0) continue;
+    throw new RoseError('E-TEMPLATE', `${filePath}: ${needle.slice(0, -1)} is not a rosetack rune`, {
+      file: filePath, line: lineOf(script, at), hint,
+    });
+  }
+}
+
 function assertUniqueAttributes(template: string, filePath: string): void {
   // Code and comments are not markup: a tag-shaped string inside <script>,
   // <style> or <!-- --> must not be parsed as one. Ranges keep the offsets
@@ -2750,6 +2774,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
 
   // Split the code <script> blocks out FIRST: every scanner below is a text matcher, and a script that merely MENTIONS "<head>" or "<style>" - a comment.
   const { script: pageScript, rest: sourceNoScript } = splitScriptBlocks(source);
+  assertKnownRunes(pageScript, filePath);
   const sourceNoHead = sourceNoScript.replace(HEAD_RE, '');
   // Every <style> block in the file, in document order (a component's own rules plus the
   // app's design system).

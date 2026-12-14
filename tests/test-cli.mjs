@@ -3727,6 +3727,7 @@ ${bufHead.replace('buffered nonce', 'plain head')}
   await fail('an unclosed {#each}', `<p>{#each rows as r}<span>{r}</span></p>\n`, 'unclosed {#each}');
   await fail('a tag that repeats an attribute', `<div id="a" id="b">x</div>\n`, 'repeats the attribute id');
   await fail('a value attribute next to bind:value', `<script>\n  let name = $state('');\n</script>\n<input value="x" bind:value={name} />\n`, 'has both value and bind:value');
+  await fail('a Svelte 5 $bindable prop', `<script>\n  export let value = $bindable(0);\n</script>\n<p>{value}</p>\n`, 'is not a rosetack rune');
   {
     fs.writeFileSync(path.join(udDir, 'src', 'pages', 'index.rose'), `<script>\n  let ok = $state(true);\n</script>\n\n<!-- a note: {#if never} this is prose {/if} -->\n{#if ok}<p>shown</p>{/if}\n`);
     const noteBuilt = await run(['build'], udDir);
