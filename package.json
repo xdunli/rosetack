@@ -1,6 +1,6 @@
 {
   "name": "rosetack",
-  "version": "0.2.10",
+  "version": "0.2.11",
   "description": "Zero-hydration full-stack web framework with compile-time reactivity and zero-JS content routes.",
   "type": "module",
   "types": "src/types/rosetack.d.ts",
@@ -39,6 +39,7 @@
     "test:roseui:variable": "tsx tests/test-roseui-variable-rows.ts",
     "test:fmt": "tsx tests/test-fmt.ts",
     "test:check": "tsx tests/test-check.ts",
+    "test:a11y": "tsx tests/test-a11y.ts",
     "test:doc": "tsx tests/test-doc.ts",
     "test:coalesce": "tsx tests/test-coalesce.ts",
     "test:early-hints": "tsx tests/test-early-hints.ts",
@@ -126,6 +127,7 @@
     "src/cli/content.ts",
     "src/cli/content-schema.ts",
     "src/cli/devtools.ts",
+    "src/cli/a11y.ts",
     "src/cli/cache-index.ts",
     "src/cli/coalesce.ts",
     "src/cli/jobs.ts",

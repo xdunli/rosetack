@@ -8,4 +8,4 @@
   export let placeholder = 'type here';
 </script>
 
-<input value={value} placeholder={placeholder} />
+<input value={value} placeholder={placeholder} aria-label={placeholder} />

@@ -1,0 +1,105 @@
+/**
+ * tests/test-a11y.ts - `rosetack a11y` end to end: the five literal-only rules,
+ * the clean project that must stay silent, --json, and --strict's exit code.
+ */
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const TSX = path.join(REPO, 'node_modules', 'tsx', 'dist', 'cli.mjs');
+const CLI = path.join(REPO, 'src', 'cli', 'index.ts');
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rosetack-a11y-'));
+
+interface CliResult { code: number | null; out: string; err: string }
+function run(args: string[]): CliResult {
+  const r = spawnSync(process.execPath, [TSX, CLI, ...args], { cwd: REPO, encoding: 'utf8', shell: false });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+function project(name: string, page: string): string {
+  const dir = path.join(tmp, name);
+  fs.mkdirSync(path.join(dir, 'src', 'pages'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'src', 'pages', 'index.rose'), page);
+  return dir;
+}
+let checks = 0;
+function check(what: string, fn: () => void): void {
+  fn();
+  checks++;
+  console.log(`ok - ${what}`);
+}
+
+try {
+  const bad = project('bad', `<html>
+<head><title>x</title></head>
+<body>
+  <img src="/a.png">
+  <iframe src="/b"></iframe>
+  <div id="dup"></div><div id="dup"></div>
+  <button tabindex="2">go</button>
+  <input type="text">
+  <input id="ok-id" type="email">
+  <label for="ok-id">email</label>
+  <label><input type="checkbox"> wrapped implicitly</label>
+  <img alt="" src="/decor.png">
+  <img alt={caption} src="/c.png">
+  <input type="submit" value="send">
+</body>
+</html>`);
+
+  const result = run(['a11y', bad, '--json']);
+  check('a11y exit code is 0 without --strict', () => assert.equal(result.code, 0));
+  check('the JSON is one array of findings', () => {
+    const parsed = JSON.parse(result.out) as Array<{ code: string; file: string; line: number }>;
+    assert.ok(Array.isArray(parsed));
+    const codes = parsed.map((f) => f.code);
+    for (const code of ['W-A11Y-HTML-LANG', 'W-A11Y-IMG-ALT', 'W-A11Y-IFRAME-TITLE', 'W-A11Y-DUP-ID', 'W-A11Y-TABINDEX', 'W-A11Y-INPUT-LABEL']) {
+      assert.ok(codes.includes(code), `expected ${code}, got ${codes.join(', ')}`);
+    }
+  });
+  check('the decorative and expression alts are not reported, the labelled input is not reported', () => {
+    const parsed = JSON.parse(result.out) as Array<{ code: string; message: string; line: number }>;
+    const imgAlt = parsed.filter((f) => f.code === 'W-A11Y-IMG-ALT');
+    assert.equal(imgAlt.length, 1, 'only the alt-less img is reported');
+    assert.equal(imgAlt[0]!.line, 4);
+    assert.equal(parsed.filter((f) => f.code === 'W-A11Y-INPUT-LABEL').length, 1, 'only the unlabelled input is reported');
+  });
+  check('--strict makes the same findings a failing exit code', () => {
+    const strict = run(['a11y', bad, '--strict']);
+    assert.equal(strict.code, 1);
+    assert.match(strict.out, /W-A11Y-IMG-ALT/);
+  });
+  check('a duplicate id points at the second element, not the first', () => {
+    const parsed = JSON.parse(result.out) as Array<{ code: string; line: number }>;
+    const dup = parsed.filter((f) => f.code === 'W-A11Y-DUP-ID');
+    assert.equal(dup.length, 1);
+    assert.equal(dup[0]!.line, 6);
+  });
+
+  const good = project('good', `<html lang="en">
+<body>
+  <img alt="A cat" src="/cat.png">
+  <iframe title="Player" src="/player"></iframe>
+  <div id="a"></div><div id="b"></div>
+  <input id="name" type="text"><label for="name">Name</label>
+  <input aria-label="Search" type="search">
+  <span tabindex="0">focusable</span><span tabindex="-1">programmatic</span>
+</body>
+</html>`);
+  const clean = run(['a11y', good, '--json']);
+  check('a clean project reports zero findings and exits 0', () => {
+    assert.equal(clean.code, 0);
+    assert.deepEqual(JSON.parse(clean.out), []);
+  });
+  check('the plain output names the file, line and column', () => {
+    const text = run(['a11y', bad]);
+    assert.match(text.out, /src\/pages\/index\.rose:4:3/);
+  });
+
+  console.log(`\n${checks} a11y checks passed`);
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}

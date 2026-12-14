@@ -86,7 +86,7 @@
   <p class="sty-obj" style={{ color: 'red', margin: 0 }}>y</p>
   <button class="fn-up" on:click={fnBump}>fn +5</button>
   <p class="fn-out">{m}</p>
-  <input class="num-in" type="number" bind:value={numv} />
+  <input class="num-in" type="number" bind:value={numv} aria-label="Number" />
   <p class="num-out">{numv() ?? 'empty'}</p>
   <p class="eff-mirror">{mirror}</p>
   <p class="anim-demo" animate:flip={duration: 400}>anim</p>

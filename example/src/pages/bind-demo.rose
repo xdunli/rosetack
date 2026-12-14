@@ -19,7 +19,7 @@
 
 <div class="bind-demo">
   <h1>Two-way binding demo</h1>
-  <input bind:value={name} placeholder="Type your name">
+  <input bind:value={name} placeholder="Type your name" aria-label="Your name">
   <TextField bind:value={name} placeholder="through the component" />
   <p>Hello {name() || 'stranger'}!</p>
   <label>
@@ -45,7 +45,7 @@
     <option value="pro">Pro plan</option>
   </select>
   <button on:click={clear}>Clear</button>
-  <input class="key-probe" on:keydown={noteKey} placeholder="press a key">
+  <input class="key-probe" on:keydown={noteKey} placeholder="press a key" aria-label="Press a key">
   <p>Last key: {lastKey() || 'none'}</p>
   <div class="win-probe" on:keyup|window={noteWinKey}></div>
   <div class="dual-probe" on:keyup={noteKey} on:keyup|window={noteWinKey}></div>

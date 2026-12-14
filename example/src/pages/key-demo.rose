@@ -17,7 +17,7 @@
 
 {#key tab()}
   <p>Showing the {tab()} tab</p>
-  <input class="scratch" value="">
+  <input class="scratch" value="" aria-label="Scratch input">
 {/key}
 
 <p><a href="/">Back to the gate</a></p>

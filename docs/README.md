@@ -7,6 +7,7 @@ One page per feature. Start with the [README](../README.md) for the overview.
 | doc | what |
 |---|---|
 | [check.md](check.md) | `rosetack check` - type and template diagnostics |
+| [a11y.md](a11y.md) | `rosetack a11y` - static accessibility audit |
 | [doc-command.md](doc-command.md) | `rosetack doc` - generate an API reference |
 | [fmt.md](fmt.md) | `rosetack fmt` - the conservative formatter |
 | [budgets.md](budgets.md) | bundle size budgets that fail a build |

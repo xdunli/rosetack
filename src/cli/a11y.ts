@@ -1,0 +1,286 @@
+// `rosetack a11y`: a static accessibility audit over the project's .rose
+// templates.
+//
+// It reads the markup, never the scripts: an `<img>` without `alt`, an `<iframe>`
+// without `title`, a literal `tabindex` above 0, a duplicate literal `id` and an
+// `<input>` with no accessible name are all visible in the template alone. The
+// rules are deliberately literal-only (an attribute whose value is a `{...}`
+// expression counts as present, a dynamic `id` is never compared), so the audit
+// never guesses and never reports a false positive on valid code.
+//
+// Findings are warnings by default; `--strict` turns them into a failing exit
+// code for CI. `--json` prints one machine-readable array.
+
+import * as fs from 'fs';
+import * as path from 'path';
+
+export interface A11yFinding {
+  code: string;
+  message: string;
+  file: string;
+  line: number;
+  column: number;
+  hint?: string;
+}
+
+interface Attr {
+  name: string;
+  /** Literal value without quotes; null for a valueless attribute or an expression. */
+  value: string | null;
+  start: number;
+  end: number;
+}
+
+interface Tag {
+  name: string;
+  attrs: Attr[];
+  start: number;
+  end: number;
+  closing: boolean;
+}
+
+const RAW_ELEMENT_RE = /<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi;
+
+/** Offsets of every line start, for offset -> line:column. */
+function lineStarts(src: string): number[] {
+  const starts = [0];
+  for (let i = 0; i < src.length; i++) if (src[i] === '\n') starts.push(i + 1);
+  return starts;
+}
+
+function locate(starts: number[], offset: number): { line: number; column: number } {
+  let lo = 0;
+  let hi = starts.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (starts[mid] <= offset) lo = mid; else hi = mid - 1;
+  }
+  return { line: lo + 1, column: offset - starts[lo] + 1 };
+}
+
+/** Read one attribute list from `from` (just after the tag name) until the
+ *  closing `>`. Quoted values may contain `>`; `{...}` values may contain both
+ *  quotes and `>`, so the brace depth wins over the quote state. */
+function readAttrs(src: string, from: number): { attrs: Attr[]; end: number } | null {
+  const attrs: Attr[] = [];
+  let i = from;
+  while (i < src.length) {
+    while (i < src.length && /\s/.test(src[i]!)) i++;
+    if (src[i] === '>') return { attrs, end: i };
+    if (src[i] === '/' && src[i + 1] === '>') return { attrs, end: i + 1 };
+    if (i >= src.length) return null;
+    const nameStart = i;
+    while (i < src.length && !/[\s=/>]/.test(src[i]!)) i++;
+    if (i === nameStart) { i++; continue; }
+    const name = src.slice(nameStart, i);
+    let value: string | null = null;
+    let j = i;
+    while (j < src.length && /\s/.test(src[j]!)) j++;
+    if (src[j] === '=') {
+      j++;
+      while (j < src.length && /\s/.test(src[j]!)) j++;
+      const q = src[j];
+      if (q === '"' || q === "'") {
+        const close = src.indexOf(q, j + 1);
+        if (close < 0) return null;
+        value = src.slice(j + 1, close);
+        i = close + 1;
+      } else if (q === '{') {
+        let depth = 0;
+        let k = j;
+        for (; k < src.length; k++) {
+          if (src[k] === '{') depth++;
+          else if (src[k] === '}') { depth--; if (depth === 0) { k++; break; } }
+        }
+        value = null;
+        i = k;
+      } else {
+        const start = j;
+        while (j < src.length && !/[\s/>]/.test(src[j]!)) j++;
+        value = src.slice(start, j);
+        i = j;
+      }
+    } else {
+      i = j;
+    }
+    attrs.push({ name, value, start: nameStart, end: i });
+  }
+  return null;
+}
+
+/** Lowercase HTML tags in the template, scripts and styles masked out. */
+function scanTags(src: string): Tag[] {
+  const chars = [...src];
+  for (const m of src.matchAll(RAW_ELEMENT_RE)) {
+    for (let i = m.index!; i < m.index! + m[0].length; i++) if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+  }
+  const masked = chars.join('');
+  const tags: Tag[] = [];
+  let i = 0;
+  while (i < masked.length) {
+    const lt = masked.indexOf('<', i);
+    if (lt < 0) break;
+    i = lt + 1;
+    if (masked[i] === '!' || masked[i] === '?') continue;
+    const closing = masked[i] === '/';
+    const from = closing ? i + 1 : i;
+    const m = /^[a-z][a-z0-9:-]*/.exec(masked.slice(from));
+    if (!m) continue;
+    const name = m[0].toLowerCase();
+    if (closing) {
+      const gt = masked.indexOf('>', from + m[0].length);
+      if (gt < 0) break;
+      tags.push({ name, attrs: [], start: lt, end: gt, closing: true });
+      i = gt + 1;
+      continue;
+    }
+    const parsed = readAttrs(masked, from + m[0].length);
+    if (!parsed) { i = from + m[0].length; continue; }
+    tags.push({ name, attrs: parsed.attrs, start: lt, end: parsed.end, closing: false });
+    i = parsed.end + 1;
+  }
+  return tags;
+}
+
+const attr = (tag: Tag, name: string): Attr | undefined =>
+  tag.attrs.find((a) => a.name.toLowerCase() === name);
+
+const hasAttr = (tag: Tag, name: string): boolean => !!attr(tag, name);
+
+function literal(tag: Tag, name: string): string | null {
+  const hit = attr(tag, name);
+  return hit && hit.value !== null ? hit.value : null;
+}
+
+/**
+ * Audit one .rose source. Pure: the same text always produces the same list,
+ * in source order.
+ */
+export function auditA11y(source: string, file: string): A11yFinding[] {
+  const starts = lineStarts(source);
+  const findings: A11yFinding[] = [];
+  const add = (code: string, message: string, offset: number, hint: string): void => {
+    const at = locate(starts, offset);
+    findings.push({ code, message, file, line: at.line, column: at.column, hint });
+  };
+  const tags = scanTags(source);
+
+  // Implicit labels: an <input> wrapped by <label> ... </label> is named by
+  // that label's text, so it needs no for= or aria-label.
+  const labelSpans: Array<{ start: number; end: number }> = [];
+  const labelStack: number[] = [];
+  for (const tag of tags) {
+    if (tag.name !== 'label') continue;
+    if (!tag.closing) labelStack.push(tag.start);
+    else {
+      const start = labelStack.pop();
+      if (start !== undefined) labelSpans.push({ start, end: tag.end });
+    }
+  }
+
+  const ids = new Map<string, Tag>();
+  for (const tag of tags) {
+    if (tag.closing) continue;
+    if (tag.name === 'img' && !hasAttr(tag, 'alt')) {
+      add('W-A11Y-IMG-ALT', '<img> has no alt attribute', tag.start,
+        'set alt="a description", or alt="" for a purely decorative image');
+    }
+    if (tag.name === 'iframe' && !hasAttr(tag, 'title')) {
+      add('W-A11Y-IFRAME-TITLE', '<iframe> has no title attribute', tag.start,
+        'give the frame a short title so a screen reader can name it');
+    }
+    if (tag.name === 'html' && !hasAttr(tag, 'lang')) {
+      add('W-A11Y-HTML-LANG', '<html> has no lang attribute', tag.start,
+        'set lang="en" (or the page language) on the root element');
+    }
+    const id = literal(tag, 'id');
+    if (id) {
+      const first = ids.get(id);
+      if (first) {
+        add('W-A11Y-DUP-ID', `duplicate id "${id}" in one template`, tag.start,
+          'ids must be unique within a document; give the second element another id or use a class');
+      } else ids.set(id, tag);
+    }
+    const tabindex = literal(tag, 'tabindex');
+    if (tabindex !== null && /^\d+$/.test(tabindex.trim()) && Number(tabindex) > 0) {
+      add('W-A11Y-TABINDEX', `tabindex="${tabindex}" forces a positive tab order`, attr(tag, 'tabindex')!.start,
+        'use tabindex="0" for "focusable in natural order" and tabindex="-1" for "programmatic focus only"');
+    }
+  }
+
+  // An <input> needs a name a screen reader can announce: aria-label(ledby),
+  // or a <label for="id"> pointing at a literal id in the same template.
+  const labelled = new Set<string>();
+  for (const tag of tags) {
+    if (tag.closing || tag.name !== 'label') continue;
+    const htmlFor = literal(tag, 'for');
+    if (htmlFor) labelled.add(htmlFor);
+  }
+  for (const tag of tags) {
+    if (tag.closing || tag.name !== 'input') continue;
+    const type = (literal(tag, 'type') ?? 'text').toLowerCase();
+    if (['hidden', 'submit', 'reset', 'button', 'image'].includes(type)) continue;
+    if (hasAttr(tag, 'aria-label') || hasAttr(tag, 'aria-labelledby')) continue;
+    if (labelSpans.some((s) => tag.start > s.start && tag.start < s.end)) continue;
+    const id = literal(tag, 'id');
+    if (id && labelled.has(id)) continue;
+    add('W-A11Y-INPUT-LABEL', `<input type="${type}"> has no accessible name`, tag.start,
+      'add a <label for="..."> that matches its id, or an aria-label');
+  }
+
+  return findings;
+}
+
+/** Every .rose file under `<root>/src`, sorted, as absolute paths. */
+function roseFiles(root: string): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: fs.Dirent[] = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) { if (e.name !== 'node_modules') walk(full); continue; }
+      if (e.name.endsWith('.rose')) out.push(full);
+    }
+  };
+  walk(path.join(root, 'src'));
+  return out.sort();
+}
+
+/**
+ * `rosetack a11y [dir] [--json] [--strict]`: audit every .rose template and
+ * print a warning per finding. Warnings never fail a build; `--strict` makes
+ * them a failing exit code for CI.
+ */
+export async function a11yCmd(args: string[]): Promise<void> {
+  const cwd = process.cwd();
+  const dirArg = args.find((a) => !a.startsWith('-'));
+  const root = path.resolve(cwd, dirArg ?? '.');
+  const asJson = args.includes('--json');
+  const strict = args.includes('--strict');
+
+  const files = roseFiles(root);
+  if (files.length === 0) {
+    console.error(`rosetack a11y: no .rose files under ${path.join(root, 'src')}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const all: A11yFinding[] = [];
+  for (const file of files) {
+    let source = '';
+    try { source = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    all.push(...auditA11y(source, path.relative(root, file).split(path.sep).join('/')));
+  }
+
+  if (asJson) {
+    console.log(JSON.stringify(all, null, 2));
+  } else if (all.length === 0) {
+    console.log(`rosetack a11y: ${files.length} template(s), no findings`);
+  } else {
+    console.log(`rosetack a11y: ${all.length} finding(s) in ${new Set(all.map((f) => f.file)).size} of ${files.length} template(s)`);
+    for (const f of all) console.log(`  ${f.code}  ${f.file}:${f.line}:${f.column}  ${f.message}`);
+    console.log('warnings only - pass --strict to make them fail CI');
+  }
+  if (strict && all.length > 0) process.exitCode = 1;
+}
