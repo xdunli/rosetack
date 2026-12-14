@@ -326,7 +326,13 @@ CREATE TABLE users (
 rosetack db status                 # applied / pending / modified / missing
 rosetack db migrate                # apply what is pending
 rosetack db generate add-posts      # diff definitions vs. the database, write a file
+rosetack db tables                 # list the tables in the database
+rosetack db query "SELECT * FROM posts LIMIT 5"   # ad-hoc SQL (SELECT prints rows; writes report changes)
 ```
+
+`db query` runs a read-only result as an aligned table (or `--json`), and a
+write statement reports the rows changed - a `sqlite3`-free way to inspect a
+deployment's database.
 
 A failing migration rolls back its own statements and aborts the run - later
 files are not applied on top of a broken schema. `db generate` reads

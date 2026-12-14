@@ -315,6 +315,11 @@ if (process.platform !== 'win32') {
   } finally {
     rmTree(clash);
   }
+  // db query is the ad-hoc SQL escape hatch, read-only SELECT included.
+  const dbQuery = await run(['db', 'query', 'SELECT 1 AS n', 'example'], REPO);
+  assert(dbQuery.code === 0 && /n/.test(dbQuery.out) && /1/.test(dbQuery.out), 'rosetack db query runs a SELECT and prints its rows');
+  const dbTables = await run(['db', 'tables', 'example'], REPO);
+  assert(dbTables.code === 0, 'rosetack db tables lists the database');
 }
 
 // --install closes the native loop: export writes the Gradle tree, gradle puts it on the
