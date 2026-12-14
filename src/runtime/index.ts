@@ -443,6 +443,24 @@ export function $throttle<A extends unknown[]>(fn: (...args: A) => void, ms: num
   return wrapped;
 }
 
+/**
+ * The compiler's target for `$inspect(expr)`: run the thunk in an effect so
+ * the signal reads inside it subscribe, and log once per distinct value.
+ * Nothing runs on the server (there is no document and no updates).
+ */
+export function __inspect(fn: () => unknown): void {
+  let last: string | undefined;
+  $effect(() => {
+    const value = fn();
+    let text: string;
+    try { text = JSON.stringify(value); } catch { text = String(value); }
+    if (text !== last) {
+      last = text;
+      console.log('[inspect]', value);
+    }
+  });
+}
+
 export function $effect(fn: () => void | (() => void)): Cleanup {
   if (typeof document === 'undefined') return () => {};
   // SSR: no DOM, nothing changes

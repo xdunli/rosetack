@@ -2162,6 +2162,26 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(runs === 2, 'untrack: disposal still stops the effect');
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  const [n, setN] = rt.state('inspect-n', 0);
+  const logs: unknown[][] = [];
+  const realLog = console.log;
+  console.log = (...a: unknown[]) => { logs.push(a); };
+  try {
+    rt.__inspect(() => n());
+    await tick();
+    setN(1);
+    await tick();
+    setN(1); // the same value again changes nothing
+    await tick();
+  } finally {
+    console.log = realLog;
+  }
+  assert(logs.length === 2, `$inspect logs once per distinct value (got ${logs.length})`);
+  assert(logs[0]?.[0] === '[inspect]' && logs[0]?.[1] === 0 && logs[1]?.[1] === 1, '$inspect logs the initial and the changed value');
+}
+
 // --- two separately-bundled runtime copies must share one state --- This is the property
 // route-scoped inlining rests on: every per-page bundle carries its own copy of the …
 {

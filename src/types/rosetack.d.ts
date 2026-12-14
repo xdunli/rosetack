@@ -53,6 +53,9 @@ declare function $setState<T>(key: string, value: T): void;
  * (bare state reads are callified at compile time), so it checks as `any`.
  */
 declare function $derived(expr: any): Getter<any>;
+
+/** Log the values whenever they change (a debugging aid; compiled to an effect over the expressions). */
+declare function $inspect(...values: unknown[]): void;
 declare namespace $derived {
   /** `$derived.by(fn)` derives the value of fn() - the function form of `$derived(expr)`. */
   function by<T>(fn: () => T): Getter<T>;

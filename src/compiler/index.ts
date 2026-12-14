@@ -2589,7 +2589,6 @@ function assertKnownRunes(script: string, filePath: string): void {
     ['$props(', 'rosetack components declare props with `export let name = default` - the parent passes them as attributes'],
     ['$bindable(', 'a child cannot write its prop: declare `export let value` and call the parent callback `onValueChange(v)` - the parent writes bind:value'],
     ['$host(', 'use `bind:this` on the component tag to capture the element'],
-    ['$inspect(', 'use `$effect(() => console.log(...))` - it re-runs when the values it reads change'],
     ['$effect.pre(', 'use `$effect(...)` - rosetack runs effects after the DOM update'],
     ['$effect.root(', 'create one `$effect(...)` per concern instead - it returns its own cleanup'],
   ];
@@ -2601,6 +2600,37 @@ function assertKnownRunes(script: string, filePath: string): void {
       file: filePath, line: lineOf(script, at), hint,
     });
   }
+}
+
+/**
+ * `$inspect(expr)` is a debugging aid: rewrite it to a thunk the runtime can
+ * run inside an effect, so the reads inside expr subscribe and every change
+ * logs. Multi-argument form logs one array. `$inspect(...).with(fn)` is not
+ * supported - the dot form would need its own parse.
+ */
+function rewriteInspectCalls(script: string): string {
+  const NEEDLE = '$inspect(';
+  if (!script.includes(NEEDLE)) return script;
+  const masked = maskCommentsAndStrings(script);
+  let out = '';
+  let pos = 0;
+  let i = masked.indexOf(NEEDLE);
+  while (i >= 0) {
+    let depth = 0;
+    let j = i + NEEDLE.length - 1;
+    while (j < masked.length) {
+      const ch = masked[j];
+      if (ch === '(' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === ']' || ch === '}') { depth--; if (depth === 0) break; }
+      j++;
+    }
+    if (j >= masked.length) break;
+    const args = script.slice(i + NEEDLE.length, j);
+    out += script.slice(pos, i) + `__inspect(() => ([${args}]))`;
+    pos = j + 1;
+    i = masked.indexOf(NEEDLE, pos);
+  }
+  return out + script.slice(pos);
 }
 
 function assertUniqueAttributes(template: string, filePath: string): void {
@@ -3174,6 +3204,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
     const setter = setterNames.get(trimmedKey) || `set${capitalize(trimmedKey)}`;
     return `${setter}(${val})`;
   });
+  cleanScript = rewriteInspectCalls(cleanScript);
   cleanScript = callifyStateReads(cleanScript, callifyNames);
   // The k-th placeholder in source order takes the k-th entry of orderedDecls, so a
   // declaration whose initializer reads another state is emitted after it.
@@ -7359,7 +7390,7 @@ function compileSlot(acc: string): string {
   return `${acc} += String(children);\n`;
 }
 
-const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, $debounce, $throttle, $interval, $timeout, $matchMedia, untrack, getContext, $query, $t, $num, $plural, $slugify, $truncate, $list, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $clearCookie, $navigate, $sealCookie, $unsealCookie, $seal, $sse, $job, $dispatch, $cron, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, serverIsland, $island, beginServerIslands, pprHole, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
+const RUNTIME_IMPORTS = `import { state, setState, persistState, $data, hasState, isSeeded, markSeeded, esc, refresh, onMount, onCleanup, $effect, $debounce, $throttle, $interval, $timeout, $matchMedia, untrack, getContext, $query, $t, $num, $plural, $slugify, $truncate, $list, __inspect, $date, $rel, bestLocale, localeDir, ensureLocale, loadLocale, handlers, directives, $cookies, $sessionCookie, $setCookie, $clearCookie, $navigate, $sealCookie, $unsealCookie, $seal, $sse, $job, $dispatch, $cron, $isLocal, serializeRequestCookies, $store, $shared, $push, $udp, $tcp, $listen, $websocket, $mqtt, parseLoRaWAN, ActionError, $actionError, $actionErrorOrThrow, $actionPending, $boundaryFallback, $setBoundaryError, $boundaryError, $append, $prepend, $merge, applyStateDeltas, textMark, attrMark, boolAttrMark, ifMark, eachMark, headMark, rawMark, slotBlockMark, onlyIsland, serverIsland, $island, beginServerIslands, pprHole, redirect, notFound, aggregate, loader, encodeSdui, decodeSdui, setPath as __rvsetpath, writeRowField as __rvrow } from './runtime.js';`;
 // Server-only cache invalidation helpers: kept out of RUNTIME_IMPORTS so the
 // client bundle never carries the tag machinery. Pages, middleware and API
 // routes all import them.
