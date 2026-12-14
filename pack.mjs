@@ -46,6 +46,7 @@ const entries = [
   ['src/cli/http-client.ts', `${OUT}/http-client.mjs`, false],
   ['src/cli/content-schema.ts', `${OUT}/content.mjs`, false],
   ['src/runtime/index.ts', `${OUT}/runtime.mjs`, false],
+  ['src/runtime/workspace.ts', `${OUT}/workspace.mjs`, false],
   ['src/data/index.ts', `${OUT}/data.mjs`, false],
   ['src/compiler/index.ts', `${OUT}/compiler.mjs`, false],
   ['src/export/index.ts', `${OUT}/export.mjs`, false],

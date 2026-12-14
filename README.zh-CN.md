@@ -791,6 +791,28 @@ npm run benchmark
 
 这些数字应在目标机器上重新运行，不作为固定承诺。
 
+## 桌面壳里的文件系统
+
+桌面壳对 `fs-*` 能力失败时会给原因码：`{ error: 'notfound' | 'permission' |
+'outside-root' | 'io' }`。`rosetack/workspace` 把它翻译成 File System Access
+API 约定的错误名，业务代码才能分清「文件没了」和「目录权限失效」：
+
+```ts
+import { workspaceFS } from 'rosetack/workspace';
+const ws = workspaceFS();
+
+try { const text = await ws.read('/notes/a.md'); }
+catch (err) {
+  if (err.name === 'NotFoundError') return create('/notes/a.md');
+  if (err.name === 'NotAllowedError') return reauthorize();  // 权限失效，或越出工作区根
+  throw err;
+}
+```
+
+对外只有 `read`、`list`、`write`、`mkdir`、`rename`、`remove`、`pickDirectory`、
+`pickFile`；没有文件系统的目标会答 `NotSupportedError`，绝不会把「读不了」当成空文件。
+详见 [docs/workspace.md](docs/workspace.md)。
+
 ## RoseUI 自绘引擎
 
 <p align="center"><img src="assets/roseui-typography.png" alt="RoseUI typography scale" width="760"><br><sub>1 · 字体：六级字阶，样张按真实字号绘制</sub></p>

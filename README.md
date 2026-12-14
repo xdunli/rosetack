@@ -968,6 +968,29 @@ inputs, `downloadRequested` for a native Save dialog, and a popup page that
 forwards `window.open` to the system browser. All four keep the SPA router's real
 origin semantics and accept `--route=/path` for a deep start.
 
+### Files in a desktop shell
+
+The desktop shells answer the `fs-*` capabilities with a reason for a failure -
+`{ error: 'notfound' | 'permission' | 'outside-root' | 'io' }` - and
+`rosetack/workspace` turns those into the errors the File System Access API
+names, so an app can act on the difference instead of testing for a falsy value:
+
+```ts
+import { workspaceFS } from 'rosetack/workspace';
+const ws = workspaceFS();
+
+try { const text = await ws.read('/notes/a.md'); }
+catch (err) {
+  if (err.name === 'NotFoundError') return create('/notes/a.md');
+  if (err.name === 'NotAllowedError') return reauthorize();  // permission lost, or outside the root
+  throw err;
+}
+```
+
+`read`, `list`, `write`, `mkdir`, `rename`, `remove`, `pickDirectory` and
+`pickFile` are the whole surface; a target without a file system answers
+`NotSupportedError`, never an empty file. See [docs/workspace.md](docs/workspace.md).
+
 ## RoseUI display-list engine
 
 <p align="center"><img src="assets/roseui-typography.png" alt="RoseUI typography scale" width="760"><br><sub>1 - Typography: the six-step ramp, specimen texts at real size</sub></p>

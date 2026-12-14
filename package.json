@@ -39,6 +39,7 @@
     "test:roseui:variable": "tsx tests/test-roseui-variable-rows.ts",
     "test:fmt": "tsx tests/test-fmt.ts",
     "test:check": "tsx tests/test-check.ts",
+    "test:workspace": "tsx tests/test-workspace.ts",
     "test:a11y": "tsx tests/test-a11y.ts",
     "test:doc": "tsx tests/test-doc.ts",
     "test:coalesce": "tsx tests/test-coalesce.ts",
@@ -105,6 +106,10 @@
     "./roseui": {
       "types": "./src/types/roseui.d.ts",
       "default": "./dist-cli/roseui.mjs"
+    },
+    "./workspace": {
+      "types": "./src/types/workspace.d.ts",
+      "default": "./dist-cli/workspace.mjs"
     }
   },
   "files": [
@@ -153,6 +158,8 @@
     "src/runtime/index.ts",
     "src/runtime/jobs.ts",
     "src/runtime/lorawan.ts",
+    "src/runtime/workspace.ts",
+    "src/types/workspace.d.ts",
     "deploy/api",
     "deploy/cloudflare",
     "deploy/k8s",

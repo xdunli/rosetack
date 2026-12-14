@@ -63,6 +63,7 @@ const tgz = packedInfo.filename;
 const packed = packedInfo.files.map((f) => f.path);
 const has = (p) => packed.includes(p);
 assert(has('dist-cli/rosetack.mjs') && has('dist-cli/edge.mjs') && has('dist-cli/runtime.mjs') && has('dist-cli/compiler.mjs') && has('dist-cli/test.mjs') && has('dist-cli/pqc.mjs'), 'the tarball ships all six bundles');
+assert(has('dist-cli/workspace.mjs'), 'the tarball ships the workspace bundle behind `rosetack/workspace`');
 assert(has('src/runtime/index.ts'), 'the tarball ships the runtime source the compiler feeds esbuild');
 assert(has('src/FRAMEWORK_VERSION'), 'the tarball ships the framework version stamp');
 const stamp = fs.readFileSync(path.join(REPO, 'src', 'FRAMEWORK_VERSION'), 'utf8').trim();
@@ -78,10 +79,10 @@ assert(!packed.some((p) => p.startsWith('templates/')), 'the tarball ships no te
 assert(!packed.some((p) => p.startsWith('devtools/')), 'the tarball ships no browser extension');
 assert(!packed.some((p) => p.startsWith('src/compiler/') || p.startsWith('src/export/')), 'the tarball ships no compiler or exporter source (the bundles carry it)');
 // ...but it does ship exactly the src files the runtime reads.
-for (const rel of ['src/types/rosetack.d.ts', 'src/cli/content.ts', 'src/cli/prod-server.ts', 'src/cli/limit.ts', 'src/runtime/lorawan.ts', 'src/hash.ts']) {
+for (const rel of ['src/types/rosetack.d.ts', 'src/cli/content.ts', 'src/cli/prod-server.ts', 'src/cli/limit.ts', 'src/runtime/lorawan.ts', 'src/runtime/workspace.ts', 'src/hash.ts']) {
   assert(has(rel), `the tarball ships ${rel} (the runtime reads it)`);
 }
-const typeEntries = ['rosetack', 'runtime', 'compiler', 'export', 'roseui', 'pqc'];
+const typeEntries = ['rosetack', 'runtime', 'compiler', 'export', 'roseui', 'pqc', 'workspace'];
 for (const name of typeEntries) {
   assert(has(`src/types/${name}.d.ts`), `the tarball ships the ${name} type declarations`);
 }
@@ -216,6 +217,15 @@ assert(html2.includes('id="__rosetack_state"'), 'the scaffolded document carries
 const blocked = spawn(process.execPath, ['--input-type=module', '-e', "import 'rosetack/dist-cli/edge.mjs'"], { cwd: project, encoding: 'utf8' });
 const blockedCode = await new Promise((res) => blocked.on('close', res));
 assert(blockedCode !== 0, 'a deep import outside the exports map is refused (ERR_PACKAGE_PATH_NOT_EXPORTED)');
+
+// ...and the documented subpath resolves from the installed package, not only from src/:
+// a `rosetack/workspace` that only exists in the repo would ship broken.
+const workspaceProbe = spawn(process.execPath, ['--input-type=module', '-e',
+  "const m = await import('rosetack/workspace'); console.log(typeof m.workspaceFS, typeof m.WorkspaceError);"], { cwd: project, encoding: 'utf8' });
+let workspaceOut = '';
+workspaceProbe.stdout.on('data', (c) => { workspaceOut += c; });
+const workspaceCode = await new Promise((res) => workspaceProbe.on('close', res));
+assert(workspaceCode === 0 && workspaceOut.trim() === 'function function', `rosetack/workspace resolves from the installed package (${workspaceOut.trim() || 'no output'})`);
 
 cleanupTmp(scratch, 'rosetack-pack');
 cleanupTmp(path.join(REPO, tgz), tgz);

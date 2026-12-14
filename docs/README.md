@@ -60,6 +60,12 @@ One page per feature. Start with the [README](../README.md) for the overview.
 | [request-id.md](request-id.md) | X-Request-Id propagation |
 | [devtools.md](devtools.md) | the dev-only DevTools panel |
 
+## Native shells
+
+| doc | what |
+|---|---|
+| [workspace.md](workspace.md) | `rosetack/workspace` - the file system of a desktop shell, with FSA-shaped errors |
+
 ## RoseUI
 
 | doc | what |
