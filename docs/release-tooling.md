@@ -24,22 +24,32 @@ The worktree must be clean for a real run.
 
 ## `scripts/release-zip.mjs`
 
-Bundles the full history of `main` (`git bundle create rosetack.bundle main`)
-into `F:\BaiduSyncdisk\iots-work\rosetack-<version>.zip`, where `<version>` is
-the latest tag. The zip holds exactly one file, `rosetack.bundle`; restore it
-with `git clone rosetack.bundle rosetack`. An existing zip is refused unless
-`--force` is passed.
+Two shapes of release archive, same version source (the latest tag):
+
+**Bundle (default).** `git bundle create` packs the full history of `main` into
+`F:\BaiduSyncdisk\iots-work\rosetack-<version>.zip`. The zip holds exactly one
+file, `rosetack.bundle`; restore it with `git clone rosetack.bundle rosetack`.
+
+**Tree (`--tree`).** Writes `rosetack-<version>-tree.zip`: every tracked file
+plus the complete `.git` directory under one `rosetack/` folder. Unzip it and
+the checkout is already there — `git describe` says `vX.Y.Z`, `git status` is
+clean, no clone step. It refuses a dirty worktree or a HEAD that is not the
+release tag, so the archive cannot claim a version its files are not.
 
 ```sh
-node scripts/release-zip.mjs                 # write the zip
+node scripts/release-zip.mjs                 # bundle zip
+node scripts/release-zip.mjs --tree          # ready-to-run tree zip
 node scripts/release-zip.mjs --force         # overwrite an existing one
 node scripts/release-zip.mjs --out <dir>     # write somewhere else
 ```
+
+An existing zip is refused unless `--force` is passed.
 
 ## Tests
 
 `npm run test:release` (`tests/test-release.mjs`) drives both scripts in
 throwaway clones under the system temp directory: below the target nothing
 changes; at the target the patch rises, the bump lives inside the last commit
-and an annotated tag appears; the zip restores the same `main` history; and
+and an annotated tag appears; the bundle zip restores the same `main` history;
+the tree zip extracts to a clean checkout that describes as the tag; and
 `0.2.99` releases as `0.2.100`, never `0.3.0`.

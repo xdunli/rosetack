@@ -118,6 +118,37 @@ function unzipSingle(file) {
   return { name, data: method === 8 ? inflateRawSync(data) : data };
 }
 
+// Extract every entry of a multi-file zip to `target`, mirroring paths. Returns
+// the entry names; enough to prove the tree archive carries .git and sources.
+function unzipAll(file, target) {
+  const buf = fs.readFileSync(file);
+  const end = buf.length - 22;
+  assert(buf.readUInt32LE(end) === 0x06054b50, `${path.basename(file)} ends with a zip central directory`);
+  const count = buf.readUInt16LE(end + 10);
+  let centralAt = buf.readUInt32LE(end + 16);
+  const names = [];
+  for (let i = 0; i < count; i++) {
+    assert(buf.readUInt32LE(centralAt) === 0x02014b50, 'a central directory entry is intact');
+    const method = buf.readUInt16LE(centralAt + 10);
+    const size = buf.readUInt32LE(centralAt + 20);
+    const nameLen = buf.readUInt16LE(centralAt + 28);
+    const extraLen = buf.readUInt16LE(centralAt + 30);
+    const commentLen = buf.readUInt16LE(centralAt + 32);
+    const name = buf.subarray(centralAt + 46, centralAt + 46 + nameLen).toString('utf8');
+    const localAt = buf.readUInt32LE(centralAt + 42);
+    const localNameLen = buf.readUInt16LE(localAt + 26);
+    const localExtraLen = buf.readUInt16LE(localAt + 28);
+    const dataAt = localAt + 30 + localNameLen + localExtraLen;
+    const data = buf.subarray(dataAt, dataAt + size);
+    const full = path.join(target, name);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, method === 8 ? inflateRawSync(data) : data);
+    names.push(name);
+    centralAt += 46 + nameLen + extraLen + commentLen;
+  }
+  return names;
+}
+
 // 1 + 2 + 3: the commit target decides the release, stably.
 {
   const version = '0.2.6';
@@ -190,6 +221,19 @@ function unzipSingle(file) {
   assert(git(cloneDir, 'rev-parse', 'main') === mainSha, 'the clone restores main at the same commit');
   assert(git(cloneDir, 'rev-list', '--count', 'main') === history, 'the clone restores the same history length');
   assert(git(cloneDir, 'log', '--format=%H', 'main') === git(dir, 'log', '--format=%H', 'main'), 'the clone restores the same commit ids in order');
+
+  // 4b: the full tree archive: unzip and the checkout is already usable.
+  const treeZip = path.join(outDir, 'rosetack-0.2.7-tree.zip');
+  node(dir, 'scripts/release-zip.mjs', '--out', outDir, '--tree');
+  assert(fs.existsSync(treeZip), `release-zip --tree wrote ${path.basename(treeZip)}`);
+  const treeDir = path.join(scratch, 'tree-extract');
+  const names = unzipAll(treeZip, treeDir);
+  assert(names.includes('rosetack/.git/HEAD'), 'the tree archive carries .git');
+  assert(names.includes('rosetack/package.json'), 'the tree archive carries the working files');
+  const checkout = path.join(treeDir, 'rosetack');
+  assert(git(checkout, 'describe', '--tags', '--abbrev=0') === 'v0.2.7', 'the extracted tree describes as v0.2.7');
+  assert(git(checkout, 'status', '--porcelain') === '', 'the extracted tree starts clean');
+  assert(git(checkout, 'rev-parse', 'HEAD') === git(dir, 'rev-parse', 'HEAD'), 'the extracted tree is the release commit');
 }
 
 // 5: the patch number rolls over, the minor never does.
