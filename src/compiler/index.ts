@@ -2557,18 +2557,38 @@ function parseLimit(rawScript: string, filePath: string): { window: number; max:
  * transition:, animate:, in:, out:) and spreads are left alone.
  */
 function assertUniqueAttributes(template: string, filePath: string): void {
-  // Comments are not markup: blank them out, keeping offsets for lineAt.
-  const clean = template.replace(/<!--[\s\S]*?-->/g, (m) => ' '.repeat(m.length));
+  // Code and comments are not markup: a tag-shaped string inside <script>,
+  // <style> or <!-- --> must not be parsed as one. Ranges keep the offsets
+  // exact, so the reported line is the line in the real file.
+  const clean = template;
+  const rawRanges: Array<[number, number]> = [];
+  const RAW_OPEN = /<(style|script|noscript)\b[^>]*>/gi;
+  let raw: RegExpExecArray | null;
+  while ((raw = RAW_OPEN.exec(clean))) {
+    const tag = raw[1].toLowerCase();
+    const closeAt = clean.toLowerCase().indexOf(`</${tag}`, raw.index + raw[0].length);
+    const gt = closeAt < 0 ? -1 : clean.indexOf('>', closeAt);
+    const end = gt < 0 ? clean.length : gt + 1;
+    rawRanges.push([raw.index, end]);
+    RAW_OPEN.lastIndex = end;
+  }
+  const COMMENT_RE = /<!--[\s\S]*?-->/g;
+  let note: RegExpExecArray | null;
+  while ((note = COMMENT_RE.exec(clean))) rawRanges.push([note.index, note.index + note[0].length]);
+  rawRanges.sort((a, b) => a[0] - b[0]);
   let i = 0;
   while (i < clean.length) {
     const lt = clean.indexOf('<', i);
     if (lt < 0) break;
+    const covering = rawRanges.find(([s, e]) => lt >= s && lt < e);
+    if (covering) { i = covering[1]; continue; }
     const t = scanRoseTag(clean, lt);
     if (!t) { i = lt + 1; continue; }
     i = t.end;
     const attrs = t.attrs;
     if (!attrs.trim()) continue;
     const seen = new Set<string>();
+    const bound = new Set<string>();
     let j = 0;
     while (j < attrs.length) {
       while (j < attrs.length && /\s/.test(attrs[j]!)) j++;
@@ -2591,7 +2611,19 @@ function assertUniqueAttributes(template: string, filePath: string): void {
           hint: `remove one of the two ${name} attributes - only the first would reach the DOM`,
         });
       }
+      if (name.startsWith('bind:')) bound.add(name.slice(5));
       seen.add(name);
+    }
+    // bind:value and value (or checked/open) on one tag are two writers for
+    // one property: the browser keeps the static attribute while the binding
+    // updates the property - a silent disagreement, so refuse it here.
+    for (const kind of bound) {
+      if ((kind === 'value' || kind === 'checked' || kind === 'open') && seen.has(kind)) {
+        throw new RoseError('E-TEMPLATE', `${filePath}: <${t.tag}> has both ${kind} and bind:${kind}`, {
+          file: filePath, line: lineOf(clean, t.start),
+          hint: `keep only one writer - drop ${kind}="..." and let bind:${kind} own the property, or seed the state instead`,
+        });
+      }
     }
   }
 }
@@ -2691,6 +2723,8 @@ export async function compileComponent(filePath: string, publicDir: string, scop
     };
   }
 
+  assertUniqueAttributes(source, filePath);
+
   // Split the code <script> blocks out FIRST: every scanner below is a text matcher, and a script that merely MENTIONS "<head>" or "<style>" - a comment.
   const { script: pageScript, rest: sourceNoScript } = splitScriptBlocks(source);
   const sourceNoHead = sourceNoScript.replace(HEAD_RE, '');
@@ -2706,7 +2740,6 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   const styleCss = styleBlocks.join('\n');
   const scopedStyle = styleCss.trim() ? (isLayoutScope ? layoutCss(styleCss) : scopeCss(styleCss, scopeKey)) : '';
   const sourceNoBlocks = stripStyleBlocks(sourceNoHead);
-  assertUniqueAttributes(sourceNoBlocks, filePath);
 
   // A second `<script lang="ts">` block is page code, not template text: the blocks merge
   // in document order …
