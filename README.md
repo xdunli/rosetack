@@ -791,6 +791,11 @@ In `split` mode:
 | `npm run build:go` | Single binary | Embedded site and precompressed bytes |
 | Static hosting | CDN or object storage | Documents, assets, precompressed files only |
 
+`rosetack build [dir] --out <dir>` overrides the deploy directory, which is
+`dist/` beside the directory the command ran in. Giving concurrent builds their
+own `--out` keeps them from replacing each other's files; `serve` and `preview`
+accept the same flag and read from it.
+
 `serve` uses `cluster` to start one worker per CPU, sets request and keep-alive timeouts, limits body size, and drains in-flight requests on shutdown. `server.timeouts` in `rosetack.config.js` (or `ROSETACK_REQUEST_TIMEOUT`, `ROSETACK_HEADERS_TIMEOUT`, `ROSETACK_WRITE_TIMEOUT`, `ROSETACK_KEEP_ALIVE_TIMEOUT`, `ROSETACK_READ_BODY_TIMEOUT`, `ROSETACK_SHUTDOWN_TIMEOUT`) overrides the safe defaults. TLS is `serve --tls --cert <pem> --key <pem>` or `server.https = { cert, key }`; the production server reads `ROSETACK_TLS_CERT` / `ROSETACK_TLS_KEY`.
 
 The same commands run on Bun through its Node compatibility layer (single process, memory data driver), and `serve --preset deno` writes and starts a `Deno.serve` entry. `--preset node|bun|deno` or `runtime: 'node'|'bun'|'deno'` in `rosetack.config.js` selects the preset; the CLI prints the detected runtime. See [docs/runtimes.md](docs/runtimes.md).

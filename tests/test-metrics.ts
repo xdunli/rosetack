@@ -13,6 +13,8 @@
  */
 import { spawn } from 'node:child_process';
 import * as dns from 'node:dns';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { request } from 'node:http';
 
@@ -20,6 +22,8 @@ dns.setDefaultResultOrder('ipv4first');
 
 const REPO = process.cwd();
 const TSX = [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'src/cli/index.ts')];
+// Its own output dir: the example is built and served while other suites do the same.
+const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'metrics-out-'));
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -42,7 +46,7 @@ let logLines: string[] = [];
 type Fetcher = (pathName: string) => Promise<{ status: number; headers: Record<string, any>; body: string }>;
 
 async function withServe(env: Record<string, string>, fn: (get: Fetcher) => Promise<void>): Promise<void> {
-  const p = spawn(process.execPath, [...TSX, 'serve', 'example'], { cwd: REPO, env: { ...process.env, rosetack_WORKERS: '1', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(process.execPath, [...TSX, 'serve', 'example', '--out', OUT], { cwd: REPO, env: { ...process.env, rosetack_WORKERS: '1', ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   logLines = [];
   const port = await new Promise<number>((resolve, reject) => {
@@ -88,7 +92,7 @@ async function withServe(env: Record<string, string>, fn: (get: Fetcher) => Prom
   }
 }
 
-await run([...TSX, 'build', 'example']);
+await run([...TSX, 'build', 'example', '--out', OUT]);
 
 await withServe({}, async (get) => {
   // Traffic first, so the counters are not empty.

@@ -526,6 +526,14 @@ for (const t of ['blog', 'api', 'admin', 'site']) {
 const relBuilt = await run(['build', 'example'], REPO);
 assert(relBuilt.code === 0, `a relative dir argument builds the repo demo (stderr: ${relBuilt.err.slice(0, 300)})`);
 
+// --out moves the deploy dir, so two builds can run side by side.
+const explicitOut = path.join(tmp, 'explicit-out');
+rmTree(explicitOut);
+const outBuilt = await run(['build', 'example', '--out', explicitOut], REPO);
+assert(outBuilt.code === 0, `build --out writes where it is told (stderr: ${outBuilt.err.slice(0, 300)})`);
+assert(fs.existsSync(path.join(explicitOut, 'index.html')), 'build --out wrote index.html in the named dir');
+assert(fs.existsSync(path.join(explicitOut, 'server.js')), 'build --out wrote server.js in the named dir');
+
 const tsDir = path.join(REPO, '.tmp-ts-check');
 rmTree(tsDir);
 const tsPage = path.join(tsDir, 'src', 'pages', 'index.rose');

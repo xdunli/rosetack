@@ -17,6 +17,8 @@
  */
 import { spawn } from 'node:child_process';
 import * as dns from 'node:dns';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { request } from 'node:http';
 
@@ -24,6 +26,8 @@ dns.setDefaultResultOrder('ipv4first');
 
 const REPO = process.cwd();
 const TSX = [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'src/cli/index.ts')];
+// Its own output dir: this suite builds the example while other suites do too.
+const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'server-timing-out-'));
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -47,7 +51,7 @@ function run(args: string[], env?: Record<string, string>): Promise<{ code: numb
 
 /** Start `rosetack preview example`, wait for its URL, and hand back a fetcher. */
 async function withServer<T>(env: Record<string, string> | undefined, fn: (get: (pathName: string, headers?: Record<string, string>) => Promise<{ status: number; headers: Record<string, any>; body: string }>) => Promise<T>): Promise<T> {
-  const p = spawn(process.execPath, [...TSX, 'preview', 'example'], { cwd: REPO, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(process.execPath, [...TSX, 'preview', 'example', '--out', OUT], { cwd: REPO, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   const urlP = new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('preview never printed a URL:\n' + out)), 60_000);
@@ -76,7 +80,7 @@ async function withServer<T>(env: Record<string, string> | undefined, fn: (get: 
   }
 }
 
-await run([...TSX, 'build', 'example']);
+await run([...TSX, 'build', 'example', '--out', OUT]);
 
 await withServer(undefined, async (get) => {
   const page = await get('/');

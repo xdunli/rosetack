@@ -13,6 +13,8 @@
  */
 import { spawn } from 'node:child_process';
 import * as dns from 'node:dns';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { request } from 'node:http';
 
@@ -20,6 +22,8 @@ dns.setDefaultResultOrder('ipv4first');
 
 const REPO = process.cwd();
 const TSX = [path.join(REPO, 'node_modules/tsx/dist/cli.mjs'), path.join(REPO, 'src/cli/index.ts')];
+// Its own output dir: this suite builds the example while other suites do too.
+const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'request-id-out-'));
 
 let checks = 0;
 function assert(cond: boolean, what: string): void {
@@ -44,7 +48,7 @@ function run(args: string[]): Promise<{ code: number; out: string }> {
 type Fetcher = (pathName: string, headers?: Record<string, string>) => Promise<{ status: number; headers: Record<string, any>; body: string }>;
 
 async function withServer(fn: (get: Fetcher) => Promise<void>): Promise<void> {
-  const p = spawn(process.execPath, [...TSX, 'preview', 'example'], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
+  const p = spawn(process.execPath, [...TSX, 'preview', 'example', '--out', OUT], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
   let out = '';
   const base = await new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('preview never printed a URL:\n' + out)), 60_000);
@@ -72,7 +76,7 @@ async function withServer(fn: (get: Fetcher) => Promise<void>): Promise<void> {
   }
 }
 
-await run([...TSX, 'build', 'example']);
+await run([...TSX, 'build', 'example', '--out', OUT]);
 
 await withServer(async (get) => {
   const page = await get('/buffered');
