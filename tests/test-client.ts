@@ -2228,6 +2228,29 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   }
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  const [html, setHtml] = rt.state('content-html', '<b>a</b>');
+  const host = document.createElement('div');
+  const el = document.createElement('div');
+  el.setAttribute('contenteditable', 'true');
+  el.setAttribute('data-bind-content-html', 'content-html');
+  host.appendChild(el);
+  document.body.appendChild(host);
+  const cleanup = rt.wire(host, []);
+  try {
+    await tick();
+    assert(el.innerHTML === '<b>a</b>', 'bind:innerHTML writes the state into the element');
+    el.innerHTML = '<i>b</i>';
+    el.dispatchEvent(new dom.window.Event('input'));
+    await tick();
+    assert(html() === '<i>b</i>', 'bind:innerHTML mirrors an edit back into state');
+  } finally {
+    cleanup();
+    host.remove();
+  }
+}
+
 // --- two separately-bundled runtime copies must share one state --- This is the property
 // route-scoped inlining rests on: every per-page bundle carries its own copy of the …
 {

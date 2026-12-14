@@ -3282,7 +3282,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // object the state holds.
   let bindUsesPath = false;
   const bindExpanded = wired.template.replace(
-    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight|offsetWidth|offsetHeight|scrollTop|scrollLeft|currentTime|duration|paused|volume|muted|playbackRate|indeterminate)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
+    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight|offsetWidth|offsetHeight|scrollTop|scrollLeft|currentTime|duration|paused|volume|muted|playbackRate|indeterminate|innerHTML|textContent)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
     (whole, kind: string, root: string, tail: string, offset: number, str: string) => {
       const tagStart = str.lastIndexOf('<', offset);
       const tagText = tagStart >= 0 ? str.slice(tagStart, offset) : '';
@@ -3342,6 +3342,25 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
           return ` checked={${rowRead}} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
         }
         return ` value={${rowRead}} data-on-input={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
+      }
+      if (kind === 'innerHTML' || kind === 'textContent') {
+        // The content of a contenteditable is a property, not an attribute:
+        // the runtime writes it from the state and reads it on input.
+        if (tagName && compNames.has(tagName)) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind} is only for an element`, {
+            file: filePath, line: lineOf(str, offset),
+          });
+        }
+        const setterC = setterNames.get(name);
+        if (!setterC) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind}={${name}} must name a $state declaration`, {
+            file: filePath, line: lineOf(str, offset), hint: `declare it first: let ${name} = $state('')`,
+          });
+        }
+        const suffix = kind === 'innerHTML' ? 'html' : 'text';
+        return isComponent
+          ? ` data-bind-content-${suffix}={__ik(${JSON.stringify(`${scopeKey}:${name}`)})}`
+          : ` data-bind-content-${suffix}="${name}"`;
       }
       if (kind === 'currentTime' || kind === 'duration' || kind === 'paused' || kind === 'volume' || kind === 'muted' || kind === 'playbackRate' || kind === 'indeterminate') {
         // Properties of a media element (or a checkbox's indeterminate flag):

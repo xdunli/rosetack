@@ -779,7 +779,7 @@ interface EachRow {
 }
 // A row may only be reused when its rendered html is byte-identical - and even then, a row
 // carrying wiring that cannot survive node reuse must be rebuilt.
-const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-bind-size|data-transition|data-animate|data-rosetack-c|data-bind-scroll|data-bind-prop|data-rv-island/;
+const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-bind-size|data-transition|data-animate|data-rosetack-c|data-bind-scroll|data-bind-prop|data-bind-content|data-rv-island/;
 const EACH_HTML_NORM = (h: string): string => h.replace(/\u27e6\/?[a-z]+:\d+(?::\d+)?\u27e7/g, '').replace(/data-b\d+/g, 'data-b');
 const normHtml = (row: EachRow): string => (row.norm ??= EACH_HTML_NORM(row.html));
 
@@ -2045,6 +2045,28 @@ function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHe
       } else {
         stops.push($effect(() => { (el as unknown as Record<string, unknown>)[prop] = read(); }));
       }
+    }
+    created.push(() => stops.forEach((stop) => stop()));
+  }
+
+  const contentBound: Array<{ el: HTMLElement; prop: 'innerHTML' | 'textContent'; key: string }> = [];
+  for (const [suffix, prop] of [['html', 'innerHTML'], ['text', 'textContent']] as const) {
+    for (const el of scan<HTMLElement>(`[data-bind-content-${suffix}]`)) {
+      if (islandSkip && el.closest('[data-rv-island]')) continue;
+      const key = el.getAttribute(`data-bind-content-${suffix}`);
+      if (key) contentBound.push({ el, prop, key });
+    }
+  }
+  if (contentBound.length > 0) {
+    // bind:innerHTML / bind:textContent: the state is the content, the
+    // element edits it (a contenteditable fires input).
+    const stops: Cleanup[] = [];
+    for (const { el, prop, key } of contentBound) {
+      const read = state<string>(key, el[prop] ?? '')[0];
+      const onInput = () => setState(key, el[prop] ?? '');
+      el.addEventListener('input', onInput);
+      stops.push(() => el.removeEventListener('input', onInput));
+      stops.push($effect(() => { el[prop] = read() ?? ''; }));
     }
     created.push(() => stops.forEach((stop) => stop()));
   }
