@@ -12,6 +12,7 @@ One page per feature. Start with the [README](../README.md) for the overview.
 | [fmt.md](fmt.md) | `rosetack fmt` - the conservative formatter |
 | [budgets.md](budgets.md) | bundle size budgets that fail a build |
 | [release-tooling.md](release-tooling.md) | versioning and release zips |
+| [doctor.md](doctor.md) | `rosetack doctor` - toolchain and project health |
 | [runtimes.md](runtimes.md) | Node / Bun / Deno runtime presets |
 | [plugin-capabilities.md](plugin-capabilities.md) | the plugin capability model |
 | [layers.md](layers.md) | project layer inheritance |

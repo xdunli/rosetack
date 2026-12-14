@@ -1011,6 +1011,7 @@ Common commands:
 | `rosetack routes` | Print each route's compiled render mode, flags and cache tags; `--json` for machine output, `--diff` as a CI gate ([docs](docs/cli-routes.md)) |
 | `rosetack check` | Type-check page/component scripts against the project's own TypeScript, and flag template identifiers nothing declares ([docs](docs/check.md)) |
 | `rosetack a11y` | Static accessibility audit of `.rose` templates: missing alt/title/lang, duplicate ids, positive tabindex, unlabelled input/select/textarea fields, empty buttons and links; `--built` audits rendered `dist/*.html`, `--baseline` ratchets existing findings, `--strict` gates CI ([docs](docs/a11y.md)) |
+| `rosetack doctor` | Probe the toolchain and project health (routes, config, cache, a11y warnings); `--json` for machine output, `--strict` fails on missing tools ([docs](docs/doctor.md)) |
 
 ## Repository layout
 

@@ -6,8 +6,8 @@
 // labelable field (input/select/textarea) with no accessible name are all visible
 // in the template alone. The rules are deliberately literal-only (an attribute
 // whose value is a `{...}` expression counts as present, a dynamic `id` is never
-// compared), so the audit never guesses and never reports a false positive on
-// valid code.
+// compared), so the audit never guesses; control-flow-exclusive duplicates and
+// composition across files are what `--built` resolves instead.
 //
 // Findings are warnings by default; `--strict` turns them into a failing exit
 // code for CI. `--json` prints one machine-readable array.
