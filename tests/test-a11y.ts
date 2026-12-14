@@ -53,6 +53,7 @@ try {
   <img alt="" src="/decor.png">
   <img alt={caption} src="/c.png">
   <input type="submit" value="send">
+  <!-- <img src="/ghost.png"> <input> <div id="dup"></div> -->
   <select><option>Free</option></select>
   <textarea></textarea>
   <input type="image" src="/go.png">
@@ -69,7 +70,7 @@ try {
       assert.ok(codes.includes(code), `expected ${code}, got ${codes.join(', ')}`);
     }
   });
-  check('the decorative and expression alts are not reported, the labelled input is not reported', () => {
+  check('the decorative and expression alts and a commented-out tag are not reported, the labelled input is not reported', () => {
     const parsed = JSON.parse(result.out) as Array<{ code: string; message: string; line: number }>;
     const imgAlt = parsed.filter((f) => f.code === 'W-A11Y-IMG-ALT');
     assert.equal(imgAlt.length, 1, 'only the alt-less img is reported');

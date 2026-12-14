@@ -41,6 +41,7 @@ interface Tag {
 }
 
 const RAW_ELEMENT_RE = /<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
 
 /** Offsets of every line start, for offset -> line:column. */
 function lineStarts(src: string): number[] {
@@ -112,8 +113,10 @@ function readAttrs(src: string, from: number): { attrs: Attr[]; end: number } | 
 /** Lowercase HTML tags in the template, scripts and styles masked out. */
 function scanTags(src: string): Tag[] {
   const chars = [...src];
-  for (const m of src.matchAll(RAW_ELEMENT_RE)) {
-    for (let i = m.index!; i < m.index! + m[0].length; i++) if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+  for (const re of [RAW_ELEMENT_RE, HTML_COMMENT_RE]) {
+    for (const m of src.matchAll(re)) {
+      for (let i = m.index!; i < m.index! + m[0].length; i++) if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
+    }
   }
   const masked = chars.join('');
   const tags: Tag[] = [];
