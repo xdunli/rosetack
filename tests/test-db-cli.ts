@@ -79,6 +79,13 @@ try {
   writeFileSync(dumpFile, dump.out);
   const restored = await capture(['restore', dumpFile, dir2]);
   assert(/restored/.test(restored.out), 'db restore replays the dump');
+  // A second restore into a non-empty database is refused unless --force.
+  const prevExit = process.exitCode;
+  const refused = await capture(['restore', dumpFile, dir2]);
+  assert(/already has .* table/.test(refused.err), 'db restore refuses a non-empty database');
+  process.exitCode = prevExit;
+  const forced = await capture(['restore', dumpFile, dir2, '--force']);
+  assert(/restored/.test(forced.out), 'db restore --force drops and replays');
   const driver = await SqliteDriver.open(join(dir2, 'rosetack.db'));
   try {
     const rows = await driver.query<{ name: string; qty: number }>('SELECT name, qty FROM items ORDER BY id');

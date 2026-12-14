@@ -61,6 +61,22 @@ export async function dbCmd(args: string[]): Promise<void> {
     const config = await loadDataConfig(root);
     const driver = await openConfiguredDriver(config);
     try {
+      // A replay creates the tables, so a non-empty database would abort on the
+      // first CREATE. Refuse by default rather than half-failing; --force drops
+      // the existing user tables first (a deliberate, destructive opt-in).
+      const existing = await driver.query<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+      ).catch(() => [] as Array<{ name: string }>);
+      const force = args.includes('--force');
+      if (existing.length && !force) {
+        console.error(`  ${describe(config)} already has ${existing.length} table(s) - restore expects an empty database. Use --force to drop them first.`);
+        process.exitCode = 1;
+        return;
+      }
+      if (existing.length && force) {
+        await driver.execute('PRAGMA foreign_keys=OFF');
+        for (const row of existing) await driver.execute(`DROP TABLE IF EXISTS "${row.name.replace(/"/g, '""')}"`);
+      }
       const result = await driver.execute(sql);
       if (json) { console.log(JSON.stringify(result, null, 2)); return; }
       console.log(`  restored ${describe(config)} (${result.changes} row(s) changed)`);
