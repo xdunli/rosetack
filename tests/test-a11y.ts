@@ -114,6 +114,27 @@ try {
     assert.equal(malformed.code, 1);
     assert.match(malformed.err, /does not hold the array/);
   });
+  check('--sarif emits one SARIF 2.1.0 run with a result per finding', () => {
+    const r = run(['a11y', bad, '--sarif']);
+    assert.equal(r.code, 0);
+    const sarif = JSON.parse(r.out) as {
+      version: string;
+      runs: Array<{ tool: { driver: { name: string } }; results: Array<{ ruleId: string; message: { text: string }; locations: Array<{ physicalLocation: { artifactLocation: { uri: string }; region: { startLine: number; startColumn: number } } }> }> }>;
+    };
+    assert.equal(sarif.version, '2.1.0');
+    assert.equal(sarif.runs.length, 1);
+    assert.equal(sarif.runs[0]!.tool.driver.name, 'rosetack a11y');
+    assert.equal(sarif.runs[0]!.results.length, all.length);
+    assert.ok(sarif.runs[0]!.results.some((x) => x.ruleId === 'W-A11Y-IMG-ALT'));
+    const first = sarif.runs[0]!.results[0]!;
+    assert.equal(first.locations[0]!.physicalLocation.artifactLocation.uri, 'src/pages/index.rose');
+    assert.ok(first.locations[0]!.physicalLocation.region.startLine >= 1);
+  });
+  check('--json and --sarif cannot be combined', () => {
+    const r = run(['a11y', bad, '--json', '--sarif']);
+    assert.equal(r.code, 1);
+    assert.match(r.err, /pick one/);
+  });
 
   const good = project('good', `<html lang="en">
 <body>

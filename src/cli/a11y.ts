@@ -345,6 +345,7 @@ export async function a11yCmd(args: string[]): Promise<void> {
   const dirArg = args.find((a, i) => !a.startsWith('-') && (baselineAt < 0 || i !== baselineAt + 1));
   const root = path.resolve(cwd, dirArg ?? '.');
   const asJson = args.includes('--json');
+  const asSarif = args.includes('--sarif');
   const strict = args.includes('--strict');
   const built = args.includes('--built');
   let baselinePath = '';
@@ -356,6 +357,12 @@ export async function a11yCmd(args: string[]): Promise<void> {
       return;
     }
     baselinePath = path.resolve(cwd, value);
+  }
+
+  if (asJson && asSarif) {
+    console.error('rosetack a11y: --json and --sarif are two output formats - pick one');
+    process.exitCode = 1;
+    return;
   }
 
   const where = built ? path.join(root, 'dist') : path.join(root, 'src');
@@ -397,7 +404,26 @@ export async function a11yCmd(args: string[]): Promise<void> {
     });
   }
 
-  if (asJson) {
+  if (asSarif) {
+    console.log(JSON.stringify({
+      version: '2.1.0',
+      $schema: 'https://json.schemastore.org/sarif-2.1.0.json',
+      runs: [{
+        tool: { driver: { name: 'rosetack a11y', informationUri: 'https://github.com/xdunli/rosetack' } },
+        results: fresh.map((f) => ({
+          ruleId: f.code,
+          level: 'warning',
+          message: { text: f.message },
+          locations: [{
+            physicalLocation: {
+              artifactLocation: { uri: f.file },
+              region: { startLine: f.line, startColumn: f.column },
+            },
+          }],
+        })),
+      }],
+    }, null, 2));
+  } else if (asJson) {
     console.log(JSON.stringify(fresh, null, 2));
   } else if (fresh.length === 0) {
     console.log(`rosetack a11y: ${files.length} ${built ? 'built page(s)' : 'template(s)'}, no ${baselinePath ? 'new ' : ''}findings${baselinePath && all.length ? ` (${all.length} known suppressed)` : ''}`);
