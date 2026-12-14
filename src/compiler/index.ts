@@ -5579,7 +5579,24 @@ function assertKnownDirectives(template: string, filePath: string): void {
   while ((m = DIRECTIVE_RE.exec(template))) {
     if (inRaw(m.index)) continue;
     const [, sigil, word] = m;
-    if (sigil === '/' && KNOWN_CLOSERS.has(word)) continue;
+    if (sigil === '/' && KNOWN_CLOSERS.has(word)) {
+      // A known closer still has to close something: {/if} with no opener
+      // used to pass silently and vanish from the output.
+      const here = m.index;
+      const count = (re: RegExp): number => {
+        let n = 0, mm: RegExpExecArray | null;
+        re.lastIndex = 0;
+        while ((mm = re.exec(template))) { if (mm.index >= here) break; if (!inRaw(mm.index)) n++; }
+        return n;
+      };
+      if (count(new RegExp(`\\{#${word}\\b`, 'g')) - count(new RegExp(`\\{/${word}\\}`, 'g')) <= 0) {
+        throw new RoseError('E-TEMPLATE', `${filePath}: {/${word}} closes nothing`, {
+          file: filePath, line: lineAt(template, m),
+          hint: `remove it, or open a matching {#${word}} block before it`,
+        });
+      }
+      continue;
+    }
     if (sigil === '/') {
       throw new RoseError(
         'E-TEMPLATE',
