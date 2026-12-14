@@ -213,7 +213,11 @@ _middleware.rose or an action, never in template markup:
 ## Formatting and i18n helpers
 
 - $t('key', { name }) translates reactively; $num(1234.5, opts) and
-  $date(value, opts) format through Intl; $rel(value) is a relative time.
+  $date(value, opts) format through Intl; $rel(value) is a relative time;
+  $plural(n, { one, other }) and $list(items) pick the locale plural and
+  conjunction.
+- $debounce(fn, ms) and $throttle(fn, ms) pace a burst of calls (the result
+  has cancel(), debounce also flush()) - use them for input and scroll.
 
 ## i18n
 

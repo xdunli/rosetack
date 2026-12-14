@@ -772,6 +772,28 @@ assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifec
   console.log('ok - $plural and $list are locale-aware');
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // Debounce: a burst collapses to one call with the last args.
+  const dCalls: number[] = [];
+  const d = rt.$debounce((n: number) => dCalls.push(n), 20);
+  d(1); d(2); d(3);
+  await sleep(50);
+  assert(dCalls.length === 1 && dCalls[0] === 3, 'debounce collapses a burst to the last call');
+  d(9); d.cancel();
+  await sleep(40);
+  assert(!dCalls.includes(9), 'debounce cancel drops the pending run');
+  // Throttle: leading call runs at once, trailing once after the window.
+  const tCalls: number[] = [];
+  const t = rt.$throttle((n: number) => tCalls.push(n), 40);
+  t(1); t(2); t(3);
+  assert(tCalls[0] === 1, 'throttle runs the leading call immediately');
+  await sleep(60);
+  assert(tCalls.length === 2 && tCalls[1] === 3, 'throttle runs the trailing call once');
+  console.log('ok - $debounce and $throttle pace calls');
+}
+
 const rt = await import('../src/runtime/index.js');
 const order: string[] = [];
 rt.onMount(() => order.push('a'));

@@ -260,6 +260,11 @@ declare function onMount(fn: () => void): void;
 /** Register a teardown for the next navigation. */
 declare function onCleanup(fn: () => void): void;
 
+/** Debounce a burst of calls to one (cancel/flush on the result). */
+declare function $debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number): ((...args: A) => void) & { cancel(): void; flush(): void };
+/** Throttle calls to at most one per window (cancel on the result). */
+declare function $throttle<A extends unknown[]>(fn: (...args: A) => void, ms: number): ((...args: A) => void) & { cancel(): void };
+
 declare function $effect(fn: () => void | (() => void)): () => void;
 
 /** Run fn without subscribing the current effect to the signals it reads. */

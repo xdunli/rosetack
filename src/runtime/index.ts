@@ -333,6 +333,65 @@ export function effect(fn: () => void): Cleanup {
   return cleanup;
 }
 
+/** A debounced function: it runs `fn` once, `ms` after the last call. The
+ *  returned function has `cancel()` (drop a pending run) and `flush()` (run it
+ *  now). Arguments of the last call are the ones passed through. */
+export interface DebouncedFn<A extends unknown[]> {
+  (...args: A): void;
+  cancel(): void;
+  flush(): void;
+}
+/** Delay a burst of calls to one: a search box on every keystroke. */
+export function $debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number): DebouncedFn<A> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let last: A | undefined;
+  const wrapped = ((...args: A) => {
+    last = args;
+    if (timer !== undefined) clearTimeout(timer);
+    timer = setTimeout(() => { timer = undefined; const a = last; last = undefined; if (a) fn(...a); }, Math.max(0, ms));
+  }) as DebouncedFn<A>;
+  wrapped.cancel = () => { if (timer !== undefined) clearTimeout(timer); timer = undefined; last = undefined; };
+  wrapped.flush = () => { if (timer !== undefined) { clearTimeout(timer); timer = undefined; const a = last; last = undefined; if (a) fn(...a); } };
+  return wrapped;
+}
+
+/** A throttled function: it runs `fn` at most once per `ms`, immediately on the
+ *  leading call and once more with the trailing call. `cancel()` drops the
+ *  pending trailing run. */
+export interface ThrottledFn<A extends unknown[]> {
+  (...args: A): void;
+  cancel(): void;
+}
+/** Rate-limit a stream of calls: a scroll or resize handler. */
+export function $throttle<A extends unknown[]>(fn: (...args: A) => void, ms: number): ThrottledFn<A> {
+  const window = Math.max(0, ms);
+  let lastRun = -Infinity;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let trailing: A | undefined;
+  const run = (args: A): void => { lastRun = Date.now(); fn(...args); };
+  const wrapped = ((...args: A) => {
+    const now = Date.now();
+    const remaining = window - (now - lastRun);
+    if (remaining <= 0) {
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+      trailing = undefined;
+      run(args);
+      return;
+    }
+    trailing = args;
+    if (timer === undefined) {
+      timer = setTimeout(() => {
+        timer = undefined;
+        const a = trailing;
+        trailing = undefined;
+        if (a) run(a);
+      }, remaining);
+    }
+  }) as ThrottledFn<A>;
+  wrapped.cancel = () => { if (timer !== undefined) clearTimeout(timer); timer = undefined; trailing = undefined; };
+  return wrapped;
+}
+
 export function $effect(fn: () => void | (() => void)): Cleanup {
   if (typeof document === 'undefined') return () => {};
   // SSR: no DOM, nothing changes
