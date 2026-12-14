@@ -1112,6 +1112,10 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   try { await compiledThorn('<script>\nlet p = $state({ id: "x" });\n</script>\n<div {...p}>s</div>\n'); } catch (err) { spreadErr = err; }
   assert(spreadErr instanceof RoseError && /spread attributes/.test((spreadErr as Error).message),
     'a spread on an HTML element is a clear error');
+  // A default slot with fallback content must define the helper it calls.
+  const slotFallback = await compiledThorn('<slot>fallback text</slot>\n');
+  assert(slotFallback.ssr.includes('const __slotDefault') && slotFallback.ssr.includes('__slotDefault('),
+    'a default slot fallback defines and uses __slotDefault');
   // {@debug a, b} logs an ARRAY: an object literal would turn a callified read
   // into a method shorthand `{ a() }`, which does not parse.
   const dbg = await compiledThorn('<script>\nlet a = $state(1);\nlet b = $state(2);\n</script>\n{@debug a, b}\n<p>{a}</p>\n');

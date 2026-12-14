@@ -7148,6 +7148,14 @@ function propsCode(props: Array<{ name: string; def: string | null }>): string {
 }
 
 
+// A default <slot>fallback</slot> uses __slotDefault even when there is no
+// NAMED slot, so the helper is injected on its own rather than only as part of
+// SLOT_HELPER (which used to leave it undefined and throw at render).
+const SLOT_DEFAULT_HELPER = `const __slotDefault = (children, fallback) => {
+  const c = children == null ? '' : String(children);
+  if (c.trim()) return c;
+  return fallback || '';
+};`;
 const SLOT_HELPER = `const __slot = (sl, name, pairs) => {
   const fn = sl[name];
   if (typeof fn !== 'function') return null;
@@ -7239,7 +7247,7 @@ ${guard}
 ${KV_HELPER_CODE}
 ${actionState}
 
-${namedSlots ? SLOT_HELPER : ''}
+${namedSlots ? SLOT_HELPER : templateFn.includes('__slotDefault(') ? SLOT_DEFAULT_HELPER : ''}
 
 export ${isComponent ? 'function' : 'async function'} render(closes, children, __props, __slots, __iid = '') {
   ${isComponent ? `// the call site's instance id suffixes every state key and
@@ -7323,7 +7331,7 @@ ${imports}
 
 ${exports}
 ${clientSetState ? `\n${clientSetState}\n` : ''}
-${namedSlots ? SLOT_HELPER : ''}
+${namedSlots ? SLOT_HELPER : templateFn.includes('__slotDefault(') ? SLOT_DEFAULT_HELPER : ''}
 
 export ${isComponent ? 'function' : 'async function'} render(closes, children, __props, __slots, __iid = '') {
   ${isComponent ? `// see generateSSR - the instance id scopes state and handlers.
