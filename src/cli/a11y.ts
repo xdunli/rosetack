@@ -225,6 +225,29 @@ export function auditA11y(source: string, file: string): A11yFinding[] {
     }
   }
 
+  // An empty <button> or <a href> is focusable and announces nothing. Only a
+  // PURELY blank body is reported: any child tag or {expression} could supply
+  // a name (an icon's alt, a snippet) and a static scan cannot prove it does not.
+  const pairStacks = new Map<string, Tag[]>();
+  for (const tag of tags) {
+    if (tag.name !== 'button' && tag.name !== 'a') continue;
+    const stack = pairStacks.get(tag.name) ?? [];
+    if (!tag.closing) { stack.push(tag); pairStacks.set(tag.name, stack); continue; }
+    const open = stack.pop();
+    if (!open) continue;
+    if (hasUsable(open, 'aria-label') || hasUsable(open, 'aria-labelledby') || hasUsable(open, 'title')) continue;
+    if (tag.name === 'a' && !hasAttr(open, 'href')) continue;
+    const body = source.slice(open.end + 1, tag.start).replace(HTML_COMMENT_RE, '');
+    if (body.trim() !== '') continue;
+    if (tag.name === 'button') {
+      add('W-A11Y-BUTTON-EMPTY', '<button> has no accessible name and no content', open.start,
+        'put text in the button, or give it an aria-label');
+    } else {
+      add('W-A11Y-LINK-EMPTY', '<a href> has no accessible name and no content', open.start,
+        'put text in the link, or give it an aria-label (an icon-only link needs one)');
+    }
+  }
+
   // An <input> needs a name a screen reader can announce: aria-label(ledby),
   // or a <label for="id"> pointing at a literal id in the same template.
   const labelled = new Set<string>();

@@ -58,6 +58,8 @@ try {
   <select><option>Free</option></select>
   <textarea></textarea>
   <input type="image" src="/go.png">
+  <button></button>
+  <a href="/x"></a>
 </body>
 </html>`);
 
@@ -67,7 +69,7 @@ try {
     const parsed = JSON.parse(result.out) as Array<{ code: string; file: string; line: number }>;
     assert.ok(Array.isArray(parsed));
     const codes = parsed.map((f) => f.code);
-    for (const code of ['W-A11Y-HTML-LANG', 'W-A11Y-IMG-ALT', 'W-A11Y-IFRAME-TITLE', 'W-A11Y-DUP-ID', 'W-A11Y-TABINDEX', 'W-A11Y-INPUT-LABEL', 'W-A11Y-INPUT-IMAGE-ALT']) {
+    for (const code of ['W-A11Y-HTML-LANG', 'W-A11Y-IMG-ALT', 'W-A11Y-IFRAME-TITLE', 'W-A11Y-DUP-ID', 'W-A11Y-TABINDEX', 'W-A11Y-INPUT-LABEL', 'W-A11Y-INPUT-IMAGE-ALT', 'W-A11Y-BUTTON-EMPTY', 'W-A11Y-LINK-EMPTY']) {
       assert.ok(codes.includes(code), `expected ${code}, got ${codes.join(', ')}`);
     }
     const lines = parsed.map((f) => f.line);
@@ -124,6 +126,8 @@ try {
   <select id="plan"><option>Free</option></select><label for="plan">Plan</label>
   <textarea aria-label="Notes"></textarea>
   <input type="image" alt="Go" src="/go.png">
+  <button aria-label="Close"></button>
+  <a href="/x">Home</a>
 </body>
 </html>`);
   const clean = run(['a11y', good, '--json']);
