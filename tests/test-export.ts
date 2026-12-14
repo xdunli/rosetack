@@ -344,6 +344,39 @@ const swept = sweepStaleScratch();
 if (swept) console.log(`ok - swept ${swept} stale scratch dir(s) older than 2h before starting`);
 const scratch = mkdtempSync(join(tmpdir(), 'rosetack-export-'));
 
+// The kit audit runs here, not inside the round-14 block: it is the one check
+// that reads the tree AFTER the emitter, and it needs android whether or not
+// the Swift/JDK gates are up.
+if (runsTarget('android')) {
+  const ka = join(scratch, 'kit-audit');
+  mkdirSync(join(ka, 'src', 'pages'), { recursive: true });
+  writeFileSync(join(ka, 'src', 'pages', 'index.rose'), `<script>
+  let s = $state('');
+  function go() { s = roseToastt('hi') }
+</script>
+<p>{s()}</p>
+<button on:click={go}>go</button>
+`);
+  const bad = await exportProject('android', ka, { apiBase: 'x', outRoot: join(scratch, 'kit-audit-out') });
+  assert(bad.warnings.some((w) => w.includes('roseToastt') && w.includes('no kit or module')),
+    'an export that calls a rose* name nothing defines warns instead of shipping code that cannot compile');
+  const km = JSON.parse(readFileSync(join(bad.outDir, 'rosetack-export.json'), 'utf8')) as { warnings?: number };
+  assert(km.warnings === bad.warnings.length, 'the manifest count includes the audit warning written after the emitter');
+  const ka2 = join(scratch, 'kit-audit-clean');
+  mkdirSync(join(ka2, 'src', 'pages'), { recursive: true });
+  writeFileSync(join(ka2, 'src', 'pages', 'index.rose'), `<script>
+  let s = $state('');
+  function go() { roseKv('a', 'b'); s = roseKvv('a') }
+</script>
+<p>{s()}</p>
+<button on:click={go}>go</button>
+`);
+  const near2 = await exportProject('android', ka2, { apiBase: 'x', outRoot: join(scratch, 'kit-audit-clean-out') });
+  const kw = near2.warnings.join('\n');
+  assert(!/roseKv\(\).*no kit or module/.test(kw), 'a rose* name the kit defines is not reported as undefined');
+  assert(/roseKvv.*did you mean roseKv\?/.test(kw), 'a near-miss of a defined kit name suggests the name it meant');
+}
+
 let BOUNDARY_TEXT: any;
 let SHAPE_BROKEN: any;
 let aAwait: any;

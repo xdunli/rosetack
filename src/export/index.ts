@@ -16,6 +16,7 @@ import { writePrivacyTemplate } from './privacy-template.js';
 import { writeIosVerify } from './ios-verify.js';
 import { appIdentity } from './app-identity.js';
 import { writeStoreBridge } from './store-bridge.js';
+import { auditKitSymbols } from './kit-audit.js';
 import { emitMiniProgram, DIALECTS, type MiniProgramTarget } from './miniprogram.js';
 import { emitFlutter } from './dart.js';
 import { emitPython } from './python.js';
@@ -453,9 +454,16 @@ export async function exportProject(target: TargetName, projectRoot: string, opt
       // The report says "instrumented" only when a document actually got the collector in
       // THIS export …
       baseline.instrumented = tagged > 0 || baseline.instrumented;
+      // A page calling a kit function the export never defined compiles as
+      // rosetack source and fails as Kotlin/Swift/C#. The tree has just been
+      // written, so ask it: the warning is per export, not per emitter.
+      const undefinedCalls = await auditKitSymbols(result.outDir);
+      if (undefinedCalls.length) result.warnings.push(...undefinedCalls);
       const manifestPath = path.join(result.outDir, 'rosetack-export.json');
       const manifest = JSON.parse(await fs.promises.readFile(manifestPath, 'utf8')) as Record<string, unknown>;
       manifest.perfBaseline = baseline;
+      // The manifest was written before the audit ran; keep its count honest.
+      if (undefinedCalls.length) manifest.warnings = result.warnings.length;
       await fs.promises.writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
     } catch { /* a target with no manifest keeps its own shape */ }
     return result;

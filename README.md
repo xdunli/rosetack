@@ -934,6 +934,12 @@ Numbers should be reproduced on the target machine; they are measurements, not p
 native widget mappings cover the common surface, and every dropped declaration is
 named in the export warnings.
 
+The written tree is audited too: a page that calls a `rose*` helper no kit file or
+module in that export defines (`roseToastt` for `roseToast`) is named in the
+warnings, with the near-miss suggestion — that call compiles as `.rose` source and
+fails as Kotlin, Swift or C#, so silence there would be a broken build discovered
+by the compiler of another language.
+
 For a DOM/CSS-heavy app that needs the browser rendering exactly, Android, Xcode,
 Flutter, ArkTS, WPF, Python, Java, and C++ also accept `--webview`: the built site is staged
 into the native app and opened in the platform WebView, while the native project
