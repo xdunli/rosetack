@@ -116,13 +116,26 @@ function readAttrs(src: string, from: number): { attrs: Attr[]; end: number } | 
 
 /** Lowercase HTML tags in the template, scripts and styles masked out. */
 function scanTags(src: string): Tag[] {
-  const chars = [...src];
+  // Splice the masked ranges (same offsets, same length) rather than spreading
+  // the page into one single-character string per character: an audit of a 30k-
+  // line page allocated tens of MiB for a mask two slices produce.
+  const ranges: Array<[number, number]> = [];
   for (const re of [RAW_ELEMENT_RE, HTML_COMMENT_RE]) {
-    for (const m of src.matchAll(re)) {
-      for (let i = m.index!; i < m.index! + m[0].length; i++) if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
-    }
+    for (const m of src.matchAll(re)) ranges.push([m.index!, Math.min(m.index! + m[0].length, src.length)]);
   }
-  const masked = chars.join('');
+  let masked = src;
+  if (ranges.length > 0) {
+    ranges.sort((a, b) => a[0] - b[0]);
+    let text = '';
+    let at = 0;
+    for (const [from, to] of ranges) {
+      const start = from > at ? from : at;
+      if (to <= start) continue;
+      text += src.slice(at, start) + src.slice(start, to).replace(/[^\n\r]/g, ' ');
+      at = to;
+    }
+    masked = text + src.slice(at);
+  }
   const tags: Tag[] = [];
   let i = 0;
   while (i < masked.length) {

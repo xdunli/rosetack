@@ -1407,11 +1407,20 @@ function stripGuardedBranches(src: string): string {
     i = j;
   }
   if (blanks.length === 0) return src;
-  const out = [...src];
+  // Splice the ranges instead of copying the whole page into one single-character
+  // string per character: on a 30k-line page the copy alone was tens of MiB of
+  // garbage on every build, for a result a slice and one regex produce.
+  blanks.sort((a, b) => a[0] - b[0]);
+  let out = '';
+  let at = 0;
   for (const [a, b] of blanks) {
-    for (let k = a; k < b && k < out.length; k++) if (out[k] !== '\n') out[k] = ' ';
+    const from = a > at ? a : at;
+    const to = b < src.length ? b : src.length;
+    if (to <= from) continue;
+    out += src.slice(at, from) + src.slice(from, to).replace(/[^\n]/g, ' ');
+    at = to;
   }
-  return out.join('');
+  return out + src.slice(at);
 }
 
 // The <script> block of a .rose source, verbatim.
