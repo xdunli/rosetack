@@ -255,6 +255,7 @@ export function auditA11y(source: string, file: string): A11yFinding[] {
       'add a <label for="..."> that matches its id, or an aria-label');
   }
 
+  findings.sort((a, b) => a.line - b.line || a.column - b.column || a.code.localeCompare(b.code));
   return findings;
 }
 

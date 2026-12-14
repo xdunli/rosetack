@@ -70,6 +70,8 @@ try {
     for (const code of ['W-A11Y-HTML-LANG', 'W-A11Y-IMG-ALT', 'W-A11Y-IFRAME-TITLE', 'W-A11Y-DUP-ID', 'W-A11Y-TABINDEX', 'W-A11Y-INPUT-LABEL', 'W-A11Y-INPUT-IMAGE-ALT']) {
       assert.ok(codes.includes(code), `expected ${code}, got ${codes.join(', ')}`);
     }
+    const lines = parsed.map((f) => f.line);
+    assert.deepEqual(lines, [...lines].sort((a, b) => a - b), 'findings are in source order');
   });
   check('the decorative and expression alts and a commented-out tag are not reported, the labelled input is not reported', () => {
     const parsed = JSON.parse(result.out) as Array<{ code: string; message: string; line: number }>;
