@@ -150,7 +150,8 @@ export async function dbCmd(args: string[]): Promise<void> {
         for (const row of rows) {
           const cols = Object.keys(row);
           const vals = cols.map((c) => sqlLiteral(row[c]));
-          out.push(`INSERT INTO "${obj.name}" (${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${vals.join(', ')});`);
+          const q = (n: string): string => `"${n.replace(/"/g, '""')}"`;
+          out.push(`INSERT INTO ${q(obj.name)} (${cols.map(q).join(', ')}) VALUES (${vals.join(', ')});`);
         }
       }
       if (!dataOnly) out.push('COMMIT;');
