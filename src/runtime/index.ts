@@ -761,7 +761,7 @@ interface EachRow {
 }
 // A row may only be reused when its rendered html is byte-identical - and even then, a row
 // carrying wiring that cannot survive node reuse must be rebuilt.
-const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-transition|data-animate|data-rosetack-c|data-rv-island/;
+const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-bind-size|data-transition|data-animate|data-rosetack-c|data-rv-island/;
 const EACH_HTML_NORM = (h: string): string => h.replace(/\u27e6\/?[a-z]+:\d+(?::\d+)?\u27e7/g, '').replace(/data-b\d+/g, 'data-b');
 const normHtml = (row: EachRow): string => (row.norm ??= EACH_HTML_NORM(row.html));
 
@@ -1922,6 +1922,33 @@ function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHe
     setState(key, el);
     created.push(() => setState(key, null));
   });
+
+  const sizeBound = scan<HTMLElement>('[data-bind-size]')
+    .filter((el) => !(islandSkip && el.closest('[data-rv-island]')));
+  if (sizeBound.length > 0) {
+    // bind:clientWidth / bind:clientHeight: the DOM is the source, the state
+    // mirrors it. ResizeObserver where it exists, a window resize listener
+    // otherwise - either way the observer is torn down with this range.
+    const applySize = (el: HTMLElement): void => {
+      const spec = el.getAttribute('data-bind-size') ?? '';
+      const sep = spec.indexOf('|');
+      if (sep < 0) return;
+      const kind = spec.slice(0, sep);
+      const key = spec.slice(sep + 1);
+      setState(key, kind === 'clientWidth' ? el.clientWidth : el.clientHeight);
+    };
+    sizeBound.forEach(applySize);
+    const RO = (globalThis as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver;
+    if (RO) {
+      const ro = new RO((entries) => { for (const entry of entries) applySize(entry.target as HTMLElement); });
+      sizeBound.forEach((el) => ro.observe(el));
+      created.push(() => ro.disconnect());
+    } else if (typeof window !== 'undefined') {
+      const onWinResize = () => sizeBound.forEach(applySize);
+      window.addEventListener('resize', onWinResize);
+      created.push(() => window.removeEventListener('resize', onWinResize));
+    }
+  }
 
   const trans = scan<HTMLElement>('[data-transition]');
   if (trans.length > 0) {

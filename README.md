@@ -206,7 +206,7 @@ Beyond `{#if}` and `{#each}`, the template supports the blocks and directives be
 | `{@debug a, b}` | Logs values at that point in the render without emitting markup |
 | `transition:fade` / `in:` / `out:` | Enter/leave transitions; built-ins include fade, slide, fly, zoom, scale, spin, blur, stagger |
 | `animate:flip={300}` | FLIP animation for keyed list reorders |
-| `bind:value` / `bind:checked` / `bind:group` / `bind:this` / `bind:files` | Two-way bindings; `bind:this` captures the element into a `$state` slot, `bind:files` writes a file input's FileList into one (one-way out: the DOM owns the input) |
+| `bind:value` / `bind:checked` / `bind:group` / `bind:this` / `bind:files` / `bind:clientWidth` / `bind:clientHeight` | Two-way bindings; `bind:this` captures the element into a `$state` slot, `bind:files` writes a file input's FileList into one (one-way out: the DOM owns the input), and `bind:clientWidth` / `bind:clientHeight` mirror an element's measured size through a ResizeObserver |
 | `use:action={param}` | Element action with `update` / `destroy`; a reactive parameter re-runs `update` |
 | `class:name={expr}` / `style:prop={expr}` | Conditional class/style merged into one reactive attribute |
 | `on:event\|modifier` | Any event; modifiers: `preventDefault`, `stopPropagation`, `self`, `once`; `\|window` / `\|document` bind globally |

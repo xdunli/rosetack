@@ -1861,6 +1861,7 @@ function clientEvidence(input: {
     add('a two-way binding (bind:)', usageLoc(filePath, source, /\sbind:(?:value|checked|group|open)\s*=/));
   }
   if (/\sdata-bind-this=/.test(template)) add('a template ref (bind:this)', usageLoc(filePath, source, /\sbind:this\s*=/));
+  if (/\sdata-bind-size=/.test(template)) add('a size binding (bind:clientWidth)', usageLoc(filePath, source, /\sbind:(?:clientWidth|clientHeight)\s*=/));
   if (/\sdata-use=/.test(template)) add('a directive (use:)', usageLoc(filePath, source, /\suse:[\w-]+/));
   if (/\sdata-transition=/.test(template)) add('a transition', usageLoc(filePath, source, /\s(?:transition|in|out):[\w-]+/));
   if (/\sdata-animate=/.test(template)) add('an animation', usageLoc(filePath, source, /\sanimate:[\w-]+/));
@@ -3250,7 +3251,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // object the state holds.
   let bindUsesPath = false;
   const bindExpanded = wired.template.replace(
-    /\sbind:(value|checked|this|open|files)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
+    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
     (whole, kind: string, root: string, tail: string, offset: number, str: string) => {
       const tagStart = str.lastIndexOf('<', offset);
       const tagText = tagStart >= 0 ? str.slice(tagStart, offset) : '';
@@ -3262,9 +3263,10 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
       const rest = tail.split('.').filter(Boolean).map((p) => p.replace(/\(\)$/, ''));
       const isPath = rest.length > 0;
       if (!stateKeys.includes(name) && !propKeys.has(name) && !isPath) {
-        throw new Error(
+        throw new RoseError('E-TEMPLATE',
           `${filePath}: bind:${kind}={${path}} must name a $state declaration` +
             (stateKeys.length ? ` (state keys here: ${stateKeys.join(', ')})` : ' (this file declares no $state)'),
+          { file: filePath, line: lineOf(str, offset), hint: `declare it first: let ${name} = $state(...)` },
         );
       }
       // A member path whose ROOT is an {#each} item binds a ROW FIELD. The write replaces
@@ -3276,9 +3278,10 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
           .sort((a, b) => a.contentStart - b.contentStart)
           .pop() ?? null;
         if (!inner || !inner.names.has(name) || insideScopeBreak(wired.template, inner.contentStart, offset)) {
-          throw new Error(
+          throw new RoseError('E-TEMPLATE',
             `${filePath}: bind:${kind}={${path}} binds a field of "${name}", which is not a $state declaration` +
               (stateKeys.length ? ` (state keys here: ${stateKeys.join(', ')})` : ' (this file declares no $state)'),
+            { file: filePath, line: lineOf(str, offset), hint: `declare ${name} as $state, or bind a plain $state value` },
           );
         }
         const itemsExpr = inner.items;
@@ -3286,8 +3289,9 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
         // `items()` after callify …
         const rootName = [...setterNames.keys()].find((k) => itemsExpr === k || itemsExpr === `${k}()`);
         if (!rootName) {
-          throw new Error(
+          throw new RoseError('E-TEMPLATE',
             `${filePath}: bind:${kind}={${path}} - the {#each} source "${itemsExpr}" is not a plain $state read, so the row edit has no state to write back through. Copy the row into a $state and bind through it`,
+            { file: filePath, line: lineOf(str, offset) },
           );
         }
         const rowSetter = setterNames.get(rootName)!;
@@ -3307,6 +3311,19 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
           return ` checked={${rowRead}} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
         }
         return ` value={${rowRead}} data-on-input={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
+      }
+      if (kind === 'clientWidth' || kind === 'clientHeight') {
+        // Element size is measured, never written back: the runtime observes
+        // the element and sets the state when it changes.
+        const setterS = setterNames.get(name);
+        if (!setterS) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind}={${name}} must name a $state declaration`, {
+            file: filePath, line: lineOf(str, offset), hint: 'declare it first: let width = $state(0)',
+          });
+        }
+        return isComponent
+          ? ` data-bind-size={__ik(${JSON.stringify(`${scopeKey}:${name}`)}) + ${JSON.stringify('|' + kind)}}`
+          : ` data-bind-size="${name}|${kind}"`;
       }
       if (kind === 'files') {
         // A file input cannot be written back: the DOM owns its FileList. The

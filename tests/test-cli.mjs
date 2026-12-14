@@ -1063,6 +1063,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
   let byDouble = $derived.by(() => rawCount() * 2);
   let snap = $state.snapshot({ a: 42 });
   let picked = $state(null);
+  let boxW = $state(0);
   let hits = $data(async () => {
     const rows = [{ title: 'alpha', body: 'one <strong>bold</strong> word' }, { title: 'beta', body: 'two <em>tilted</em> words' }];
     const t = q().toLowerCase();
@@ -1084,6 +1085,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
 <p class="raw">{rawCount()}+{byDouble()}</p>
 <p class="snap">{snap.a}</p>
 <input type="file" bind:files={picked}>
+<div bind:clientWidth={boxW}>box</div>
 <p>{@html hits()[0]?.body ?? ''}</p>
 <ul>{#each hits() as h}<li>{@html h.body}</li>{/each}</ul>
 <form method="GET" action="/">
@@ -1135,6 +1137,7 @@ assert(text(q1.html).includes('<li>one <strong>bold</strong> word</li>'), '{@htm
 assert(text(q1.html).includes('2+4'), '$state.raw and $derived.by compile to a signal and a thunk');
 assert(text(q1.html).includes('42'), '$state.snapshot compiles to its plain argument');
 assert(/<input type="file"[^>]*data-on-change/.test(q1.html), 'bind:files wires a change handler and writes no value back');
+assert(q1.html.includes('data-bind-size="boxW|clientWidth"'), 'bind:clientWidth renders the observation hook');
 assert((q1.head ?? []).join('').includes('<title>term: alpha - RoseTack</title>'), 'a template literal inside a template expression compiles (it used to emit `term: $alpha`)');
 assert((q1.head ?? []).join('').includes('<style>.hit { color: #2e7d32; }</style>'), 'a head-level <style> reaches the rendered document (the merge used to drop it)');
 assert((q1.head ?? []).join('').includes('application/ld+json'), 'a JSON-LD data block reaches the rendered document');
@@ -3732,6 +3735,7 @@ ${bufHead.replace('buffered nonce', 'plain head')}
   await fail('a value attribute next to bind:value', `<script>\n  let name = $state('');\n</script>\n<input value="x" bind:value={name} />\n`, 'has both value and bind:value');
   await fail('a Svelte 5 $bindable prop', `<script>\n  export let value = $bindable(0);\n</script>\n<p>{value}</p>\n`, 'is not a rosetack rune');
   await fail('bind:files on a non-file element', `<script>\n  let f = $state(null);\n</script>\n<div bind:files={f}></div>\n`, 'only for <input type="file">');
+  await fail('bind:clientWidth without $state', `<script>\n  let w = 0;\n</script>\n<div bind:clientWidth={w}></div>\n`, 'must name a $state declaration');
   {
     fs.writeFileSync(path.join(udDir, 'src', 'pages', 'index.rose'), `<script>\n  let ok = $state(true);\n</script>\n\n<!-- a note: {#if never} this is prose {/if} -->\n{#if ok}<p>shown</p>{/if}\n`);
     const noteBuilt = await run(['build'], udDir);
