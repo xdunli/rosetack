@@ -3383,6 +3383,28 @@ function currentLocale(): string {
  * Locale-aware number formatting: `$num(1234.5)` -> "1,234.5" (en),
  * "1 234,5" (fr), Arabic-Indic digits in ar. Options are Intl.NumberFormat's.
  */
+/**
+ * A URL-safe slug: lower-cased, accents folded, non-alphanumerics collapsed to
+ * one dash. `$slugify('Héllo, Wörld!')` -> 'hello-world'. Unicode letters are
+ * kept (a Chinese title stays readable) except where NFKD + the ascii fence
+ * drops them - the result is always safe in a path.
+ */
+export function $slugify(text: string): string {
+  const folded = String(text ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+  const asciiish = folded.replace(/[^\p{L}\p{N}\s_-]+/gu, ''); // keep letters (any script), digits, _ - and space
+  return asciiish.trim().toLowerCase().replace(/[\s_]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '');
+}
+
+/** Cut `text` to at most `max` characters, appending an ellipsis when it was
+ *  shortened. Counts code points (not UTF-16 units) so an emoji or a CJK glyph
+ *  is one character and never split in half. */
+export function $truncate(text: string, max: number, ellipsis = '…'): string {
+  const chars = [...String(text ?? '')];
+  if (chars.length <= max) return chars.join('');
+  const keep = Math.max(0, max - ellipsis.length);
+  return chars.slice(0, keep).join('') + ellipsis;
+}
+
 export function $num(value: number, options?: Intl.NumberFormatOptions): string {
   try {
     return new Intl.NumberFormat(currentLocale(), options).format(value);

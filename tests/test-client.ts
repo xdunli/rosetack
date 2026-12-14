@@ -769,7 +769,14 @@ assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifec
   assert(rt.$plural(3, { one: 'plik', few: 'pliki', many: 'plików', other: 'pliku' }, { locale: 'pl' }) === 'pliki', '$plural honours a language with few/many');
   assert(rt.$list(['a', 'b'], { locale: 'en' }) === 'a and b', '$list joins with the locale conjunction');
   assert(rt.$list(['甲', '乙'], { locale: 'zh' }) === '甲和乙', '$list uses the locale separator');
-  console.log('ok - $plural and $list are locale-aware');
+  assert(rt.$slugify('Héllo, Wörld!') === 'hello-world', '$slugify folds accents and collapses punctuation');
+  assert(rt.$slugify('  A  b__c  ') === 'a-b-c', '$slugify trims and collapses runs of separators');
+  assert(rt.$slugify('中文 标题') === '中文-标题', '$slugify keeps any-script letters');
+  assert(rt.$truncate('abcdef', 4) === 'abc…', '$truncate keeps max characters including the ellipsis');
+  assert(rt.$truncate('abc', 4) === 'abc', '$truncate leaves short text alone');
+  assert([...rt.$truncate('😀😀😀', 2)].length === 2, '$truncate counts code points, never splitting an emoji');
+  assert(rt.$truncate('abcdef', 4, '...') === 'a...', '$truncate honours a custom ellipsis');
+  console.log('ok - $plural, $list, $slugify and $truncate behave');
 }
 
 {

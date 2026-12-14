@@ -109,6 +109,10 @@ declare function $num(value: number, options?: Intl.NumberFormatOptions): string
 declare function $plural(count: number, forms: Partial<Record<Intl.LDMLPluralRule, string>> & { other: string }, options?: { locale?: string; type?: 'cardinal' | 'ordinal' }): string;
 /** Locale-aware list join (Intl.ListFormat). */
 declare function $list(items: readonly string[], options?: Intl.ListFormatOptions & { locale?: string }): string;
+/** A URL-safe slug: accents folded, spaces and punctuation collapsed to one dash, any-script letters kept. */
+declare function $slugify(text: string): string;
+/** Cut text to at most `max` code points, appending an ellipsis when shortened (never splits an emoji or CJK glyph). */
+declare function $truncate(text: string, max: number, ellipsis?: string): string;
 
 declare function $date(value: Date | number | string, options?: Intl.DateTimeFormatOptions): string;
 
