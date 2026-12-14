@@ -42,6 +42,8 @@ export interface TableClient<T extends TableDefinition<any>> {
   count(where?: Where<T>): Promise<number>;
   /** True when at least one row matches - LIMIT 1, not a full count. */
   exists(where?: Where<T>): Promise<boolean>;
+  /** The row with this single-column primary key, or null. */
+  findById(id: unknown): Promise<RowOf<T> | null>;
   aggregate(spec?: AggregateSpec<T>): Promise<Record<string, unknown>[]>;
   /** Insert, or update the row that conflicts on `conflict` (default: the
    *  primary key), atomically in one transaction. */
@@ -324,11 +326,19 @@ export function tableClient<T extends TableDefinition<any>>(name: string, getDri
     return rows.length > 0;
   };
 
+  const findById = async (id: unknown): Promise<RowOf<T> | null> => {
+    const def = definition();
+    const pk = def?.primaryKey ?? [];
+    if (pk.length !== 1) throw new Error(`data.findById('${name}'): needs a single-column primary key (this table has ${pk.length})`);
+    return findOne({ where: { [pk[0]!]: { eq: id } } as Where<T> });
+  };
+
   return {
     name,
     aggregate,
     upsert,
     exists,
+    findById,
     find,
     findOne,
     insert: insert as TableClient<T>['insert'],

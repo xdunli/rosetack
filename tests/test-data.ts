@@ -881,6 +881,23 @@ if (await sqliteAvailable()) {
   await driver.close();
 }
 
+// --- findById: single-column primary key lookup ---------------------------
+{
+  const t = defineTable('byid_items', { id: integer().primaryKey(), name: text().notNull() });
+  const composite = defineTable('byid_pairs', { a: integer().primaryKey(), b: integer().primaryKey() });
+  const driver = new MemoryDriver();
+  const db = makeDbClient(async () => driver);
+  await driver.execute(tableSql(t));
+  await driver.execute(tableSql(composite));
+  const row = await db.byid_items.insert({ name: 'one' });
+  assert((await db.byid_items.findById(row.id))?.name === 'one', 'findById returns the row by primary key');
+  assert((await db.byid_items.findById(999)) === null, 'findById returns null when absent');
+  let threw = false;
+  try { await (db.byid_pairs as any).findById(1); } catch { threw = true; }
+  assert(threw, 'findById refuses a composite primary key');
+  await driver.close();
+}
+
 for (const dir of tmpDirs) {
   try { rmSync(dir, { recursive: true, force: true }); } catch { await cleanupTmp(dir); }
 }
