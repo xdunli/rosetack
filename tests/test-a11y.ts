@@ -39,11 +39,11 @@ function check(what: string, fn: () => void): void {
 }
 
 try {
-  const bad = project('bad', `<html>
+  const bad = project('bad', `<html lang="">
 <head><title>x</title></head>
 <body>
   <img src="/a.png">
-  <iframe src="/b"></iframe>
+  <iframe title="" src="/b"></iframe>
   <div id="dup"></div><div id="dup"></div>
   <button tabindex="2">go</button>
   <input type="text">
@@ -54,6 +54,7 @@ try {
   <img alt={caption} src="/c.png">
   <input type="submit" value="send">
   <!-- <img src="/ghost.png"> <input> <div id="dup"></div> -->
+  <input aria-label="">
   <select><option>Free</option></select>
   <textarea></textarea>
   <input type="image" src="/go.png">
@@ -75,7 +76,7 @@ try {
     const imgAlt = parsed.filter((f) => f.code === 'W-A11Y-IMG-ALT');
     assert.equal(imgAlt.length, 1, 'only the alt-less img is reported');
     assert.equal(imgAlt[0]!.line, 4);
-    assert.equal(parsed.filter((f) => f.code === 'W-A11Y-INPUT-LABEL').length, 3, 'the unlabelled input, select and textarea are reported');
+    assert.equal(parsed.filter((f) => f.code === 'W-A11Y-INPUT-LABEL').length, 4, 'the unlabelled input, select and textarea are reported');
   });
   check('--strict makes the same findings a failing exit code', () => {
     const strict = run(['a11y', bad, '--strict']);

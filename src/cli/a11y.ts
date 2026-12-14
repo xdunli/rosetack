@@ -28,6 +28,8 @@ interface Attr {
   name: string;
   /** Literal value without quotes; null for a valueless attribute or an expression. */
   value: string | null;
+  /** The value is a `{...}` expression (present, but unknowable statically). */
+  dynamic: boolean;
   start: number;
   end: number;
 }
@@ -76,6 +78,7 @@ function readAttrs(src: string, from: number): { attrs: Attr[]; end: number } | 
     if (i === nameStart) { i++; continue; }
     const name = src.slice(nameStart, i);
     let value: string | null = null;
+    let dynamic = false;
     let j = i;
     while (j < src.length && /\s/.test(src[j]!)) j++;
     if (src[j] === '=') {
@@ -95,6 +98,7 @@ function readAttrs(src: string, from: number): { attrs: Attr[]; end: number } | 
           else if (src[k] === '}') { depth--; if (depth === 0) { k++; break; } }
         }
         value = null;
+        dynamic = true;
         i = k;
       } else {
         const start = j;
@@ -105,7 +109,7 @@ function readAttrs(src: string, from: number): { attrs: Attr[]; end: number } | 
     } else {
       i = j;
     }
-    attrs.push({ name, value, start: nameStart, end: i });
+    attrs.push({ name, value, dynamic, start: nameStart, end: i });
   }
   return null;
 }
@@ -151,6 +155,15 @@ const attr = (tag: Tag, name: string): Attr | undefined =>
 
 const hasAttr = (tag: Tag, name: string): boolean => !!attr(tag, name);
 
+/** A present, non-empty attribute: `title=""` and a bare `aria-label` are
+ *  present but name nothing, so a screen reader never announces them. */
+const hasUsable = (tag: Tag, name: string): boolean => {
+  const hit = attr(tag, name);
+  if (!hit) return false;
+  if (hit.dynamic) return true;
+  return hit.value !== null && hit.value.trim() !== '';
+};
+
 function literal(tag: Tag, name: string): string | null {
   const hit = attr(tag, name);
   return hit && hit.value !== null ? hit.value : null;
@@ -189,12 +202,12 @@ export function auditA11y(source: string, file: string): A11yFinding[] {
       add('W-A11Y-IMG-ALT', '<img> has no alt attribute', tag.start,
         'set alt="a description", or alt="" for a purely decorative image');
     }
-    if (tag.name === 'iframe' && !hasAttr(tag, 'title')) {
-      add('W-A11Y-IFRAME-TITLE', '<iframe> has no title attribute', tag.start,
+    if (tag.name === 'iframe' && !hasUsable(tag, 'title')) {
+      add('W-A11Y-IFRAME-TITLE', '<iframe> has no usable title attribute', tag.start,
         'give the frame a short title so a screen reader can name it');
     }
-    if (tag.name === 'html' && !hasAttr(tag, 'lang')) {
-      add('W-A11Y-HTML-LANG', '<html> has no lang attribute', tag.start,
+    if (tag.name === 'html' && !hasUsable(tag, 'lang')) {
+      add('W-A11Y-HTML-LANG', '<html> has no usable lang attribute', tag.start,
         'set lang="en" (or the page language) on the root element');
     }
     const id = literal(tag, 'id');
@@ -233,7 +246,7 @@ export function auditA11y(source: string, file: string): A11yFinding[] {
       }
       if (['hidden', 'submit', 'reset', 'button'].includes(type)) continue;
     }
-    if (hasAttr(tag, 'aria-label') || hasAttr(tag, 'aria-labelledby')) continue;
+    if (hasUsable(tag, 'aria-label') || hasUsable(tag, 'aria-labelledby')) continue;
     if (labelSpans.some((s) => tag.start > s.start && tag.start < s.end)) continue;
     const id = literal(tag, 'id');
     if (id && labelled.has(id)) continue;
