@@ -776,6 +776,8 @@ assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifec
   assert(rt.$truncate('abc', 4) === 'abc', '$truncate leaves short text alone');
   assert([...rt.$truncate('😀😀😀', 2)].length === 2, '$truncate counts code points, never splitting an emoji');
   assert(rt.$truncate('abcdef', 4, '...') === 'a...', '$truncate honours a custom ellipsis');
+  assert(rt.$truncate('abcdef', 2, '...') === '..', '$truncate never exceeds max when the ellipsis is longer than it');
+  assert(rt.$truncate('abcdef', 0) === '', '$truncate returns nothing at max 0');
   console.log('ok - $plural, $list, $slugify and $truncate behave');
 }
 

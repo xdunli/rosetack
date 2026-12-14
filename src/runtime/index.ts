@@ -3400,9 +3400,13 @@ export function $slugify(text: string): string {
  *  is one character and never split in half. */
 export function $truncate(text: string, max: number, ellipsis = '…'): string {
   const chars = [...String(text ?? '')];
+  if (max <= 0) return '';
   if (chars.length <= max) return chars.join('');
-  const keep = Math.max(0, max - ellipsis.length);
-  return chars.slice(0, keep).join('') + ellipsis;
+  const marks = [...ellipsis];
+  // No room for the whole ellipsis: keep the marker, cut it to max, never
+  // exceed the budget the caller asked for.
+  if (marks.length >= max) return marks.slice(0, max).join('');
+  return chars.slice(0, max - marks.length).join('') + ellipsis;
 }
 
 export function $num(value: number, options?: Intl.NumberFormatOptions): string {
