@@ -6548,6 +6548,14 @@ function compileTemplate(
       // `<input value={x}>` - the expression is an ATTRIBUTE value, so the text before it
       // ends with `name=`.
       const attrMatch = openTagAt(src, earliest.index) ? (/([\w-]+)=\s*$/.exec(before) ?? null) : null;
+      // `{...props}` on an HTML element: the attribute names are unknown at
+      // compile time, so no marker can hydrate them. Components accept it.
+      if (!attrMatch && openTagAt(src, earliest.index) && trimmed.startsWith('...')) {
+        throw new RoseError('E-TEMPLATE', `${sourceFilePath}: spread attributes ({...props}) are not supported on HTML elements`, {
+          file: sourceFilePath,
+          hint: 'list the attributes (<div id={p.id} class={p.cls}>), or pass the object to a component: <Card {...props} />',
+        });
+      }
       if (attrMatch) {
         const lit = before.slice(0, before.length - attrMatch[0].length);
         if (lit) result += emitChunk(lit, acc, closes, scope);
@@ -6901,6 +6909,15 @@ function emitRawChunk(text: string, acc: string, closes: string, scope: string |
  * inside a quoted value splices in escaped text.
  */
 function emitOpenTag(openTag: string, acc: string, closes: string, scope: string | null): string {
+  // `{...props}` is a component-props feature. On a plain HTML element the
+  // attribute names are unknown at compile time, so no marker can be minted for
+  // them and the value cannot hydrate - reject it with a real message instead
+  // of emitting `esc(...props)`, which is not JavaScript.
+  if (/\{\s*\.\.\./.test(openTag)) {
+    throw new RoseError('E-TEMPLATE', 'spread attributes ({...props}) are not supported on HTML elements', {
+      hint: 'list the attributes (<div id={p.id} class={p.cls}>), or pass the object to a component: <Card {...props} />',
+    });
+  }
   const spans = templateExprSpans(openTag);
   if (spans.length === 0) return emitChunk(openTag, acc, closes, scope);
   let code = `${acc} += `;

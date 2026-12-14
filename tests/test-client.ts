@@ -1107,6 +1107,11 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   const noBranch = await compiledThorn('<script>\nconst p = Promise.resolve(1);\n</script>\n{#await p}\n<p>pending</p>\n{/await}\n');
   assert(noBranch.ssr.includes('__rvawait') && !noBranch.ssr.includes('{#await'),
     'a branch-less await block compiles to its pending body');
+  // A spread on an HTML element has no attribute names to hydrate: a clear error.
+  let spreadErr: unknown;
+  try { await compiledThorn('<script>\nlet p = $state({ id: "x" });\n</script>\n<div {...p}>s</div>\n'); } catch (err) { spreadErr = err; }
+  assert(spreadErr instanceof RoseError && /spread attributes/.test((spreadErr as Error).message),
+    'a spread on an HTML element is a clear error');
   // {@debug a, b} logs an ARRAY: an object literal would turn a callified read
   // into a method shorthand `{ a() }`, which does not parse.
   const dbg = await compiledThorn('<script>\nlet a = $state(1);\nlet b = $state(2);\n</script>\n{@debug a, b}\n<p>{a}</p>\n');
