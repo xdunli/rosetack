@@ -213,6 +213,13 @@ substring - `%` and `_` in the term match themselves:
 await $db.posts.find({ where: { title: { contains: '50%' } } }); // not a wildcard
 ```
 
+`$db.<table>.exists(where?)` answers whether any row matches with a single
+`LIMIT 1` query - cheaper than `count(where) > 0` when you only need the boolean:
+
+```ts
+if (await $db.users.exists({ email: { eq: addr } })) { ... }
+```
+
 ## Upsert
 
 `upsert(values, { conflict })` inserts, or updates the row that conflicts on
