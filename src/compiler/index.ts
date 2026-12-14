@@ -5574,6 +5574,19 @@ function assertKnownDirectives(template: string, filePath: string): void {
   while ((note = COMMENT_RE.exec(template))) rawRanges.push([note.index, note.index + note[0].length]);
   rawRanges.sort((a, b) => a[0] - b[0]);
   const inRaw = (idx: number): boolean => rawRanges.some(([s, e]) => idx >= s && idx < e);
+  // {@word ...} template directives: only the known four exist. An unknown
+  // one used to slip through and produce a cryptic esbuild error.
+  const AT_RE = /\{@(\w+)/g;
+  let am: RegExpExecArray | null;
+  while ((am = AT_RE.exec(template))) {
+    if (inRaw(am.index)) continue;
+    if (!['html', 'debug', 'const', 'render'].includes(am[1]!)) {
+      throw new RoseError('E-TEMPLATE', `${filePath}: unknown directive {@${am[1]}}`, {
+        file: filePath, line: lineAt(template, am),
+        hint: 'the directives are {@html expr}, {@debug a, b}, {@const name = expr} and {@render snippet(args)}',
+      });
+    }
+  }
   const DIRECTIVE_RE = /\{([:/])(\w+)\}/g;
   let m: RegExpExecArray | null;
   while ((m = DIRECTIVE_RE.exec(template))) {

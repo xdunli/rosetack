@@ -1124,6 +1124,10 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   try { await compiledThorn('{/if}' + String.fromCharCode(10)); } catch (err) { strayErr = err; }
   assert(strayErr instanceof RoseError && /closes nothing/.test((strayErr as Error).message),
     'a stray {/if} is an error, not silently dropped');
+  let directiveErr: unknown;
+  try { await compiledThorn('{@unknown x}' + String.fromCharCode(10)); } catch (err) { directiveErr = err; }
+  assert(directiveErr instanceof RoseError && /unknown directive/.test((directiveErr as Error).message),
+    'an unknown {@directive} is a clear error');
   // {@debug a, b} logs an ARRAY: an object literal would turn a callified read
   // into a method shorthand `{ a() }`, which does not parse.
   const dbg = await compiledThorn('<script>\nlet a = $state(1);\nlet b = $state(2);\n</script>\n{@debug a, b}\n<p>{a}</p>\n');
