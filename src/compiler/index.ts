@@ -3282,7 +3282,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // object the state holds.
   let bindUsesPath = false;
   const bindExpanded = wired.template.replace(
-    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight|offsetWidth|offsetHeight|scrollTop|scrollLeft)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
+    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight|offsetWidth|offsetHeight|scrollTop|scrollLeft|currentTime|duration|paused|volume|muted|playbackRate|indeterminate)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
     (whole, kind: string, root: string, tail: string, offset: number, str: string) => {
       const tagStart = str.lastIndexOf('<', offset);
       const tagText = tagStart >= 0 ? str.slice(tagStart, offset) : '';
@@ -3342,6 +3342,29 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
           return ` checked={${rowRead}} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
         }
         return ` value={${rowRead}} data-on-input={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
+      }
+      if (kind === 'currentTime' || kind === 'duration' || kind === 'paused' || kind === 'volume' || kind === 'muted' || kind === 'playbackRate' || kind === 'indeterminate') {
+        // Properties of a media element (or a checkbox's indeterminate flag):
+        // the runtime owns the element side, the state mirrors it.
+        const media = /^<(audio|video)\b/i.test(tagText);
+        if (!media && !(kind === 'indeterminate' && /^<input\b/i.test(tagText))) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind} is only for ${kind === 'indeterminate' ? '<input>' : '<audio> / <video>'}`, {
+            file: filePath, line: lineOf(str, offset), hint: 'the browser owns this property - bind it on the element that has it',
+          });
+        }
+        if (tagName && compNames.has(tagName)) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind} is only for an element`, {
+            file: filePath, line: lineOf(str, offset),
+          });
+        }
+        const setterM = setterNames.get(name);
+        if (!setterM) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind}={${name}} must name a $state declaration`, {
+            file: filePath, line: lineOf(str, offset), hint: `declare it first: let ${name} = $state(...)`,
+          });
+        }
+        const suffix = kind.replace(/[A-Z]/g, (c2) => '-' + c2.toLowerCase());
+        return ` data-bind-prop-${suffix}="${isComponent ? `__ik(${JSON.stringify(`${scopeKey}:${name}`)})` : name}"`;
       }
       if (kind === 'scrollTop' || kind === 'scrollLeft') {
         // Two-way property binding: the runtime seeds the element from the

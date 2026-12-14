@@ -2205,6 +2205,29 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   }
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  const [vol, setVol] = rt.state('media-vol', 1);
+  const host = document.createElement('div');
+  const el = document.createElement('video');
+  el.setAttribute('data-bind-prop-volume', 'media-vol');
+  host.appendChild(el);
+  document.body.appendChild(host);
+  const cleanup = rt.wire(host, []);
+  try {
+    setVol(0.5);
+    await tick();
+    assert(el.volume === 0.5, 'bind:volume writes a state change into the media element');
+    el.volume = 0.25;
+    el.dispatchEvent(new dom.window.Event('volumechange'));
+    await tick();
+    assert(vol() === 0.25, 'bind:volume mirrors the media element back into state');
+  } finally {
+    cleanup();
+    host.remove();
+  }
+}
+
 // --- two separately-bundled runtime copies must share one state --- This is the property
 // route-scoped inlining rests on: every per-page bundle carries its own copy of the …
 {

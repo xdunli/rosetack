@@ -779,7 +779,7 @@ interface EachRow {
 }
 // A row may only be reused when its rendered html is byte-identical - and even then, a row
 // carrying wiring that cannot survive node reuse must be rebuilt.
-const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-bind-size|data-transition|data-animate|data-rosetack-c|data-bind-scroll|data-rv-island/;
+const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-bind-size|data-transition|data-animate|data-rosetack-c|data-bind-scroll|data-bind-prop|data-rv-island/;
 const EACH_HTML_NORM = (h: string): string => h.replace(/\u27e6\/?[a-z]+:\d+(?::\d+)?\u27e7/g, '').replace(/data-b\d+/g, 'data-b');
 const normHtml = (row: EachRow): string => (row.norm ??= EACH_HTML_NORM(row.html));
 
@@ -1998,6 +1998,53 @@ function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHe
       el.addEventListener('scroll', onScroll, { passive: true });
       stops.push(() => el.removeEventListener('scroll', onScroll));
       stops.push($effect(() => { el[kind] = read(); }));
+    }
+    created.push(() => stops.forEach((stop) => stop()));
+  }
+
+  const MEDIA_BINDS: ReadonlyArray<{ suffix: string; prop: 'currentTime' | 'duration' | 'paused' | 'volume' | 'muted' | 'playbackRate' | 'indeterminate'; events: string[] }> = [
+    { suffix: 'current-time', prop: 'currentTime', events: ['timeupdate', 'seeked'] },
+    { suffix: 'duration', prop: 'duration', events: ['durationchange', 'loadedmetadata'] },
+    { suffix: 'paused', prop: 'paused', events: ['play', 'pause'] },
+    { suffix: 'volume', prop: 'volume', events: ['volumechange'] },
+    { suffix: 'muted', prop: 'muted', events: ['volumechange'] },
+    { suffix: 'playback-rate', prop: 'playbackRate', events: ['ratechange'] },
+    { suffix: 'indeterminate', prop: 'indeterminate', events: ['change'] },
+  ];
+  type PropEl = HTMLMediaElement & { indeterminate?: boolean };
+  type PropName = (typeof MEDIA_BINDS)[number]['prop'];
+  const propBound: Array<{ el: PropEl; prop: PropName; events: string[]; key: string }> = [];
+  for (const spec of MEDIA_BINDS) {
+    for (const el of scan<HTMLElement>(`[data-bind-prop-${spec.suffix}]`)) {
+      if (islandSkip && el.closest('[data-rv-island]')) continue;
+      const key = el.getAttribute(`data-bind-prop-${spec.suffix}`);
+      if (key) propBound.push({ el: el as PropEl, prop: spec.prop, events: spec.events, key });
+    }
+  }
+  if (propBound.length > 0) {
+    // Media and checkbox PROPERTIES (currentTime, duration, volume, ...): the
+    // element is the source, the state mirrors it, and a state change made
+    // elsewhere writes back. `paused` has no setter - play()/pause() instead.
+    const stops: Cleanup[] = [];
+    for (const { el, prop, events, key } of propBound) {
+      const current = (): number | boolean => (el as unknown as Record<string, unknown>)[prop] as number | boolean;
+      const read = state<number | boolean>(key, current())[0];
+      if (typeof current() !== 'number' || !Number.isNaN(current() as number)) setState(key, current());
+      for (const ev of events) {
+        const on = () => setState(key, current());
+        el.addEventListener(ev, on);
+        stops.push(() => el.removeEventListener(ev, on));
+      }
+      if (prop === 'duration') continue; // read-only
+      if (prop === 'paused') {
+        stops.push($effect(() => {
+          const want = Boolean(read());
+          if (want && !el.paused) el.pause();
+          else if (!want && el.paused) void el.play().catch(() => {});
+        }));
+      } else {
+        stops.push($effect(() => { (el as unknown as Record<string, unknown>)[prop] = read(); }));
+      }
     }
     created.push(() => stops.forEach((stop) => stop()));
   }

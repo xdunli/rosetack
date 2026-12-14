@@ -1066,6 +1066,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
   let boxW = $state(0);
   let boxH = $state(0);
   let topY = $state(0);
+  let boxInd = $state(false);
   $inspect(q());
   let hits = $data(async () => {
     const rows = [{ title: 'alpha', body: 'one <strong>bold</strong> word' }, { title: 'beta', body: 'two <em>tilted</em> words' }];
@@ -1090,6 +1091,7 @@ fs.writeFileSync(path.join(bugDir, 'src', 'pages', 'index.rose'), `<script>
 <input type="file" bind:files={picked}>
 <div bind:clientWidth={boxW} bind:offsetHeight={boxH}>box</div>
 <div bind:scrollTop={topY}>scroller</div>
+<input type="checkbox" bind:indeterminate={boxInd}>
 <p>{@html hits()[0]?.body ?? ''}</p>
 <ul>{#each hits() as h}<li>{@html h.body}</li>{/each}</ul>
 <form method="GET" action="/">
@@ -1143,6 +1145,7 @@ assert(text(q1.html).includes('42'), '$state.snapshot compiles to its plain argu
 assert(/<input type="file"[^>]*data-on-change/.test(q1.html), 'bind:files wires a change handler and writes no value back');
 assert(q1.html.includes('data-bind-size-clientWidth="boxW"') && q1.html.includes('data-bind-size-offsetHeight="boxH"'), 'size bindings render one hook per kind, both on one element');
 assert(q1.html.includes('data-bind-scroll-top="topY"'), 'bind:scrollTop renders the two-way scroll hook');
+assert(q1.html.includes('data-bind-prop-indeterminate="boxInd"'), 'bind:indeterminate renders the property hook');
 assert((q1.head ?? []).join('').includes('<title>term: alpha - RoseTack</title>'), 'a template literal inside a template expression compiles (it used to emit `term: $alpha`)');
 assert((q1.head ?? []).join('').includes('<style>.hit { color: #2e7d32; }</style>'), 'a head-level <style> reaches the rendered document (the merge used to drop it)');
 assert((q1.head ?? []).join('').includes('application/ld+json'), 'a JSON-LD data block reaches the rendered document');
