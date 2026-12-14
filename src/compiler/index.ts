@@ -5587,6 +5587,14 @@ function assertKnownDirectives(template: string, filePath: string): void {
       });
     }
   }
+  // {#if} with no condition compiles to `if ()` - a cryptic esbuild error.
+  const emptyIf = /(?:\{#if|\{:else\s+if)\s*\}/.exec(template);
+  if (emptyIf && !inRaw(emptyIf.index)) {
+    throw new RoseError('E-TEMPLATE', `${filePath}: {#if} needs a condition`, {
+      file: filePath, line: lineAt(template, emptyIf),
+      hint: 'write {#if cond} ... {/if}',
+    });
+  }
   const DIRECTIVE_RE = /\{([:/])(\w+)\}/g;
   let m: RegExpExecArray | null;
   while ((m = DIRECTIVE_RE.exec(template))) {
