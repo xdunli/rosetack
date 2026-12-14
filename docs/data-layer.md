@@ -220,6 +220,13 @@ await $db.posts.find({ where: { title: { contains: '50%' } } }); // not a wildca
 if (await $db.users.exists({ email: { eq: addr } })) { ... }
 ```
 
+`$db.<table>.findById(id)` is the single-column primary-key lookup (it
+refuses a composite key):
+
+```ts
+const user = await $db.users.findById(7); // the row, or null
+```
+
 ## Upsert
 
 `upsert(values, { conflict })` inserts, or updates the row that conflicts on
