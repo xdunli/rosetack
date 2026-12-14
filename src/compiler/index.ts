@@ -3329,6 +3329,17 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
       if (kind === 'files') {
         // A file input cannot be written back: the DOM owns its FileList. The
         // binding is one-way out - change sets the state, nothing sets the input.
+        if (tagName && compNames.has(tagName)) {
+          // A component wrapping a file input at its CALL SITE: pass the value
+          // in and the setter out, exactly like bind:value on a component.
+          const setterC = setterNames.get(name);
+          if (!setterC) {
+            throw new RoseError('E-TEMPLATE', `${filePath}: bind:files={${name}} must name a $state declaration`, {
+              file: filePath, line: lineOf(str, offset), hint: 'declare it first: let files = $state(null)',
+            });
+          }
+          return ` files={${name}()} __live-files={${name}} onFilesChange={${setterC}}`;
+        }
         if (!/^<input[\s>]/i.test(tagText)) {
           throw new RoseError('E-TEMPLATE', `${filePath}: bind:files is only for <input type="file">`, {
             file: filePath, line: lineOf(str, offset), hint: 'the browser owns the FileList of a file input - bind it there, or read the files from a change handler',
