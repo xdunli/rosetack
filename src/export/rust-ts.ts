@@ -257,6 +257,32 @@ function rustTypeName(name: string): string {
   return name.replace(/[^A-Za-z0-9]/g, '');
 }
 
+/**
+ * The Rust enum variant for one string-literal union member - the ONE spelling
+ * both the declaration and every `matches!` comparison must use, or the crate
+ * names a variant that does not exist.
+ *
+ * `'1.5' | '2.0'` is the case that broke a whole kernel build: cleaned to
+ * `1_5`, a variant may not start with a digit (`error: expected identifier,
+ * found 1_5`). Such a literal gets an `N` prefix. A literal with no ASCII
+ * alphanumerics at all (`'·'`) keeps its code points, because falling back to
+ * a constant name would make two different literals collide into one variant
+ * that the comparison side cannot tell apart.
+ */
+function unionVariantName(lit: string): string {
+  const cleaned = lit.replace(/[^A-Za-z0-9]/g, '_');
+  let name = cleaned;
+  if (!/[A-Za-z0-9]/.test(cleaned)) {
+    name = 'U' + [...lit].map((c) => '_' + c.codePointAt(0)!.toString(16)).join('');
+  } else if (cleaned[0] >= '0' && cleaned[0] <= '9') {
+    name = 'N' + cleaned;
+  }
+  name = name.charAt(0).toUpperCase() + name.slice(1);
+  // A variant may not be `Self`, nor a bare `_`.
+  if (name === 'Self' || /^_+$/.test(name)) name = 'V' + name;
+  return name;
+}
+
 function rustStr(s: string): string {
   let out = '"';
   for (const c of s) {
@@ -1189,10 +1215,10 @@ function enumCompare(l: import('typescript').Expression, r: import('typescript')
       return inner.kind === T.SyntaxKind.StringLiteral && (inner as import('typescript').StringLiteral).text === lit;
     });
     if (!ok) return null;
-    const variant = lit.replace(/[^A-Za-z0-9]/g, '_');
+    const variant = unionVariantName(lit);
     // The original literal is what the VALUE carries (serde renames the
     // variant to it); the variant name is what the Rust enum calls it.
-    return { name, enumTy, lit: variant.charAt(0).toUpperCase() + variant.slice(1), raw: lit };
+    return { name, enumTy, lit: variant, raw: lit };
   };
   const hit = asPair(l, r);
   if (hit) {
@@ -5730,10 +5756,7 @@ function transpileUnionAlias(node: import('typescript').TypeAliasDeclaration, ct
     if (l.kind !== T.SyntaxKind.StringLiteral) return null;
     lits.push((l as import('typescript').StringLiteral).text);
   }
-  const variantName = (v: string): string => {
-    const cleaned = v.replace(/[^A-Za-z0-9]/g, '_');
-    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-  };
+  const variantName = unionVariantName;
   const lines: string[] = [];
   lines.push('#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]');
   lines.push(`pub enum ${name} {`);
