@@ -779,7 +779,7 @@ interface EachRow {
 }
 // A row may only be reused when its rendered html is byte-identical - and even then, a row
 // carrying wiring that cannot survive node reuse must be rebuilt.
-const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-bind-size|data-transition|data-animate|data-rosetack-c|data-rv-island/;
+const EACH_REUSE_FORBID = /data-on-|data-use|data-bind-this|data-bind-size|data-transition|data-animate|data-rosetack-c|data-bind-scroll|data-rv-island/;
 const EACH_HTML_NORM = (h: string): string => h.replace(/\u27e6\/?[a-z]+:\d+(?::\d+)?\u27e7/g, '').replace(/data-b\d+/g, 'data-b');
 const normHtml = (row: EachRow): string => (row.norm ??= EACH_HTML_NORM(row.html));
 
@@ -1977,6 +1977,29 @@ function wireRoots(roots: Node[], closes: Array<unknown>, scope: unknown, ownsHe
       window.addEventListener('resize', onWinResize);
       created.push(() => window.removeEventListener('resize', onWinResize));
     }
+  }
+
+  const scrollBound: Array<{ el: HTMLElement; kind: 'scrollTop' | 'scrollLeft'; key: string }> = [];
+  for (const [suffix, kind] of [['top', 'scrollTop'], ['left', 'scrollLeft']] as const) {
+    for (const el of scan<HTMLElement>(`[data-bind-scroll-${suffix}]`)) {
+      if (islandSkip && el.closest('[data-rv-island]')) continue;
+      const key = el.getAttribute(`data-bind-scroll-${suffix}`);
+      if (key) scrollBound.push({ el, kind, key });
+    }
+  }
+  if (scrollBound.length > 0) {
+    // bind:scrollTop / bind:scrollLeft: seed the element from the state,
+    // mirror scrolling back into it, and follow state changes made elsewhere.
+    const stops: Cleanup[] = [];
+    for (const { el, kind, key } of scrollBound) {
+      const read = state<number>(key, 0)[0];
+      el[kind] = read();
+      const onScroll = () => setState(key, el[kind]);
+      el.addEventListener('scroll', onScroll, { passive: true });
+      stops.push(() => el.removeEventListener('scroll', onScroll));
+      stops.push($effect(() => { el[kind] = read(); }));
+    }
+    created.push(() => stops.forEach((stop) => stop()));
   }
 
   const trans = scan<HTMLElement>('[data-transition]');

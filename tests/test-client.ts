@@ -2182,6 +2182,29 @@ assert(shell.status === 200 && shell.html.includes('Please sign in'), 'without a
   assert(logs[0]?.[0] === '[inspect]' && logs[0]?.[1] === 0 && logs[1]?.[1] === 1, '$inspect logs the initial and the changed value');
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  const [pos, setPos] = rt.state('scroll-pos', 0);
+  const host = document.createElement('div');
+  const el = document.createElement('div');
+  el.setAttribute('data-bind-scroll-top', 'scroll-pos');
+  host.appendChild(el);
+  document.body.appendChild(host);
+  const cleanup = rt.wire(host, []);
+  try {
+    el.scrollTop = 40;
+    el.dispatchEvent(new dom.window.Event('scroll'));
+    await tick();
+    assert(pos() === 40, 'bind:scrollTop mirrors the element scroll into state');
+    setPos(10);
+    await tick();
+    assert(el.scrollTop === 10, 'bind:scrollTop mirrors a state change back into the element');
+  } finally {
+    cleanup();
+    host.remove();
+  }
+}
+
 // --- two separately-bundled runtime copies must share one state --- This is the property
 // route-scoped inlining rests on: every per-page bundle carries its own copy of the …
 {

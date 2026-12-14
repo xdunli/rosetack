@@ -1861,7 +1861,7 @@ function clientEvidence(input: {
     add('a two-way binding (bind:)', usageLoc(filePath, source, /\sbind:(?:value|checked|group|open)\s*=/));
   }
   if (/\sdata-bind-this=/.test(template)) add('a template ref (bind:this)', usageLoc(filePath, source, /\sbind:this\s*=/));
-  if (/\sdata-bind-size-/.test(template)) add('a size binding (bind:clientWidth)', usageLoc(filePath, source, /\sbind:(?:clientWidth|clientHeight|offsetWidth|offsetHeight)\s*=/));
+  if (/\sdata-bind-size-/.test(template)) add('a size binding (bind:clientWidth)', usageLoc(filePath, source, /\sbind:(?:clientWidth|clientHeight|offsetWidth|offsetHeight|scrollTop|scrollLeft)\s*=/));
   if (/\sdata-use=/.test(template)) add('a directive (use:)', usageLoc(filePath, source, /\suse:[\w-]+/));
   if (/\sdata-transition=/.test(template)) add('a transition', usageLoc(filePath, source, /\s(?:transition|in|out):[\w-]+/));
   if (/\sdata-animate=/.test(template)) add('an animation', usageLoc(filePath, source, /\sanimate:[\w-]+/));
@@ -3282,7 +3282,7 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
   // object the state holds.
   let bindUsesPath = false;
   const bindExpanded = wired.template.replace(
-    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight|offsetWidth|offsetHeight)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
+    /\sbind:(value|checked|this|open|files|clientWidth|clientHeight|offsetWidth|offsetHeight|scrollTop|scrollLeft)\s*=\s*\{([\w$]+)(?:\(\))?((?:\.[\w$]+(?:\(\))?)*)\}/g,
     (whole, kind: string, root: string, tail: string, offset: number, str: string) => {
       const tagStart = str.lastIndexOf('<', offset);
       const tagText = tagStart >= 0 ? str.slice(tagStart, offset) : '';
@@ -3342,6 +3342,26 @@ if (!__seeded_${d.name}) { const __v_${d.name} = await $data(${fn}); set${capita
           return ` checked={${rowRead}} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
         }
         return ` value={${rowRead}} data-on-input={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})} data-on-change={__rhreg(${JSON.stringify(rhKeyPrefix)}, ${writeRow})}`;
+      }
+      if (kind === 'scrollTop' || kind === 'scrollLeft') {
+        // Two-way property binding: the runtime seeds the element from the
+        // state, listens to scroll, and writes the state back. A component tag
+        // has no scroll position of its own.
+        if (tagName && compNames.has(tagName)) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind} is only for an element`, {
+            file: filePath, line: lineOf(str, offset), hint: 'bind scroll on the element that scrolls, or expose a prop the component writes',
+          });
+        }
+        const setterS = setterNames.get(name);
+        if (!setterS) {
+          throw new RoseError('E-TEMPLATE', `${filePath}: bind:${kind}={${name}} must name a $state declaration`, {
+            file: filePath, line: lineOf(str, offset), hint: 'declare it first: let top = $state(0)',
+          });
+        }
+        const suffix = kind === 'scrollTop' ? 'top' : 'left';
+        return isComponent
+          ? ` data-bind-scroll-${suffix}={__ik(${JSON.stringify(`${scopeKey}:${name}`)})}`
+          : ` data-bind-scroll-${suffix}="${name}"`;
       }
       if (kind === 'clientWidth' || kind === 'clientHeight' || kind === 'offsetWidth' || kind === 'offsetHeight') {
         // Element size is measured, never written back: the runtime observes
