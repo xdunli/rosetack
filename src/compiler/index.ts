@@ -2556,6 +2556,28 @@ function parseLimit(rawScript: string, filePath: string): { window: number; max:
  * Directives that legitimately repeat (on:, class:, style:, use:, let:,
  * transition:, animate:, in:, out:) and spreads are left alone.
  */
+/**
+ * `$state.snapshot(x)` exists to strip a state proxy; rosetack state holds
+ * plain values, so the call is the identity and compiles to its argument.
+ * The needle is removed (not replaced by a paren) so the call's own parens
+ * stay balanced: `$state.snapshot(obj)` becomes `(obj)`. Occurrences inside
+ * strings and comments are left alone via the masked copy.
+ */
+function rewriteStateSnapshot(source: string): string {
+  const NEEDLE = '$state.snapshot';
+  if (!source.includes(NEEDLE)) return source;
+  const masked = maskCommentsAndStrings(source);
+  let out = '';
+  let pos = 0;
+  let i = masked.indexOf(NEEDLE);
+  while (i >= 0) {
+    out += source.slice(pos, i);
+    pos = i + NEEDLE.length;
+    i = masked.indexOf(NEEDLE, pos);
+  }
+  return out + source.slice(pos);
+}
+
 function assertUniqueAttributes(template: string, filePath: string): void {
   // Code and comments are not markup: a tag-shaped string inside <script>,
   // <style> or <!-- --> must not be parsed as one. Ranges keep the offsets
@@ -2673,6 +2695,7 @@ export async function compileComponent(filePath: string, publicDir: string, scop
   // The comment form (`// #ifdef target` ... `// #endif`) reaches the parts a template
   // block cannot: `<script>` and `<style>`.
   source = resolveCommentBlocks(source, 'web', [], filePath);
+  source = rewriteStateSnapshot(source);
 
   if (isApi) {
     const rawScript = splitScriptBlocks(source).script;

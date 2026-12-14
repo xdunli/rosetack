@@ -36,6 +36,12 @@ interface Store<T> {
 
 /** Declare reactive state. Server-rendered into the document, resumed by the client with zero hydration. */
 declare function $state<T>(initial: T): Getter<T>;
+declare namespace $state {
+  /** `$state.raw(x)` is plain state here - rosetack state is never deep-proxied. */
+  function raw<T>(initial: T): Getter<T>;
+  /** A plain copy for code that expects a proxy to strip; rosetack state is already plain, so this returns the value. */
+  function snapshot<T>(value: T): T;
+}
 
 /** Write reactive state by key - the same write the generated setter performs. */
 declare function $setState<T>(key: string, value: T): void;
@@ -47,6 +53,10 @@ declare function $setState<T>(key: string, value: T): void;
  * (bare state reads are callified at compile time), so it checks as `any`.
  */
 declare function $derived(expr: any): Getter<any>;
+declare namespace $derived {
+  /** `$derived.by(fn)` derives the value of fn() - the function form of `$derived(expr)`. */
+  function by<T>(fn: () => T): Getter<T>;
+}
 
 /** Like $state, but every write mirrors to localStorage (JSON, `rosetack:` prefix) and boot re-seeds from it. */
 declare function $persist<T>(initial: T): Getter<T>;
