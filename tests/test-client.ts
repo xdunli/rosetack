@@ -807,6 +807,30 @@ assert(lifeAbout.html.includes('mount ticks'), 'the about page renders the lifec
   assert(!fired, '$timeout does not fire after cancel');
 }
 
+{
+  const rt = await import('../src/runtime/index.js');
+  const g = globalThis as any;
+  // matchMedia isES not in jsdom by default: stub one we can flip.
+  const saved = g.window;
+  const listeners: Array<() => void> = [];
+  let matches = false;
+  const mql = {
+    get matches() { return matches; },
+    addEventListener: (_t: string, fn: () => void) => listeners.push(fn),
+    removeEventListener: () => {},
+  };
+  g.window = { ...(saved ?? {}), matchMedia: () => mql };
+  try {
+    const narrow = rt.$matchMedia('(max-width: 600px)');
+    assert(narrow() === false, '$matchMedia reads the initial match state');
+    matches = true;
+    for (const fn of listeners) fn();
+    assert(narrow() === true, '$matchMedia updates when the query flips');
+  } finally {
+    if (saved === undefined) delete g.window; else g.window = saved;
+  }
+}
+
 const rt = await import('../src/runtime/index.js');
 const order: string[] = [];
 rt.onMount(() => order.push('a'));

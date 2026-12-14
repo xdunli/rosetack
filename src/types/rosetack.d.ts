@@ -265,6 +265,8 @@ declare function onCleanup(fn: () => void): void;
 declare function $interval(fn: () => void, ms: number): () => void;
 /** setTimeout cleared on unmount; the result cancels it. */
 declare function $timeout(fn: () => void, ms: number): () => void;
+/** A reactive matchMedia: the getter is true while the query matches. */
+declare function $matchMedia(query: string): () => boolean;
 declare function $debounce<A extends unknown[]>(fn: (...args: A) => void, ms: number): ((...args: A) => void) & { cancel(): void; flush(): void };
 /** Throttle calls to at most one per window (cancel on the result). */
 declare function $throttle<A extends unknown[]>(fn: (...args: A) => void, ms: number): ((...args: A) => void) & { cancel(): void };

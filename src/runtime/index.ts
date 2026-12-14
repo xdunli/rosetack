@@ -354,6 +354,36 @@ export function $timeout(fn: () => void, ms: number): () => void {
   return clear;
 }
 
+let mediaSeq = 0;
+/**
+ * A reactive `matchMedia`: the returned getter is true while the query matches,
+ * and re-renders when it flips (a resize, a rotation). The listener is removed
+ * on unmount. On the server it is a constant false (there is no viewport).
+ *
+ *   let narrow = $matchMedia('(max-width: 600px)');
+ *   {#if narrow()}...{/if}
+ */
+export function $matchMedia(query: string): () => boolean {
+  if (typeof window === 'undefined' || typeof (window as any).matchMedia !== 'function') return () => false;
+  const mql = (window as any).matchMedia(query) as {
+    matches: boolean;
+    addEventListener?: (t: string, fn: () => void) => void;
+    removeEventListener?: (t: string, fn: () => void) => void;
+    addListener?: (fn: () => void) => void;
+    removeListener?: (fn: () => void) => void;
+  };
+  const [get, set] = state<boolean>('__rv_media_' + (++mediaSeq), mql.matches);
+  const onChange = (): void => set(mql.matches);
+  // addEventListener is the standard API; addListener is the older Safari one.
+  if (mql.addEventListener) mql.addEventListener('change', onChange);
+  else mql.addListener?.(onChange);
+  onCleanup(() => {
+    if (mql.removeEventListener) mql.removeEventListener('change', onChange);
+    else mql.removeListener?.(onChange);
+  });
+  return get;
+}
+
 /** A debounced function: it runs `fn` once, `ms` after the last call. The
  *  returned function has `cancel()` (drop a pending run) and `flush()` (run it
  *  now). Arguments of the last call are the ones passed through. */
