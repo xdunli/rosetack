@@ -48,3 +48,6 @@ bench/
 
 # generated declarations inside a project
 **/src/.rosetack/
+
+# the showcase's own `rosetack ui` output (regenerate with: rosetack ui --target all)
+/.roseui/

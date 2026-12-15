@@ -1,9 +1,0 @@
-/* app.wxss - global WeChat WXSS. Sizes are rpx (750rpx = viewport width). */
-page {
-  width: 100%;
-  height: 100%;
-  background-color: #ffffff;
-}
-view, text, canvas {
-  box-sizing: border-box;
-}

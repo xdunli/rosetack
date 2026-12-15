@@ -1,9 +1,0 @@
-{
-  "miniprogramRoot": "./",
-  "appid": "dev.rosetack.showcase",
-  "projectname": "RoseTack",
-  "compileType": "mini",
-  "enableES6": true,
-  "format": 2,
-  "description": "ROSE FRAME v1 canvas shell - Alipay Mini Program"
-}

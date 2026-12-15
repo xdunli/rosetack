@@ -1,8 +1,0 @@
-{
-  "string": [
-    { "name": "app_name", "value": "RoseTack" },
-    { "name": "module_desc", "value": "roseui phone shell" },
-    { "name": "EntryAbility_desc", "value": "ROSE FRAME v1 renderer" },
-    { "name": "EntryAbility_label", "value": "RoseTack" }
-  ]
-}
